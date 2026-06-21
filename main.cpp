@@ -86,7 +86,9 @@ static std::uint16_t dtc_recompute(const Index& idx, const Index& prev_idx,
     const int M = 1 - 4 * k;
     if (v == M) return DTC_INF;
 
-    auto [b, stm] = idx.unrank(p);
+    const auto pos = idx.unrank(p);
+    const Board b = pos.first;
+    const Side stm = pos.second;
     const Side converter = (v < M) ? Side::Troll : Side::Dwarf;
     const auto moves = generate_moves(b, stm);
 
@@ -539,9 +541,7 @@ static int cmd_probe(const std::string& dir, int max_k) {
     return 0;
 }
 
-static std::string sq_str(Square s) {
-    return "(" + std::to_string(row(s)) + "," + std::to_string(col(s)) + ")";
-}
+static std::string sq_str(Square s) { return coord_str(s); }
 
 // Walk the optimal value-preserving line from a concrete position, printing
 // each ply until the capture. Uses probes so the displayed boards are exactly
@@ -603,26 +603,27 @@ static Side parse_side(std::string s) {
     throw std::runtime_error("side must be 'd'/'dwarf' or 't'/'troll', got: " + s);
 }
 
-// Parse a coordinate after the piece letter: "05" (single digit each), "1210"
-// (two digits each), or with a separator like "0-12" / "12.3".
+// Parse a chess-style coordinate after the piece letter: a file letter
+// (a..o, column) followed by a 1-indexed rank number (1 at the bottom), e.g.
+// "g9" or "a15".
 static void parse_coord(const std::string& s, int& r, int& c) {
-    std::size_t sep = std::string::npos;
-    for (std::size_t i = 0; i < s.size(); ++i)
-        if (!std::isdigit(static_cast<unsigned char>(s[i]))) { sep = i; break; }
-    if (sep != std::string::npos) {
-        r = std::stoi(s.substr(0, sep));
-        c = std::stoi(s.substr(sep + 1));
-    } else if (s.size() == 2) {
-        r = s[0] - '0'; c = s[1] - '0';
-    } else if (s.size() == 4) {
-        r = std::stoi(s.substr(0, 2)); c = std::stoi(s.substr(2, 2));
-    } else {
-        throw std::runtime_error("ambiguous coordinate '" + s +
-                                 "', use a separator e.g. D0-12");
-    }
+    const char last_file = static_cast<char>('a' + BOARD_DIM - 1);
+    if (s.size() < 2)
+        throw std::runtime_error("coordinate needs a file letter and rank: '" + s + "'");
+    const char f = static_cast<char>(std::tolower(static_cast<unsigned char>(s[0])));
+    if (f < 'a' || f > last_file)
+        throw std::runtime_error(std::string("file must be a..") + last_file + ", got: " + s);
+    for (std::size_t i = 1; i < s.size(); ++i)
+        if (!std::isdigit(static_cast<unsigned char>(s[i])))
+            throw std::runtime_error("rank must be a number, got: " + s);
+    const int rank = std::stoi(s.substr(1));
+    if (rank < 1 || rank > BOARD_DIM)
+        throw std::runtime_error("rank must be 1.." + std::to_string(BOARD_DIM) + ", got: " + s);
+    c = f - 'a';
+    r = BOARD_DIM - rank;
 }
 
-// Build a board from tokens like "D05", "T18", "T3-12". Returns side via stm.
+// Build a board from chess-style tokens like "Dg9", "Ta5", "Th12".
 static Board parse_pieces(const std::vector<std::string>& tokens) {
     Board b;
     int dwarfs = 0, trolls = 0;

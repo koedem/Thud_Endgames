@@ -28,6 +28,12 @@ constexpr Square sq(int r, int c)  { return r * BOARD_DIM + c; }
 constexpr int    row(Square s)     { return s / BOARD_DIM; }
 constexpr int    col(Square s)     { return s % BOARD_DIM; }
 
+// Chess-style coordinates: file letter (column a..o) + rank number, 1-indexed
+// with rank 1 at the bottom of the printed board.
+constexpr char file_char(int c) { return static_cast<char>('a' + c); }
+constexpr int  rank_num(int r)  { return BOARD_DIM - r; }
+std::string    coord_str(Square s); // e.g. "g9"
+
 // The eight movement directions as (row delta, col delta).
 struct Dir { int dr; int dc; };
 inline constexpr std::array<Dir, 8> DIRS = {{
