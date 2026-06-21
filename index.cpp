@@ -1,5 +1,6 @@
 #include "index.h"
 
+#include <algorithm>
 #include <array>
 #include <vector>
 
@@ -59,17 +60,13 @@ EndgameIndex::EndgameIndex(int k) : k_(k) {
     per_side_ = binom(N, k_) * static_cast<std::uint64_t>(N - k_);
 }
 
-std::uint64_t EndgameIndex::rank(const Board& b, Side stm) const {
+std::uint64_t EndgameIndex::rank_pieces(int dwarf, const int* trolls_in, int tc,
+                                        Side stm) const {
     const int N = num_squares();
 
-    int dwarf = -1;
-    std::array<int, KMAX> trolls{}; // collected in ascending index order
-    int tc = 0;
-    for (int i = 0; i < N; ++i) {
-        const Cell cell = b.at(geo().squares[i]);
-        if (cell == Cell::Dwarf)      dwarf = i;
-        else if (cell == Cell::Troll) trolls[tc++] = i;
-    }
+    std::array<int, KMAX> trolls{}; // combinatorial number system needs ascending
+    for (int i = 0; i < tc; ++i) trolls[i] = trolls_in[i];
+    std::sort(trolls.begin(), trolls.begin() + tc);
 
     // Rank the unordered troll set (combinatorial number system).
     std::uint64_t troll_rank = 0;
@@ -82,6 +79,20 @@ std::uint64_t EndgameIndex::rank(const Board& b, Side stm) const {
 
     const std::uint64_t pos = troll_rank * (N - k_) + dwarf_order;
     return (stm == Side::Troll ? per_side_ : 0) + pos;
+}
+
+std::uint64_t EndgameIndex::rank(const Board& b, Side stm) const {
+    const int N = num_squares();
+
+    int dwarf = -1;
+    std::array<int, KMAX> trolls{};
+    int tc = 0;
+    for (int i = 0; i < N; ++i) {
+        const Cell cell = b.at(geo().squares[i]);
+        if (cell == Cell::Dwarf)      dwarf = i;
+        else if (cell == Cell::Troll) trolls[tc++] = i;
+    }
+    return rank_pieces(dwarf, trolls.data(), tc, stm);
 }
 
 std::pair<Board, Side> EndgameIndex::unrank(std::uint64_t code) const {

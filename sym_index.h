@@ -30,6 +30,11 @@ public:
     std::uint64_t rank(const Board& b, Side stm) const;      // canonicalizes internally
     std::pair<Board, Side> unrank(std::uint64_t code) const; // a canonical representative
 
+    // Rank directly from compact square-indices (square_index values), skipping
+    // the board scan rank() does; the trolls need not be sorted. Equivalent to
+    // rank() on the corresponding board (canonicalizes internally).
+    std::uint64_t rank_pieces(int dwarf, const int* trolls, int tc, Side stm) const;
+
     int k() const { return k_; }
 
 private:

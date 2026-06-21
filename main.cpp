@@ -303,6 +303,32 @@ static int run_tests() {
         }
     }
 
+    // ---- rank_pieces matches rank (both indices, incl. unsorted troll input) ----
+    {
+        std::mt19937_64 rng(2024);
+        auto check_rp = [&](auto& idx, int kk, const char* tag) {
+            std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
+            bool ok = true;
+            for (int t = 0; t < 100000 && ok; ++t) {
+                auto [b, stm] = idx.unrank(pick(rng));
+                std::array<int, 16> trolls{};
+                int tc = 0, dwarf = -1;
+                for (Square s = 0; s < NUM_CELLS; ++s) {
+                    const Cell c = b.at(s);
+                    if (c == Cell::Troll)      trolls[tc++] = square_index(s);
+                    else if (c == Cell::Dwarf) dwarf = square_index(s);
+                }
+                std::shuffle(trolls.begin(), trolls.begin() + tc, rng); // exercise the sort
+                if (idx.rank_pieces(dwarf, trolls.data(), tc, stm) != idx.rank(b, stm)) ok = false;
+            }
+            check(ok, "k=" + std::to_string(kk) + ": " + tag + " rank_pieces == rank (100k)");
+        };
+        for (int k : {1, 2, 3}) {
+            EndgameIndex e(k); check_rp(e, k, "full");
+            SymIndex     g(k); check_rp(g, k, "sym");
+        }
+    }
+
     // ---- D4 symmetry index ----
     {
         std::mt19937_64 rng(7);

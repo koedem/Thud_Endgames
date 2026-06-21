@@ -79,17 +79,9 @@ SymIndex::SymIndex(int k) : k_(k) {
     per_side_ = sym().reps.size() * binomial(num_squares() - 1, k_);
 }
 
-std::uint64_t SymIndex::rank(const Board& b, Side stm) const {
+std::uint64_t SymIndex::rank_pieces(int dwarf, const int* trolls_in, int tc,
+                                    Side stm) const {
     const int N = num_squares();
-
-    int dwarf = -1;
-    std::array<int, KMAX> trolls{};
-    int tc = 0;
-    for (int i = 0; i < N; ++i) {
-        const Cell cell = b.at(nth_square(i));
-        if (cell == Cell::Dwarf)      dwarf = i;
-        else if (cell == Cell::Troll) trolls[tc++] = i;
-    }
 
     // Choose the transform that sends the dwarf to its orbit representative.
     const int w = sym().canon[dwarf];
@@ -99,7 +91,7 @@ std::uint64_t SymIndex::rank(const Board& b, Side stm) const {
 
     // Map the trolls through that transform and sort.
     std::array<int, KMAX> ct{};
-    for (int j = 0; j < tc; ++j) ct[j] = sym().perm[tstar][trolls[j]];
+    for (int j = 0; j < tc; ++j) ct[j] = sym().perm[tstar][trolls_in[j]];
     std::sort(ct.begin(), ct.begin() + tc);
 
     // Rank the troll combination over the N-1 squares other than w.
@@ -112,6 +104,20 @@ std::uint64_t SymIndex::rank(const Board& b, Side stm) const {
     const std::uint64_t pos =
         static_cast<std::uint64_t>(sym().rep_pos[w]) * binomial(N - 1, k_) + troll_rank;
     return (stm == Side::Troll ? per_side_ : 0) + pos;
+}
+
+std::uint64_t SymIndex::rank(const Board& b, Side stm) const {
+    const int N = num_squares();
+
+    int dwarf = -1;
+    std::array<int, KMAX> trolls{};
+    int tc = 0;
+    for (int i = 0; i < N; ++i) {
+        const Cell cell = b.at(nth_square(i));
+        if (cell == Cell::Dwarf)      dwarf = i;
+        else if (cell == Cell::Troll) trolls[tc++] = i;
+    }
+    return rank_pieces(dwarf, trolls.data(), tc, stm);
 }
 
 std::pair<Board, Side> SymIndex::unrank(std::uint64_t code) const {

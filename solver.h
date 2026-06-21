@@ -2,6 +2,7 @@
 #define THUD_SOLVER_H
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "board.h"
+#include "index.h"   // geometry helpers (square_index) + MAX_K
 #include "moves.h"
 
 namespace thud {
@@ -226,44 +228,81 @@ Table solve_endgame_retro(int k, const Table* prev) {
     }
     report("pass1", t_phase);
 
-    // Recompute a position's value from current neighbours (regenerating moves).
+    // Operation counters (gated by THUD_TIMING) to locate the hotspot.
+    std::uint64_t c_pops = 0, c_recompute = 0, c_succ_rank = 0, c_min_update = 0;
+
+    // Recompute a position's value from current neighbours. Successors are ranked
+    // directly from compact piece-indices (rank_pieces) rather than building a
+    // board per move and re-scanning it -- a quiet move only shifts one piece.
+    std::array<int, MAX_K> trolls_buf{};
     auto recompute_value = [&](std::uint64_t q) -> int {
+        ++c_recompute;
         auto [b, stm] = idx.unrank(q);
+        int dwarf_si = 0, tc = 0;
+        for (Square s = 0; s < NUM_CELLS; ++s) {
+            const Cell c = b.at(s);
+            if (c == Cell::Troll)      trolls_buf[tc++] = square_index(s);
+            else if (c == Cell::Dwarf) dwarf_si = square_index(s);
+        }
         const std::vector<Move> moves = generate_moves(b, stm);
-        if (stm == Side::Dwarf) {
+
+        if (stm == Side::Dwarf) { // only the dwarf moves; troll set is unchanged
             int best = (resolve[q] == NO_CAP) ? NEG_INF : int(resolve[q]);
             for (const Move& m : moves)
-                if (m.n_captures == 0)
-                    best = std::max(best, int(out.value[idx.rank(
-                                       apply_move(b, m, Side::Dwarf), Side::Troll)]));
+                if (m.n_captures == 0) {
+                    ++c_succ_rank;
+                    const int nd = square_index(m.to);
+                    best = std::max(best, int(out.value[
+                        idx.rank_pieces(nd, trolls_buf.data(), tc, Side::Troll)]));
+                }
             return best == NEG_INF ? M : best;
         }
         int best = (resolve[q] == NO_CAP) ? POS_INF : int(resolve[q]);
-        for (const Move& m : moves)
-            if (m.n_captures == 0)
-                best = std::min(best, int(out.value[idx.rank(
-                                   apply_move(b, m, Side::Troll), Side::Dwarf)]));
+        for (const Move& m : moves) // one troll moves from -> to
+            if (m.n_captures == 0) {
+                ++c_succ_rank;
+                const int fr = square_index(m.from), to = square_index(m.to);
+                for (int j = 0; j < tc; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
+                best = std::min(best, int(out.value[
+                    idx.rank_pieces(dwarf_si, trolls_buf.data(), tc, Side::Dwarf)]));
+                for (int j = 0; j < tc; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
+            }
         return best == POS_INF ? M : best;
     };
 
     // Pass 2: propagate. A position is re-evaluated only when one of its quiet
     // successors changed; we reach those via the quiet predecessors of the node
-    // that changed.
+    // that changed. All values are monotonically non-increasing here, so a
+    // troll (minimizing) predecessor needs no recompute: its new value is just
+    // min(old, value[p]). Only dwarf (maximizing) predecessors require a rescan,
+    // since losing a max-supporting successor forces a search for the new best.
     t_phase = now();
     while (!stack.empty()) {
         const std::uint64_t p = stack.back();
         stack.pop_back();
         inq[p] = 0;
+        ++c_pops;
         auto [b, stm] = idx.unrank(p);
         const Side mover = other(stm); // the side that moved to reach p
+        const int  vp    = int(out.value[p]);
         for (const Board& qb : generate_unmoves(b, mover)) {
             const std::uint64_t q = idx.rank(qb, mover);
-            const int nv = recompute_value(q);
-            if (nv != int(out.value[q])) { out.value[q] = static_cast<int16_t>(nv); push(q); }
+            if (mover == Side::Troll) { // minimizing predecessor: O(1) incremental
+                ++c_min_update;
+                if (vp < int(out.value[q])) { out.value[q] = static_cast<int16_t>(vp); push(q); }
+            } else {                    // maximizing predecessor: rescan
+                const int nv = recompute_value(q);
+                if (nv != int(out.value[q])) { out.value[q] = static_cast<int16_t>(nv); push(q); }
+            }
         }
     }
 
     report("pass2", t_phase);
+    if (timing)
+        std::fprintf(stderr,
+                     "  [retro k=%d] pass2 ops: pops=%llu recompute=%llu succ_rank=%llu min_upd=%llu\n",
+                     k, (unsigned long long)c_pops, (unsigned long long)c_recompute,
+                     (unsigned long long)c_succ_rank, (unsigned long long)c_min_update);
 
     // ---- DTC: distance to the next capture along optimal lines ----
     out.dtc.assign(S, DTC_INF);
@@ -271,6 +310,23 @@ Table solve_endgame_retro(int k, const Table* prev) {
         const int v = out.value[q];
         if (v == M) return DTC_INF;
         auto [b, stm] = idx.unrank(q);
+        int dwarf_si = 0, tc = 0;
+        for (Square s = 0; s < NUM_CELLS; ++s) {
+            const Cell c = b.at(s);
+            if (c == Cell::Troll)      trolls_buf[tc++] = square_index(s);
+            else if (c == Cell::Dwarf) dwarf_si = square_index(s);
+        }
+        // Code of the quiet child after move m (ranked from piece-indices).
+        auto child_code = [&](const Move& m) -> std::uint64_t {
+            if (stm == Side::Dwarf)
+                return idx.rank_pieces(square_index(m.to), trolls_buf.data(), tc, Side::Troll);
+            const int fr = square_index(m.from), to = square_index(m.to);
+            for (int j = 0; j < tc; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
+            const std::uint64_t c = idx.rank_pieces(dwarf_si, trolls_buf.data(), tc, Side::Dwarf);
+            for (int j = 0; j < tc; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
+            return c;
+        };
+
         const bool dwarf_to_move = (q < half);
         const bool troll_converts = (v < M);
         const bool converter = dwarf_to_move ? !troll_converts : troll_converts;
@@ -281,7 +337,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
             std::uint32_t best = cap_optimal ? 1u : DTC_INF;
             for (const Move& m : moves)
                 if (m.n_captures == 0) {
-                    const std::uint64_t c = idx.rank(apply_move(b, m, stm), other(stm));
+                    const std::uint64_t c = child_code(m);
                     if (out.value[c] == v && out.dtc[c] != DTC_INF)
                         best = std::min(best, std::uint32_t(out.dtc[c]) + 1u);
                 }
@@ -290,7 +346,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
         std::uint32_t mx = cap_optimal ? 1u : 0u; // defender: maximize delay
         for (const Move& m : moves)
             if (m.n_captures == 0) {
-                const std::uint64_t c = idx.rank(apply_move(b, m, stm), other(stm));
+                const std::uint64_t c = child_code(m);
                 if (out.value[c] == v) {
                     if (out.dtc[c] == DTC_INF) return DTC_INF; // can hold forever
                     mx = std::max(mx, std::uint32_t(out.dtc[c]) + 1u);
