@@ -3,4 +3,4 @@ project(Thud_Endgames)
 
 set(CMAKE_CXX_STANDARD 23)
 
-add_executable(Thud_Endgames main.cpp board.cpp moves.cpp)
+add_executable(Thud_Endgames main.cpp board.cpp moves.cpp index.cpp solver.cpp)

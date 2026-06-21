@@ -1,7 +1,12 @@
+#include <chrono>
 #include <iostream>
+#include <map>
+#include <random>
 
 #include "board.h"
+#include "index.h"
 #include "moves.h"
+#include "solver.h"
 
 using namespace thud;
 
@@ -16,6 +21,46 @@ static void check(bool ok, const std::string& what) {
 static bool has_move_with_captures(const std::vector<Move>& ms, int n) {
     for (const Move& m : ms) if (m.n_captures == n) return true;
     return false;
+}
+
+static bool side_can_capture(const Board& b, Side s) {
+    for (const Move& m : generate_moves(b, s)) if (m.n_captures > 0) return true;
+    return false;
+}
+
+// One-ply scored minimax recomputation (Bellman) used for consistency checks.
+static int bellman(const EndgameIndex& idx, const EndgameIndex& prev_idx,
+                   const Table& prev, const Table& tab, int k, std::uint64_t p) {
+    auto [b, stm] = idx.unrank(p);
+    const int M = 1 - 4 * k;
+    const auto moves = generate_moves(b, stm);
+    if (moves.empty()) return M;
+
+    if (stm == Side::Dwarf) {
+        int best = std::numeric_limits<int>::min();
+        for (const Move& m : moves) {
+            const Board nb = apply_move(b, m, Side::Dwarf);
+            best = std::max(best, m.n_captures > 0
+                                      ? int(prev.value[prev_idx.rank(nb, Side::Troll)])
+                                      : int(tab.value[idx.rank(nb, Side::Troll)]));
+        }
+        return best;
+    }
+    int best = std::numeric_limits<int>::max();
+    for (const Move& m : moves) {
+        if (m.n_captures > 0) best = std::min(best, -4 * k);
+        else best = std::min(best, int(tab.value[idx.rank(apply_move(b, m, Side::Troll),
+                                                          Side::Dwarf)]));
+    }
+    return best;
+}
+
+static void histogram(const Table& t, const std::string& label) {
+    std::map<int, std::uint64_t> h;
+    for (int16_t v : t.value) ++h[v];
+    std::cout << "  " << label << " value histogram:";
+    for (auto [v, n] : h) std::cout << "  " << v << ":" << n;
+    std::cout << '\n';
 }
 
 int main() {
@@ -70,6 +115,97 @@ int main() {
         auto ms = generate_moves(b, Side::Troll);
         // Stepping to (5,6) is adjacent to both dwarfs.
         check(has_move_with_captures(ms, 2), "troll captures two dwarfs in one move");
+    }
+
+    // Index round-trips for 1 dwarf vs k trolls.
+    {
+        std::mt19937_64 rng(12345);
+        for (int k : {1, 2, 3}) {
+            EndgameIndex idx(k);
+            const std::uint64_t size = idx.size();
+            std::uniform_int_distribution<std::uint64_t> pick(0, size - 1);
+
+            // code -> position -> code must be the identity.
+            bool ok = true;
+            auto test_code = [&](std::uint64_t code) {
+                auto [b, stm] = idx.unrank(code);
+                if (idx.rank(b, stm) != code) ok = false;
+            };
+            test_code(0);
+            test_code(size - 1);
+            for (int t = 0; t < 200000; ++t) test_code(pick(rng));
+
+            check(ok, "k=" + std::to_string(k) +
+                          ": rank(unrank(code)) == code (size=" +
+                          std::to_string(size) + ")");
+        }
+    }
+
+    // ---- Retrograde solver: 1 dwarf vs k trolls ----
+    using clock = std::chrono::steady_clock;
+
+    // k = 0: a lone dwarf is worth +1 everywhere.
+    Table t0 = solve_endgame(0, nullptr);
+    {
+        bool all_one = true;
+        for (int16_t v : t0.value) if (v != 1) all_one = false;
+        check(all_one, "k=0: lone dwarf valued +1 everywhere");
+    }
+
+    // k = 1: verify against the fully independent closed form over ALL positions.
+    Table t1 = solve_endgame(1, &t0);
+    {
+        EndgameIndex idx(1);
+        bool ok = true;
+        for (std::uint64_t p = 0; p < idx.size() && ok; ++p) {
+            auto [b, stm] = idx.unrank(p);
+            int expected;
+            if (stm == Side::Dwarf) expected = side_can_capture(b, Side::Dwarf) ? 1 : -3;
+            else                    expected = side_can_capture(b, Side::Troll) ? -4 : -3;
+            if (t1.value[p] != expected) ok = false;
+        }
+        check(ok, "k=1: matches closed form over all 53,464 positions");
+        histogram(t1, "k=1");
+    }
+
+    // k = 2: Bellman consistency (sample), value range, histogram, and whether
+    // two trolls can ever *force* a capture.
+    {
+        const auto start = clock::now();
+        Table t2 = solve_endgame(2, &t1);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            clock::now() - start).count();
+        std::cout << "  k=2 solved in " << ms << " ms\n";
+
+        EndgameIndex idx(2), prev(1);
+
+        bool range_ok = true;
+        for (int16_t v : t2.value)
+            if (v != -8 && v != -7 && v != -4 && v != -3 && v != 1) range_ok = false;
+        check(range_ok, "k=2: all values in {-8,-7,-4,-3,1}");
+
+        std::mt19937_64 rng(999);
+        std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
+        bool bellman_ok = true;
+        for (int t = 0; t < 300000 && bellman_ok; ++t) {
+            std::uint64_t p = pick(rng);
+            if (bellman(idx, prev, t1, t2, 2, p) != t2.value[p]) bellman_ok = false;
+        }
+        check(bellman_ok, "k=2: Bellman fixed-point consistent (300k sample)");
+
+        histogram(t2, "k=2");
+
+        // Does the dwarf ever get caught WITHOUT an immediate threat? That would
+        // mean two trolls can force a capture (value -8 where the troll cannot
+        // capture this very move). Report it as a game-theoretic finding.
+        std::uint64_t forced = 0;
+        for (std::uint64_t p = idx.per_side(); p < idx.size(); ++p) { // troll to move
+            if (t2.value[p] != -8) continue;
+            auto [b, stm] = idx.unrank(p);
+            if (!side_can_capture(b, Side::Troll)) ++forced;
+        }
+        std::cout << "  k=2: troll-to-move positions where capture is FORCED but "
+                     "not immediate: " << forced << '\n';
     }
 
     // Demo endgame + perft smoke (just that it runs and is non-zero).
