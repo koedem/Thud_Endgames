@@ -1,0 +1,42 @@
+#ifndef THUD_SYM_INDEX_H
+#define THUD_SYM_INDEX_H
+
+#include <cstdint>
+#include <utility>
+
+#include "board.h"
+#include "index.h"
+#include "moves.h"
+
+namespace thud {
+
+// Apply one of the 8 dihedral (D4) board transforms (t in [0,8)) to a board.
+// t = 0 is the identity. Used for validating symmetry invariance.
+Board sym_transform(const Board& b, int t);
+
+// Symmetry-folded indexing for "1 dwarf vs k trolls".
+//
+// The dwarf is anchored to a fundamental-domain representative (the lowest-index
+// square of its D4 orbit); the troll set is ranked over the remaining squares.
+// rank() canonicalizes its argument, so all 8 transforms of a position share a
+// code. This is a bijection over the slot space (axis-symmetric dwarf squares
+// keep a small amount of redundancy), giving a ~7-8x reduction over EndgameIndex.
+class SymIndex {
+public:
+    explicit SymIndex(int k);
+
+    std::uint64_t size() const     { return 2 * per_side_; } // includes side-to-move
+    std::uint64_t per_side() const { return per_side_; }
+    std::uint64_t rank(const Board& b, Side stm) const;      // canonicalizes internally
+    std::pair<Board, Side> unrank(std::uint64_t code) const; // a canonical representative
+
+    int k() const { return k_; }
+
+private:
+    int           k_;
+    std::uint64_t per_side_; // = |orbit reps| * C(num_squares-1, k)
+};
+
+} // namespace thud
+
+#endif // THUD_SYM_INDEX_H

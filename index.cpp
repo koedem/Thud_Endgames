@@ -48,6 +48,8 @@ std::uint64_t binom(int n, int r) {
 
 } // namespace
 
+std::uint64_t binomial(int n, int r) { return binom(n, r); }
+
 int    num_squares()          { return static_cast<int>(geo().squares.size()); }
 Square nth_square(int i)       { return geo().squares[i]; }
 int    square_index(Square s)  { return geo().to_idx[s]; }

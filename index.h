@@ -14,6 +14,8 @@ int    num_squares();           // == 164
 Square nth_square(int i);        // square-index [0,num_squares) -> board Square
 int    square_index(Square s);  // board Square -> square-index, or -1
 
+std::uint64_t binomial(int n, int r); // C(n,r) for 0 <= r <= 16, else 0
+
 // Bijective indexing for the "1 dwarf vs k trolls" material class.
 //
 // A position is (side-to-move, dwarf square, unordered set of k troll squares).

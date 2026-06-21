@@ -7,6 +7,7 @@
 #include "index.h"
 #include "moves.h"
 #include "solver.h"
+#include "sym_index.h"
 
 using namespace thud;
 
@@ -141,11 +142,53 @@ int main() {
         }
     }
 
+    // ---- D4 symmetry index ----
+    {
+        std::mt19937_64 rng(7);
+
+        for (int k : {1, 2, 3}) {
+            SymIndex sidx(k);
+            EndgameIndex fidx(k);
+            const std::uint64_t size = sidx.size();
+
+            // Round-trip: code -> position -> code.
+            std::uniform_int_distribution<std::uint64_t> pick(0, size - 1);
+            bool rt = true;
+            auto test_code = [&](std::uint64_t code) {
+                auto [b, stm] = sidx.unrank(code);
+                if (sidx.rank(b, stm) != code) rt = false;
+            };
+            test_code(0);
+            test_code(size - 1);
+            for (int t = 0; t < 100000; ++t) test_code(pick(rng));
+
+            const double factor = double(fidx.size()) / double(size);
+            check(rt, "k=" + std::to_string(k) + ": SymIndex round-trips (size=" +
+                          std::to_string(size) + ", " +
+                          std::to_string(factor).substr(0, 4) + "x smaller)");
+        }
+
+        // Surjectivity for k=1: every full-space position hits a slot, and all
+        // slots are covered exactly by the canonical reduction.
+        SymIndex s1(1);
+        EndgameIndex f1(1);
+        std::vector<char> hit(s1.size(), 0);
+        for (std::uint64_t p = 0; p < f1.size(); ++p) {
+            auto [b, stm] = f1.unrank(p);
+            hit[s1.rank(b, stm)] = 1;
+        }
+        std::uint64_t covered = 0;
+        for (char h : hit) covered += h;
+        check(covered == s1.size(),
+              "k=1: SymIndex slots all reachable (" + std::to_string(covered) +
+                  "/" + std::to_string(s1.size()) + ")");
+    }
+
     // ---- Retrograde solver: 1 dwarf vs k trolls ----
     using clock = std::chrono::steady_clock;
 
     // k = 0: a lone dwarf is worth +1 everywhere.
-    Table t0 = solve_endgame(0, nullptr);
+    Table t0 = solve_endgame<EndgameIndex>(0, nullptr);
     {
         bool all_one = true;
         for (int16_t v : t0.value) if (v != 1) all_one = false;
@@ -153,7 +196,7 @@ int main() {
     }
 
     // k = 1: verify against the fully independent closed form over ALL positions.
-    Table t1 = solve_endgame(1, &t0);
+    Table t1 = solve_endgame<EndgameIndex>(1, &t0);
     {
         EndgameIndex idx(1);
         bool ok = true;
@@ -172,10 +215,10 @@ int main() {
     // two trolls can ever *force* a capture.
     {
         const auto start = clock::now();
-        Table t2 = solve_endgame(2, &t1);
+        Table t2 = solve_endgame<EndgameIndex>(2, &t1);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             clock::now() - start).count();
-        std::cout << "  k=2 solved in " << ms << " ms\n";
+        std::cout << "  k=2 (full index) solved in " << ms << " ms\n";
 
         EndgameIndex idx(2), prev(1);
 
@@ -206,6 +249,34 @@ int main() {
         }
         std::cout << "  k=2: troll-to-move positions where capture is FORCED but "
                      "not immediate: " << forced << '\n';
+
+        // Solve the same classes on the symmetry-folded index and confirm every
+        // value agrees with the full-index solver (the definitive check).
+        Table s0 = solve_endgame<SymIndex>(0, nullptr);
+        Table s1 = solve_endgame<SymIndex>(1, &s0);
+        const auto sym_start = clock::now();
+        Table s2 = solve_endgame<SymIndex>(2, &s1);
+        const auto sym_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                clock::now() - sym_start).count();
+        std::cout << "  k=2 (sym index) solved in " << sym_ms << " ms\n";
+
+        EndgameIndex f1(1);
+        SymIndex     g1(1);
+        bool m1 = true;
+        for (std::uint64_t p = 0; p < f1.size() && m1; ++p) {
+            auto [b, stm] = f1.unrank(p);
+            if (t1.value[p] != s1.value[g1.rank(b, stm)]) m1 = false;
+        }
+        check(m1, "k=1: sym solver matches full solver (all positions)");
+
+        SymIndex g2(2);
+        bool m2 = true;
+        for (int t = 0; t < 500000 && m2; ++t) {
+            std::uint64_t p = pick(rng);
+            auto [b, stm] = idx.unrank(p);
+            if (t2.value[p] != s2.value[g2.rank(b, stm)]) m2 = false;
+        }
+        check(m2, "k=2: sym solver matches full solver (500k sample)");
     }
 
     // Demo endgame + perft smoke (just that it runs and is non-zero).
