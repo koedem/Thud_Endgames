@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -6,6 +7,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <vector>
 
 #include "board.h"
 #include "index.h"
@@ -541,19 +543,19 @@ static std::string sq_str(Square s) {
     return "(" + std::to_string(row(s)) + "," + std::to_string(col(s)) + ")";
 }
 
-// Walk the optimal value-preserving line from a position, printing each ply
-// until the capture -- illustrating a forced sequence.
-static void print_line(const Tablebase& tb, int k, std::uint64_t start) {
-    SymIndex idx(k);
-    const Table& t = tb.table(k);
-    auto [b, stm] = idx.unrank(start);
-    const int v = t.value[start];
-    std::uint16_t rem = t.dtc[start];
+// Walk the optimal value-preserving line from a concrete position, printing
+// each ply until the capture. Uses probes so the displayed boards are exactly
+// the ones played (no symmetry canonicalization of what is shown).
+static void print_line(const Tablebase& tb, Board b, Side stm) {
+    const int v   = tb.probe(b, stm);
+    const int rem0 = tb.probe_dtc(b, stm);
+    std::cout << (stm == Side::Dwarf ? "dwarf" : "troll") << " to move | value " << v;
+    if (rem0 == DTC_INF) std::cout << " | DTC inf (no forced capture)";
+    else                 std::cout << " | DTC " << rem0;
+    std::cout << "\n\n" << b.to_string() << '\n';
+    if (rem0 == DTC_INF || rem0 == 0) return;
 
-    std::cout << (stm == Side::Dwarf ? "dwarf" : "troll") << " to move | value "
-              << v << " | DTC " << rem << "\n\n" << b.to_string() << '\n';
-    if (rem == DTC_INF) { std::cout << "(no capture under optimal play)\n"; return; }
-
+    int rem = rem0;
     for (int ply = 1;; ++ply) {
         const auto moves = generate_moves(b, stm);
         Move chosen{};
@@ -564,14 +566,15 @@ static void print_line(const Tablebase& tb, int k, std::uint64_t start) {
                 if (m.n_captures == 0) continue;
                 const int yv = (stm == Side::Dwarf)
                                    ? tb.probe(apply_move(b, m, Side::Dwarf), Side::Troll)
-                                   : -4 * k;
+                                   : -4 * b.count(Cell::Troll);
                 if (yv == v) { chosen = m; found = capture = true; break; }
             }
         } else { // step to a value-optimal child with DTC == rem-1
             for (const Move& m : moves) {
                 if (m.n_captures > 0) continue;
-                const std::uint64_t q = idx.rank(apply_move(b, m, stm), other(stm));
-                if (t.value[q] == v && t.dtc[q] == rem - 1) { chosen = m; found = true; break; }
+                const Board nb = apply_move(b, m, stm);
+                if (tb.probe(nb, other(stm)) == v &&
+                    tb.probe_dtc(nb, other(stm)) == rem - 1) { chosen = m; found = true; break; }
             }
         }
         if (!found) { std::cout << "(no optimal continuation found)\n"; return; }
@@ -593,8 +596,72 @@ static void print_line(const Tablebase& tb, int k, std::uint64_t start) {
     }
 }
 
-// Print a DTC-3 forced-capture example for the top class and play out the line.
-static int cmd_show(const std::string& dir, int max_k) {
+static Side parse_side(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(c));
+    if (s == "d" || s == "dwarf") return Side::Dwarf;
+    if (s == "t" || s == "troll") return Side::Troll;
+    throw std::runtime_error("side must be 'd'/'dwarf' or 't'/'troll', got: " + s);
+}
+
+// Parse a coordinate after the piece letter: "05" (single digit each), "1210"
+// (two digits each), or with a separator like "0-12" / "12.3".
+static void parse_coord(const std::string& s, int& r, int& c) {
+    std::size_t sep = std::string::npos;
+    for (std::size_t i = 0; i < s.size(); ++i)
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) { sep = i; break; }
+    if (sep != std::string::npos) {
+        r = std::stoi(s.substr(0, sep));
+        c = std::stoi(s.substr(sep + 1));
+    } else if (s.size() == 2) {
+        r = s[0] - '0'; c = s[1] - '0';
+    } else if (s.size() == 4) {
+        r = std::stoi(s.substr(0, 2)); c = std::stoi(s.substr(2, 2));
+    } else {
+        throw std::runtime_error("ambiguous coordinate '" + s +
+                                 "', use a separator e.g. D0-12");
+    }
+}
+
+// Build a board from tokens like "D05", "T18", "T3-12". Returns side via stm.
+static Board parse_pieces(const std::vector<std::string>& tokens) {
+    Board b;
+    int dwarfs = 0, trolls = 0;
+    for (std::string tok : tokens) {
+        while (!tok.empty() && (tok.back() == ',' || std::isspace((unsigned char)tok.back())))
+            tok.pop_back();
+        if (tok.empty()) continue;
+        const char tc = static_cast<char>(std::toupper(tok[0]));
+        Cell type;
+        if (tc == 'D') { type = Cell::Dwarf; ++dwarfs; }
+        else if (tc == 'T') { type = Cell::Troll; ++trolls; }
+        else throw std::runtime_error("piece must start with D or T, got: " + tok);
+
+        int r, c;
+        parse_coord(tok.substr(1), r, c);
+        if (!on_board(r, c)) throw std::runtime_error("off-board square in " + tok);
+        if (is_stone(r, c)) throw std::runtime_error("the Thudstone cannot be occupied: " + tok);
+        if (b.at(r, c) != Cell::Empty) throw std::runtime_error("two pieces on the same square: " + tok);
+        b.set(r, c, type);
+    }
+    if (dwarfs != 1) throw std::runtime_error("need exactly one dwarf");
+    if (trolls < 1) throw std::runtime_error("need at least one troll");
+    return b;
+}
+
+// show <dir> <side> <pieces...>: play the optimal line from a given position.
+static int cmd_show(const std::string& dir, const std::vector<std::string>& tokens) {
+    const Side stm = parse_side(tokens[0]);
+    const Board b = parse_pieces({tokens.begin() + 1, tokens.end()});
+    const int k = b.count(Cell::Troll);
+
+    Tablebase tb;
+    tb.load(dir, k);
+    print_line(tb, b, stm);
+    return 0;
+}
+
+// demo <dir> <max_k>: auto-pick a DTC-3 forced-capture example and play it out.
+static int cmd_demo(const std::string& dir, int max_k) {
     Tablebase tb;
     tb.load(dir, max_k);
     const int k = max_k;
@@ -607,7 +674,8 @@ static int cmd_show(const std::string& dir, int max_k) {
     if (p == idx.size()) { std::cout << "no DTC-3 position for k=" << k << '\n'; return 0; }
 
     std::cout << "Forced capture (DTC 3), 1 dwarf vs " << k << " trolls:\n\n";
-    print_line(tb, k, p);
+    auto [b, stm] = idx.unrank(p);
+    print_line(tb, b, stm);
     return 0;
 }
 
@@ -616,7 +684,9 @@ int main(int argc, char** argv) {
     try {
         if (cmd == "solve" && argc >= 4) return cmd_solve(std::stoi(argv[2]), argv[3]);
         if (cmd == "probe" && argc >= 4) return cmd_probe(argv[2], std::stoi(argv[3]));
-        if (cmd == "show"  && argc >= 4) return cmd_show(argv[2], std::stoi(argv[3]));
+        if (cmd == "demo"  && argc >= 4) return cmd_demo(argv[2], std::stoi(argv[3]));
+        if (cmd == "show"  && argc >= 5)
+            return cmd_show(argv[2], std::vector<std::string>(argv + 3, argv + argc));
         if (cmd == "test") return run_tests();
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << '\n';
@@ -626,6 +696,7 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " test\n"
                  "  " << argv[0] << " solve <max_k> <dir>\n"
                  "  " << argv[0] << " probe <dir> <max_k>\n"
-                 "  " << argv[0] << " show  <dir> <max_k>\n";
+                 "  " << argv[0] << " demo  <dir> <max_k>\n"
+                 "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show /tmp/thud_tb t D05 T18 T32 T35\n";
     return 2;
 }
