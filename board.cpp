@@ -1,0 +1,45 @@
+#include "board.h"
+
+#include <sstream>
+
+namespace thud {
+
+Board::Board() {
+    for (int r = 0; r < BOARD_DIM; ++r) {
+        for (int c = 0; c < BOARD_DIM; ++c) {
+            Cell v;
+            if (!on_board(r, c))      v = Cell::Void;
+            else if (is_stone(r, c))  v = Cell::Stone;
+            else                      v = Cell::Empty;
+            cells_[sq(r, c)] = v;
+        }
+    }
+}
+
+int Board::count(Cell v) const {
+    int n = 0;
+    for (Cell c : cells_) if (c == v) ++n;
+    return n;
+}
+
+int Board::playable_squares() {
+    int n = 0;
+    for (int r = 0; r < BOARD_DIM; ++r)
+        for (int c = 0; c < BOARD_DIM; ++c)
+            if (on_board(r, c) && !is_stone(r, c)) ++n;
+    return n;
+}
+
+std::string Board::to_string() const {
+    // Index matches the Cell enum order: Empty, Dwarf, Troll, Stone, Void.
+    static constexpr char glyph[] = {'.', 'd', 'T', '#', ' '};
+    std::ostringstream os;
+    for (int r = 0; r < BOARD_DIM; ++r) {
+        for (int c = 0; c < BOARD_DIM; ++c)
+            os << glyph[static_cast<int>(cells_[sq(r, c)])] << ' ';
+        os << '\n';
+    }
+    return os.str();
+}
+
+} // namespace thud
