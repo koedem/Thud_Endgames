@@ -1,5 +1,6 @@
 #include "board.h"
 
+#include <iomanip>
 #include <sstream>
 
 namespace thud {
@@ -34,9 +35,15 @@ std::string Board::to_string() const {
     // Index matches the Cell enum order: Empty, Dwarf, Troll, Stone, Void.
     static constexpr char glyph[] = {'.', 'd', 'T', '#', ' '};
     std::ostringstream os;
+
+    os << "    ";                                  // corner above the row labels
+    for (int c = 0; c < BOARD_DIM; ++c) os << std::setw(3) << c;
+    os << '\n';
+
     for (int r = 0; r < BOARD_DIM; ++r) {
+        os << std::setw(2) << r << ' ';            // row label
         for (int c = 0; c < BOARD_DIM; ++c)
-            os << glyph[static_cast<int>(cells_[sq(r, c)])] << ' ';
+            os << std::setw(3) << glyph[static_cast<int>(cells_[sq(r, c)])];
         os << '\n';
     }
     return os.str();

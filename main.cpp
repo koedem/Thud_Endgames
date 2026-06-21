@@ -537,11 +537,86 @@ static int cmd_probe(const std::string& dir, int max_k) {
     return 0;
 }
 
+static std::string sq_str(Square s) {
+    return "(" + std::to_string(row(s)) + "," + std::to_string(col(s)) + ")";
+}
+
+// Walk the optimal value-preserving line from a position, printing each ply
+// until the capture -- illustrating a forced sequence.
+static void print_line(const Tablebase& tb, int k, std::uint64_t start) {
+    SymIndex idx(k);
+    const Table& t = tb.table(k);
+    auto [b, stm] = idx.unrank(start);
+    const int v = t.value[start];
+    std::uint16_t rem = t.dtc[start];
+
+    std::cout << (stm == Side::Dwarf ? "dwarf" : "troll") << " to move | value "
+              << v << " | DTC " << rem << "\n\n" << b.to_string() << '\n';
+    if (rem == DTC_INF) { std::cout << "(no capture under optimal play)\n"; return; }
+
+    for (int ply = 1;; ++ply) {
+        const auto moves = generate_moves(b, stm);
+        Move chosen{};
+        bool found = false, capture = false;
+
+        if (rem == 1) { // a value-optimal capture is available now
+            for (const Move& m : moves) {
+                if (m.n_captures == 0) continue;
+                const int yv = (stm == Side::Dwarf)
+                                   ? tb.probe(apply_move(b, m, Side::Dwarf), Side::Troll)
+                                   : -4 * k;
+                if (yv == v) { chosen = m; found = capture = true; break; }
+            }
+        } else { // step to a value-optimal child with DTC == rem-1
+            for (const Move& m : moves) {
+                if (m.n_captures > 0) continue;
+                const std::uint64_t q = idx.rank(apply_move(b, m, stm), other(stm));
+                if (t.value[q] == v && t.dtc[q] == rem - 1) { chosen = m; found = true; break; }
+            }
+        }
+        if (!found) { std::cout << "(no optimal continuation found)\n"; return; }
+
+        const char* who = (stm == Side::Dwarf) ? "Dwarf" : "Troll";
+        b = apply_move(b, chosen, stm);
+        std::cout << "ply " << ply << ": " << who << ' ' << sq_str(chosen.from)
+                  << " -> " << sq_str(chosen.to);
+        if (capture) {
+            std::cout << "  captures dwarf at " << sq_str(chosen.captures[0]) << "\n\n"
+                      << b.to_string()
+                      << "Dwarf captured -- final margin (dwarf POV) = "
+                      << tb.probe(b, other(stm)) << '\n';
+            return;
+        }
+        std::cout << "\n\n" << b.to_string() << '\n';
+        stm = other(stm);
+        --rem;
+    }
+}
+
+// Print a DTC-3 forced-capture example for the top class and play out the line.
+static int cmd_show(const std::string& dir, int max_k) {
+    Tablebase tb;
+    tb.load(dir, max_k);
+    const int k = max_k;
+    SymIndex idx(k);
+    const Table& t = tb.table(k);
+
+    std::uint64_t p = idx.size();
+    for (std::uint64_t i = 0; i < idx.size(); ++i)
+        if (t.dtc[i] == 3) { p = i; break; }
+    if (p == idx.size()) { std::cout << "no DTC-3 position for k=" << k << '\n'; return 0; }
+
+    std::cout << "Forced capture (DTC 3), 1 dwarf vs " << k << " trolls:\n\n";
+    print_line(tb, k, p);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string cmd = (argc >= 2) ? argv[1] : "test";
     try {
         if (cmd == "solve" && argc >= 4) return cmd_solve(std::stoi(argv[2]), argv[3]);
         if (cmd == "probe" && argc >= 4) return cmd_probe(argv[2], std::stoi(argv[3]));
+        if (cmd == "show"  && argc >= 4) return cmd_show(argv[2], std::stoi(argv[3]));
         if (cmd == "test") return run_tests();
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << '\n';
@@ -550,6 +625,7 @@ int main(int argc, char** argv) {
     std::cerr << "usage:\n"
                  "  " << argv[0] << " test\n"
                  "  " << argv[0] << " solve <max_k> <dir>\n"
-                 "  " << argv[0] << " probe <dir> <max_k>\n";
+                 "  " << argv[0] << " probe <dir> <max_k>\n"
+                 "  " << argv[0] << " show  <dir> <max_k>\n";
     return 2;
 }
