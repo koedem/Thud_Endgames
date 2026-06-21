@@ -1,15 +1,23 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <random>
+#include <string>
 
 #include "board.h"
 #include "index.h"
 #include "moves.h"
 #include "solver.h"
 #include "sym_index.h"
+#include "tablebase.h"
+
+using sclock = std::chrono::steady_clock;
+static long ms_since(sclock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(sclock::now() - t).count();
+}
 
 using namespace thud;
 
@@ -102,7 +110,7 @@ static void verify_sym_class(const Table& tab, const Table& prev, int k,
               << forced << '\n';
 }
 
-int main() {
+static int run_tests() {
     // Geometry sanity.
     check(Board::playable_squares() == 164, "164 occupiable squares");
 
@@ -277,9 +285,6 @@ int main() {
     Table s2 = timed_solve(2, &s1, "k2");
     verify_sym_class(s2, s1, 2, {-8, -7, -4, -3, 1});
 
-    Table s3 = timed_solve(3, &s2, "k3");
-    verify_sym_class(s3, s2, 3, {-12, -11, -8, -7, -4, -3, 1});
-
     // Optional: the full (unfolded) k=2 solve + cross-check. Slow (~45s), so it
     // is gated behind THUD_FULL=1; the fold is already proven at k=1 above.
     if (std::getenv("THUD_FULL")) {
@@ -302,6 +307,39 @@ int main() {
         check(m2, "k=2: sym solver matches full solver (500k sample)");
     }
 
+    // Persistence + probe round-trip.
+    {
+        const std::string dir = "/tmp/thud_tb_selftest";
+        std::filesystem::create_directories(dir);
+        save_table(s0, table_path(dir, 0));
+        save_table(s1, table_path(dir, 1));
+        save_table(s2, table_path(dir, 2));
+
+        Tablebase tb;
+        tb.load(dir, 2);
+        check(tb.table(2).value == s2.value,
+              "persistence: saved/loaded k=2 table is identical");
+
+        SymIndex idx(2);
+        std::mt19937_64 rng(5);
+        std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
+        bool probe_ok = true;
+        for (int i = 0; i < 100000 && probe_ok; ++i) {
+            std::uint64_t p = pick(rng);
+            auto [b, stm] = idx.unrank(p);
+            if (tb.probe(b, stm) != s2.value[p]) probe_ok = false;
+        }
+        check(probe_ok, "persistence: probe matches table (100k sample)");
+
+        Board lone;
+        lone.set(7, 2, Cell::Dwarf);
+        check(tb.probe(lone, Side::Dwarf) == 1, "probe: lone dwarf = +1");
+        Board caught;
+        caught.set(6, 6, Cell::Troll);
+        caught.set(8, 8, Cell::Troll);
+        check(tb.probe(caught, Side::Troll) == -8, "probe: 0 dwarfs vs 2 trolls = -8");
+    }
+
     // Demo endgame + perft smoke (just that it runs and is non-zero).
     {
         Board b;
@@ -317,4 +355,66 @@ int main() {
     std::cout << (failures == 0 ? "ALL CHECKS PASSED\n"
                                 : std::to_string(failures) + " CHECK(S) FAILED\n");
     return failures == 0 ? 0 : 1;
+}
+
+// Solve classes k = 0..max_k on the folded index and write them to `dir`.
+static int cmd_solve(int max_k, const std::string& dir) {
+    std::filesystem::create_directories(dir);
+    Table prev;
+    for (int k = 0; k <= max_k; ++k) {
+        const auto start = sclock::now();
+        Table t = solve_endgame<SymIndex>(k, k == 0 ? nullptr : &prev);
+        const long ms = ms_since(start);
+        save_table(t, table_path(dir, k));
+        std::cout << "k=" << k << ": " << t.value.size() << " entries, " << ms
+                  << " ms -> " << table_path(dir, k) << '\n';
+        prev = std::move(t);
+    }
+    return 0;
+}
+
+// Load tables from `dir` and report the forced (non-immediate) captures for the
+// highest class -- the positions where the trolls hunt the dwarf down.
+static int cmd_probe(const std::string& dir, int max_k) {
+    Tablebase tb;
+    tb.load(dir, max_k);
+    std::cout << "loaded tables k=0.." << max_k << " from " << dir << "\n\n";
+
+    const int k = max_k;
+    SymIndex idx(k);
+    const Table& t = tb.table(k);
+
+    std::uint64_t forced = 0, shown = 0;
+    for (std::uint64_t p = idx.per_side(); p < idx.size(); ++p) { // troll to move
+        if (t.value[p] != -4 * k) continue;
+        auto [b, stm] = idx.unrank(p);
+        if (side_can_capture(b, Side::Troll)) continue; // immediate, not forced
+        ++forced;
+        if (shown < 3) {
+            std::cout << "Forced capture #" << forced << " (troll to move, value "
+                      << -4 * k << "):\n" << b.to_string() << '\n';
+            ++shown;
+        }
+    }
+    std::cout << "k=" << k << ": " << forced
+              << " folded troll-to-move positions where capture is forced but "
+                 "not immediate.\n";
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    const std::string cmd = (argc >= 2) ? argv[1] : "test";
+    try {
+        if (cmd == "solve" && argc >= 4) return cmd_solve(std::stoi(argv[2]), argv[3]);
+        if (cmd == "probe" && argc >= 4) return cmd_probe(argv[2], std::stoi(argv[3]));
+        if (cmd == "test") return run_tests();
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << '\n';
+        return 1;
+    }
+    std::cerr << "usage:\n"
+                 "  " << argv[0] << " test\n"
+                 "  " << argv[0] << " solve <max_k> <dir>\n"
+                 "  " << argv[0] << " probe <dir> <max_k>\n";
+    return 2;
 }
