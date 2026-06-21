@@ -11,7 +11,6 @@
 
 #include "board.h"
 #include "moves.h"
-#include "parallel.h"
 
 namespace thud {
 
@@ -190,7 +189,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
 
     std::vector<std::uint64_t> stack;        // worklist of changed positions
     std::vector<std::uint8_t>  inq(S, 0);
-    const unsigned             NT = thread_count();
+    auto push = [&](std::uint64_t q) { if (!inq[q]) { inq[q] = 1; stack.push_back(q); } };
 
     // Optional phase timing (THUD_TIMING=1) to see where the work actually is.
     const bool timing = std::getenv("THUD_TIMING") != nullptr;
@@ -205,45 +204,27 @@ Table solve_endgame_retro(int k, const Table* prev) {
 
     // Pass 1: resolve[] + seed the worklist with capture-grounded values.
     // With all quiet successors still at M, the initial minimax reduces to a
-    // comparison of resolve[] against M. This is per-position independent, so it
-    // runs in parallel: each worker writes only its own slots and accumulates
-    // seeds into a thread-local frontier; the frontiers are merged afterwards.
-    {
-        std::vector<std::vector<std::uint64_t>> seeds(NT);
-        parallel_for_blocks(S, NT, 8192,
-            [&](unsigned t, std::uint64_t lo, std::uint64_t hi) {
-                std::vector<std::uint64_t>& local = seeds[t];
-                for (std::uint64_t p = lo; p < hi; ++p) {
-                    auto [b, stm] = idx.unrank(p);
-                    const std::vector<Move> moves = generate_moves(b, stm);
-                    if (stm == Side::Dwarf) {
-                        int best = NEG_INF;
-                        for (const Move& m : moves)
-                            if (m.n_captures > 0)
-                                best = std::max(best, int(prev->value[prev_idx.rank(
-                                            apply_move(b, m, Side::Dwarf), Side::Troll)]));
-                        if (best != NEG_INF) {
-                            resolve[p] = static_cast<int16_t>(best);
-                            if (best > M) { out.value[p] = resolve[p]; local.push_back(p); }
-                        }
-                    } else {
-                        for (const Move& m : moves)
-                            if (m.n_captures > 0) { resolve[p] = static_cast<int16_t>(-4 * k); break; }
-                        if (resolve[p] != NO_CAP) { out.value[p] = resolve[p]; local.push_back(p); }
-                    }
-                }
-            });
-        std::uint64_t total = 0;
-        for (const auto& v : seeds) total += v.size();
-        stack.reserve(total);
-        for (const auto& v : seeds) {
-            for (std::uint64_t p : v) inq[p] = 1;
-            stack.insert(stack.end(), v.begin(), v.end());
+    // comparison of resolve[] against M.
+    for (std::uint64_t p = 0; p < S; ++p) {
+        auto [b, stm] = idx.unrank(p);
+        const std::vector<Move> moves = generate_moves(b, stm);
+        if (stm == Side::Dwarf) {
+            int best = NEG_INF;
+            for (const Move& m : moves)
+                if (m.n_captures > 0)
+                    best = std::max(best, int(prev->value[prev_idx.rank(
+                                              apply_move(b, m, Side::Dwarf), Side::Troll)]));
+            if (best != NEG_INF) {
+                resolve[p] = static_cast<int16_t>(best);
+                if (best > M) { out.value[p] = resolve[p]; push(p); }
+            }
+        } else {
+            for (const Move& m : moves)
+                if (m.n_captures > 0) { resolve[p] = static_cast<int16_t>(-4 * k); break; }
+            if (resolve[p] != NO_CAP) { out.value[p] = resolve[p]; push(p); } // -4k < M
         }
     }
-
     report("pass1", t_phase);
-    auto push = [&](std::uint64_t q) { if (!inq[q]) { inq[q] = 1; stack.push_back(q); } };
 
     // Recompute a position's value from current neighbours (regenerating moves).
     auto recompute_value = [&](std::uint64_t q) -> int {
