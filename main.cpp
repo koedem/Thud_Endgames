@@ -498,6 +498,17 @@ static int cmd_probe(const std::string& dir, int max_k) {
     SymIndex idx(k);
     const Table& t = tb.table(k);
 
+    std::map<int, std::uint64_t> vh, dh;
+    for (std::uint64_t p = 0; p < idx.size(); ++p) {
+        ++vh[t.value[p]];
+        ++dh[t.dtc[p] == DTC_INF ? -1 : int(t.dtc[p])];
+    }
+    std::cout << "value histogram:";
+    for (auto [v, n] : vh) std::cout << "  " << v << ":" << n;
+    std::cout << "\nDTC histogram (-1 = no capture / draw):";
+    for (auto [d, n] : dh) std::cout << "  " << d << ":" << n;
+    std::cout << "\n\n";
+
     int           deepest = 0;
     std::uint64_t deepest_p = 0;
     for (std::uint64_t p = 0; p < idx.size(); ++p)
