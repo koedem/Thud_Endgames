@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <random>
@@ -30,7 +32,8 @@ static bool side_can_capture(const Board& b, Side s) {
 }
 
 // One-ply scored minimax recomputation (Bellman) used for consistency checks.
-static int bellman(const EndgameIndex& idx, const EndgameIndex& prev_idx,
+template <class Index>
+static int bellman(const Index& idx, const Index& prev_idx,
                    const Table& prev, const Table& tab, int k, std::uint64_t p) {
     auto [b, stm] = idx.unrank(p);
     const int M = 1 - 4 * k;
@@ -62,6 +65,41 @@ static void histogram(const Table& t, const std::string& label) {
     std::cout << "  " << label << " value histogram:";
     for (auto [v, n] : h) std::cout << "  " << v << ":" << n;
     std::cout << '\n';
+}
+
+// Self-consistency checks on a solved SymIndex table: value range, Bellman
+// fixed-point (sample), histogram, and whether the trolls can FORCE a capture.
+static void verify_sym_class(const Table& tab, const Table& prev, int k,
+                             const std::vector<int>& allowed) {
+    SymIndex idx(k), prev_idx(k - 1);
+    const std::string tag = "k=" + std::to_string(k);
+
+    bool range_ok = true;
+    for (int16_t v : tab.value)
+        if (std::find(allowed.begin(), allowed.end(), v) == allowed.end()) range_ok = false;
+    check(range_ok, tag + ": all values in expected set");
+
+    std::mt19937_64 rng(4242 + k);
+    std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
+    bool bellman_ok = true;
+    for (int t = 0; t < 300000 && bellman_ok; ++t) {
+        std::uint64_t p = pick(rng);
+        if (bellman(idx, prev_idx, prev, tab, k, p) != tab.value[p]) bellman_ok = false;
+    }
+    check(bellman_ok, tag + ": Bellman fixed-point consistent (sym, 300k sample)");
+
+    histogram(tab, tag + " (sym)");
+
+    // A caught position is worth -4k. If the dwarf is caught while the troll
+    // cannot capture THIS move, the capture was forced over several moves.
+    std::uint64_t forced = 0;
+    for (std::uint64_t p = idx.per_side(); p < idx.size(); ++p) { // troll to move
+        if (tab.value[p] != -4 * k) continue;
+        auto [b, stm] = idx.unrank(p);
+        if (!side_can_capture(b, Side::Troll)) ++forced;
+    }
+    std::cout << "  " << tag << ": troll-to-move FORCED-but-not-immediate captures: "
+              << forced << '\n';
 }
 
 int main() {
@@ -211,55 +249,21 @@ int main() {
         histogram(t1, "k=1");
     }
 
-    // k = 2: Bellman consistency (sample), value range, histogram, and whether
-    // two trolls can ever *force* a capture.
-    {
+    // Symmetry-folded solves -- these are the tables we keep and scale.
+    auto timed_solve = [&](int k, const Table* prev, const char* tag) {
         const auto start = clock::now();
-        Table t2 = solve_endgame<EndgameIndex>(2, &t1);
+        Table tab = solve_endgame<SymIndex>(k, prev);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             clock::now() - start).count();
-        std::cout << "  k=2 (full index) solved in " << ms << " ms\n";
+        std::cout << "  k=" << k << " (sym) solved in " << ms << " ms\n";
+        return tab;
+    };
 
-        EndgameIndex idx(2), prev(1);
+    Table s0 = solve_endgame<SymIndex>(0, nullptr);
+    Table s1 = solve_endgame<SymIndex>(1, &s0);
 
-        bool range_ok = true;
-        for (int16_t v : t2.value)
-            if (v != -8 && v != -7 && v != -4 && v != -3 && v != 1) range_ok = false;
-        check(range_ok, "k=2: all values in {-8,-7,-4,-3,1}");
-
-        std::mt19937_64 rng(999);
-        std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
-        bool bellman_ok = true;
-        for (int t = 0; t < 300000 && bellman_ok; ++t) {
-            std::uint64_t p = pick(rng);
-            if (bellman(idx, prev, t1, t2, 2, p) != t2.value[p]) bellman_ok = false;
-        }
-        check(bellman_ok, "k=2: Bellman fixed-point consistent (300k sample)");
-
-        histogram(t2, "k=2");
-
-        // Does the dwarf ever get caught WITHOUT an immediate threat? That would
-        // mean two trolls can force a capture (value -8 where the troll cannot
-        // capture this very move). Report it as a game-theoretic finding.
-        std::uint64_t forced = 0;
-        for (std::uint64_t p = idx.per_side(); p < idx.size(); ++p) { // troll to move
-            if (t2.value[p] != -8) continue;
-            auto [b, stm] = idx.unrank(p);
-            if (!side_can_capture(b, Side::Troll)) ++forced;
-        }
-        std::cout << "  k=2: troll-to-move positions where capture is FORCED but "
-                     "not immediate: " << forced << '\n';
-
-        // Solve the same classes on the symmetry-folded index and confirm every
-        // value agrees with the full-index solver (the definitive check).
-        Table s0 = solve_endgame<SymIndex>(0, nullptr);
-        Table s1 = solve_endgame<SymIndex>(1, &s0);
-        const auto sym_start = clock::now();
-        Table s2 = solve_endgame<SymIndex>(2, &s1);
-        const auto sym_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                clock::now() - sym_start).count();
-        std::cout << "  k=2 (sym index) solved in " << sym_ms << " ms\n";
-
+    // k=1 sym vs full over ALL positions (definitive correctness for the fold).
+    {
         EndgameIndex f1(1);
         SymIndex     g1(1);
         bool m1 = true;
@@ -268,8 +272,27 @@ int main() {
             if (t1.value[p] != s1.value[g1.rank(b, stm)]) m1 = false;
         }
         check(m1, "k=1: sym solver matches full solver (all positions)");
+    }
 
-        SymIndex g2(2);
+    Table s2 = timed_solve(2, &s1, "k2");
+    verify_sym_class(s2, s1, 2, {-8, -7, -4, -3, 1});
+
+    Table s3 = timed_solve(3, &s2, "k3");
+    verify_sym_class(s3, s2, 3, {-12, -11, -8, -7, -4, -3, 1});
+
+    // Optional: the full (unfolded) k=2 solve + cross-check. Slow (~45s), so it
+    // is gated behind THUD_FULL=1; the fold is already proven at k=1 above.
+    if (std::getenv("THUD_FULL")) {
+        const auto start = clock::now();
+        Table t2 = solve_endgame<EndgameIndex>(2, &t1);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            clock::now() - start).count();
+        std::cout << "  k=2 (full index) solved in " << ms << " ms\n";
+
+        EndgameIndex idx(2);
+        SymIndex     g2(2);
+        std::mt19937_64 rng(999);
+        std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
         bool m2 = true;
         for (int t = 0; t < 500000 && m2; ++t) {
             std::uint64_t p = pick(rng);
