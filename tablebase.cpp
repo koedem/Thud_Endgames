@@ -12,7 +12,7 @@ namespace thud {
 namespace {
 
 constexpr char     MAGIC[4] = {'T', 'H', 'U', 'D'};
-constexpr uint32_t VERSION  = 1;
+constexpr uint32_t VERSION  = 2; // v2 stores value[] followed by dtc[]
 
 struct Header {
     char          magic[4];
@@ -35,6 +35,8 @@ void save_table(const Table& t, const std::string& path) {
     f.write(reinterpret_cast<const char*>(&h), sizeof(h));
     f.write(reinterpret_cast<const char*>(t.value.data()),
             static_cast<std::streamsize>(t.value.size() * sizeof(std::int16_t)));
+    f.write(reinterpret_cast<const char*>(t.dtc.data()),
+            static_cast<std::streamsize>(t.dtc.size() * sizeof(std::uint16_t)));
     if (!f) throw std::runtime_error("write failed: " + path);
 }
 
@@ -57,8 +59,11 @@ Table load_table(const std::string& path) {
     Table t;
     t.k = h.k;
     t.value.resize(h.size);
+    t.dtc.resize(h.size);
     f.read(reinterpret_cast<char*>(t.value.data()),
            static_cast<std::streamsize>(h.size * sizeof(std::int16_t)));
+    f.read(reinterpret_cast<char*>(t.dtc.data()),
+           static_cast<std::streamsize>(h.size * sizeof(std::uint16_t)));
     if (!f) throw std::runtime_error("truncated tablebase: " + path);
     return t;
 }
@@ -86,6 +91,16 @@ int Tablebase::probe(const Board& b, Side stm) const {
         throw std::runtime_error("no table loaded for t=" + std::to_string(t));
     SymIndex idx(t);
     return tables_[t].value[idx.rank(b, stm)];
+}
+
+int Tablebase::probe_dtc(const Board& b, Side stm) const {
+    const int d = b.count(Cell::Dwarf);
+    const int t = b.count(Cell::Troll);
+    if (d == 0 || t == 0) return 0; // terminal / lone dwarf: no pending capture
+    if (!has(t))
+        throw std::runtime_error("no table loaded for t=" + std::to_string(t));
+    SymIndex idx(t);
+    return tables_[t].dtc[idx.rank(b, stm)];
 }
 
 } // namespace thud

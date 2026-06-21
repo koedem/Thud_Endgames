@@ -30,6 +30,10 @@ public:
     // number of trolls, including the terminal cases (0 dwarfs, 0 trolls).
     int probe(const Board& b, Side stm) const;
 
+    // Plies to the next capture under optimal play (DTC_INF if none). Returns 0
+    // for terminal positions (no dwarf, or a lone dwarf with no trolls).
+    int probe_dtc(const Board& b, Side stm) const;
+
 private:
     std::vector<Table> tables_; // indexed by troll count
 };

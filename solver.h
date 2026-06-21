@@ -11,11 +11,18 @@
 
 namespace thud {
 
-// A solved tablebase for "1 dwarf vs k trolls": value[code] is the optimal
-// score margin (dwarf POV), indexed by the chosen Index type at this k.
+// DTC sentinel: no capture occurs under optimal play (a drawn shuffle).
+constexpr std::uint16_t DTC_INF = 0xFFFF;
+
+// A solved tablebase for "1 dwarf vs k trolls":
+//  - value[code]: optimal score margin (dwarf POV)
+//  - dtc[code]:   plies to the next capture under optimal, value-preserving
+//                 play (the side it favours minimizes, the other maximizes);
+//                 DTC_INF when value == the no-progress margin M.
 struct Table {
-    int                  k = 0;
-    std::vector<int16_t> value;
+    int                       k = 0;
+    std::vector<int16_t>      value;
+    std::vector<std::uint16_t> dtc;
 };
 
 // Solve class (1 dwarf, k trolls) over the given Index type (EndgameIndex or
@@ -33,8 +40,9 @@ Table solve_endgame(int k, const Table* prev) {
     const int           M    = 1 - 4 * k;
 
     Table out{k, std::vector<int16_t>(S, static_cast<int16_t>(M))};
-    if (k == 0) {
+    if (k == 0) { // lone dwarf: value +1 everywhere, no captures ever
         std::fill(out.value.begin(), out.value.end(), static_cast<int16_t>(1));
+        out.dtc.assign(S, DTC_INF);
         return out;
     }
 
@@ -96,6 +104,49 @@ Table solve_endgame(int k, const Table* prev) {
             if (best != out.value[p]) {
                 out.value[p] = static_cast<int16_t>(best);
                 changed = true;
+            }
+        }
+    }
+
+    // Second retrograde: distance to the next capture along optimal lines.
+    // Converter (the side the capture favours) minimizes; defender maximizes;
+    // both only over value-preserving moves. Iterate from DTC_INF downward.
+    out.dtc.assign(S, DTC_INF);
+    bool d_changed = true;
+    while (d_changed) {
+        d_changed = false;
+        for (std::uint64_t p = 0; p < S; ++p) {
+            const int v = out.value[p];
+            if (v == M) continue; // drawn shuffle -> DTC_INF
+
+            const bool dwarf_to_move = (p < half);
+            const bool troll_converts = (v < M);
+            const bool converter =
+                dwarf_to_move ? !troll_converts : troll_converts;
+
+            std::uint32_t best;
+            if (converter) {
+                best = (resolve[p] == v) ? 1u : DTC_INF; // capture this move
+                for (std::uint64_t e = off[p]; e < off[p + 1]; ++e)
+                    if (out.value[succ[e]] == v) {
+                        const std::uint16_t cq = out.dtc[succ[e]];
+                        if (cq != DTC_INF) best = std::min(best, std::uint32_t(cq) + 1u);
+                    }
+            } else { // defender: maximize delay over value-preserving moves
+                std::uint32_t mx = (resolve[p] == v) ? 1u : 0u;
+                bool all_known = true;
+                for (std::uint64_t e = off[p]; e < off[p + 1]; ++e)
+                    if (out.value[succ[e]] == v) {
+                        const std::uint16_t cq = out.dtc[succ[e]];
+                        if (cq == DTC_INF) { all_known = false; break; }
+                        mx = std::max(mx, std::uint32_t(cq) + 1u);
+                    }
+                best = (all_known && mx > 0) ? mx : DTC_INF;
+            }
+            if (best >= DTC_INF) best = DTC_INF;
+            if (static_cast<std::uint16_t>(best) < out.dtc[p]) {
+                out.dtc[p] = static_cast<std::uint16_t>(best);
+                d_changed = true;
             }
         }
     }

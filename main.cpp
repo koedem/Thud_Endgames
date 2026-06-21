@@ -75,6 +75,117 @@ static void histogram(const Table& t, const std::string& label) {
     std::cout << '\n';
 }
 
+// Recompute DTC at p from neighbours (independent of how it was stored).
+template <class Index>
+static std::uint16_t dtc_recompute(const Index& idx, const Index& prev_idx,
+                                   const Table& prev, const Table& tab, int k,
+                                   std::uint64_t p) {
+    const int v = tab.value[p];
+    const int M = 1 - 4 * k;
+    if (v == M) return DTC_INF;
+
+    auto [b, stm] = idx.unrank(p);
+    const Side converter = (v < M) ? Side::Troll : Side::Dwarf;
+    const auto moves = generate_moves(b, stm);
+
+    auto yielded = [&](const Move& m) -> int {
+        if (m.n_captures == 0)
+            return tab.value[idx.rank(apply_move(b, m, stm), other(stm))];
+        return (stm == Side::Dwarf)
+                   ? int(prev.value[prev_idx.rank(apply_move(b, m, Side::Dwarf), Side::Troll)])
+                   : -4 * k;
+    };
+
+    if (stm == converter) { // minimize distance to the capture
+        std::uint32_t best = DTC_INF;
+        for (const Move& m : moves) {
+            if (yielded(m) != v) continue;
+            if (m.n_captures > 0) { best = std::min<std::uint32_t>(best, 1u); continue; }
+            const std::uint16_t cq = tab.dtc[idx.rank(apply_move(b, m, stm), other(stm))];
+            if (cq != DTC_INF) best = std::min(best, std::uint32_t(cq) + 1u);
+        }
+        return static_cast<std::uint16_t>(best);
+    }
+    std::uint32_t mx = 0; // defender: maximize delay
+    for (const Move& m : moves) {
+        if (yielded(m) != v) continue;
+        if (m.n_captures > 0) { mx = std::max<std::uint32_t>(mx, 1u); continue; }
+        const std::uint16_t cq = tab.dtc[idx.rank(apply_move(b, m, stm), other(stm))];
+        if (cq == DTC_INF) return DTC_INF;
+        mx = std::max(mx, std::uint32_t(cq) + 1u);
+    }
+    return static_cast<std::uint16_t>(mx == 0 ? DTC_INF : mx);
+}
+
+// Follow one optimal value-preserving line and confirm a capture lands at
+// exactly DTC plies (behavioural check, independent of the DTC retrograde).
+template <class Index>
+static bool dtc_simulate(const Index& idx, const Index& prev_idx,
+                         const Table& prev, const Table& tab, int k,
+                         std::uint64_t p) {
+    const int M = 1 - 4 * k;
+    const int v = tab.value[p];
+    std::uint16_t rem = tab.dtc[p];
+    if (v == M) return rem == DTC_INF;
+    if (rem == DTC_INF) return false;
+
+    auto [b, stm] = idx.unrank(p);
+    while (true) {
+        const auto moves = generate_moves(b, stm);
+        if (rem == 1) { // a value-optimal capture must be available now
+            for (const Move& m : moves) {
+                if (m.n_captures == 0) continue;
+                const int yv = (stm == Side::Dwarf)
+                    ? int(prev.value[prev_idx.rank(apply_move(b, m, Side::Dwarf), Side::Troll)])
+                    : -4 * k;
+                if (yv == v) return true;
+            }
+            return false;
+        }
+        bool moved = false;
+        for (const Move& m : moves) { // step to a child with DTC == rem-1
+            if (m.n_captures > 0) continue;
+            const Board nb = apply_move(b, m, stm);
+            const Side ns = other(stm);
+            const std::uint64_t q = idx.rank(nb, ns);
+            if (tab.value[q] == v && tab.dtc[q] == rem - 1) {
+                b = nb; stm = ns; --rem; moved = true; break;
+            }
+        }
+        if (!moved) return false;
+    }
+}
+
+static void verify_dtc(const Table& tab, const Table& prev, int k) {
+    SymIndex idx(k), prev_idx(k - 1);
+    const int M = 1 - 4 * k;
+    const std::string tag = "k=" + std::to_string(k);
+
+    bool fin_ok = true;
+    for (std::uint64_t p = 0; p < idx.size() && fin_ok; ++p)
+        if ((tab.dtc[p] != DTC_INF) != (tab.value[p] != M)) fin_ok = false;
+    check(fin_ok, tag + ": DTC finite iff value != M");
+
+    std::mt19937_64 rng(77 + k);
+    std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
+    bool rec_ok = true, sim_ok = true;
+    for (int i = 0; i < 200000; ++i) {
+        std::uint64_t p = pick(rng);
+        if (rec_ok && dtc_recompute(idx, prev_idx, prev, tab, k, p) != tab.dtc[p]) rec_ok = false;
+        if (sim_ok && !dtc_simulate(idx, prev_idx, prev, tab, k, p)) sim_ok = false;
+        if (!rec_ok && !sim_ok) break;
+    }
+    check(rec_ok, tag + ": DTC recurrence consistent (sym, 200k sample)");
+    check(sim_ok, tag + ": DTC reaches a capture in exactly DTC plies (sym, 200k sample)");
+
+    std::map<int, std::uint64_t> h;
+    int mx = 0;
+    for (std::uint16_t d : tab.dtc) if (d != DTC_INF) { ++h[d]; mx = std::max(mx, int(d)); }
+    std::cout << "  " << tag << " DTC (finite) histogram:";
+    for (auto [d, n] : h) std::cout << " " << d << ":" << n;
+    std::cout << "\n  " << tag << " max DTC = " << mx << "\n";
+}
+
 // Self-consistency checks on a solved SymIndex table: value range, Bellman
 // fixed-point (sample), histogram, and whether the trolls can FORCE a capture.
 static void verify_sym_class(const Table& tab, const Table& prev, int k,
@@ -285,6 +396,9 @@ static int run_tests() {
     Table s2 = timed_solve(2, &s1, "k2");
     verify_sym_class(s2, s1, 2, {-8, -7, -4, -3, 1});
 
+    verify_dtc(s1, s0, 1);
+    verify_dtc(s2, s1, 2);
+
     // Optional: the full (unfolded) k=2 solve + cross-check. Slow (~45s), so it
     // is gated behind THUD_FULL=1; the fold is already proven at k=1 above.
     if (std::getenv("THUD_FULL")) {
@@ -384,6 +498,11 @@ static int cmd_probe(const std::string& dir, int max_k) {
     SymIndex idx(k);
     const Table& t = tb.table(k);
 
+    int           deepest = 0;
+    std::uint64_t deepest_p = 0;
+    for (std::uint64_t p = 0; p < idx.size(); ++p)
+        if (t.dtc[p] != DTC_INF && t.dtc[p] > deepest) { deepest = t.dtc[p]; deepest_p = p; }
+
     std::uint64_t forced = 0, shown = 0;
     for (std::uint64_t p = idx.per_side(); p < idx.size(); ++p) { // troll to move
         if (t.value[p] != -4 * k) continue;
@@ -392,13 +511,18 @@ static int cmd_probe(const std::string& dir, int max_k) {
         ++forced;
         if (shown < 3) {
             std::cout << "Forced capture #" << forced << " (troll to move, value "
-                      << -4 * k << "):\n" << b.to_string() << '\n';
+                      << -4 * k << ", DTC " << t.dtc[p] << "):\n" << b.to_string() << '\n';
             ++shown;
         }
     }
     std::cout << "k=" << k << ": " << forced
               << " folded troll-to-move positions where capture is forced but "
                  "not immediate.\n";
+
+    auto [db, dstm] = idx.unrank(deepest_p);
+    std::cout << "\nDeepest position: DTC = " << deepest << ", "
+              << (dstm == Side::Dwarf ? "dwarf" : "troll") << " to move, value "
+              << t.value[deepest_p] << ":\n" << db.to_string();
     return 0;
 }
 
