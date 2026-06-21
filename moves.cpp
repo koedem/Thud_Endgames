@@ -87,6 +87,45 @@ void gen_troll_moves(const Board& b, Square s, std::vector<Move>& out) {
     }
 }
 
+bool adjacent_to_dwarf(const Board& b, int r, int c) {
+    for (const Dir& d : DIRS)
+        if (cell_at(b, r + d.dr, c + d.dc) == Cell::Dwarf) return true;
+    return false;
+}
+
+// Reverse a dwarf slide: the dwarf at `d` could have arrived from any square
+// along a clear queen-ray. Walk outward over empty squares in each direction.
+void gen_dwarf_unmoves(const Board& b, Square d, std::vector<Board>& out) {
+    const int r = row(d), c = col(d);
+    for (const Dir& dir : DIRS) {
+        int rr = r + dir.dr, cc = c + dir.dc;
+        while (cell_at(b, rr, cc) == Cell::Empty) {
+            Board pb = b;
+            pb.set(d, Cell::Empty);
+            pb.set(sq(rr, cc), Cell::Dwarf);
+            out.push_back(pb);
+            rr += dir.dr;
+            cc += dir.dc;
+        }
+    }
+}
+
+// Reverse a quiet troll step: a single step that captured nothing. The troll
+// at `t` can only have arrived quietly if it has no adjacent dwarf now (else
+// its arrival would have captured). Origin is any adjacent empty square.
+void gen_troll_unmoves(const Board& b, Square t, std::vector<Board>& out) {
+    const int r = row(t), c = col(t);
+    if (adjacent_to_dwarf(b, r, c)) return;
+    for (const Dir& dir : DIRS) {
+        const int ar = r + dir.dr, ac = c + dir.dc;
+        if (cell_at(b, ar, ac) != Cell::Empty) continue;
+        Board pb = b;
+        pb.set(t, Cell::Empty);
+        pb.set(sq(ar, ac), Cell::Troll);
+        out.push_back(pb);
+    }
+}
+
 } // namespace
 
 std::vector<Move> generate_moves(const Board& b, Side side) {
@@ -96,6 +135,17 @@ std::vector<Move> generate_moves(const Board& b, Side side) {
         if (b.at(s) != mover) continue;
         if (side == Side::Dwarf) gen_dwarf_moves(b, s, out);
         else                     gen_troll_moves(b, s, out);
+    }
+    return out;
+}
+
+std::vector<Board> generate_unmoves(const Board& b, Side mover) {
+    std::vector<Board> out;
+    const Cell piece = (mover == Side::Dwarf) ? Cell::Dwarf : Cell::Troll;
+    for (Square s = 0; s < NUM_CELLS; ++s) {
+        if (b.at(s) != piece) continue;
+        if (mover == Side::Dwarf) gen_dwarf_unmoves(b, s, out);
+        else                      gen_troll_unmoves(b, s, out);
     }
     return out;
 }

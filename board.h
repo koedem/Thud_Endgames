@@ -67,6 +67,9 @@ public:
     int  count(Cell v) const;
     std::string to_string() const;
 
+    bool operator==(const Board& o) const { return cells_ == o.cells_; }
+    bool operator!=(const Board& o) const { return cells_ != o.cells_; }
+
     // Squares a piece could ever stand on (octagon minus the Thudstone).
     static int playable_squares();
 

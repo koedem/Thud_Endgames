@@ -28,6 +28,16 @@ struct Move {
 std::vector<Move> generate_moves(const Board& b, Side side);
 Board             apply_move(const Board& b, const Move& m, Side side);
 
+// Quiet (non-capturing) predecessors of `b`, assuming `mover` made the last
+// move (so in `b` it is other(mover) to move). Each returned board `pb`
+// satisfies: some quiet move by `mover` turns `pb` into `b`.
+//
+// Capturing moves (dwarf hurls, troll shoves, and troll steps that take a
+// dwarf) are never quiet and are intentionally excluded: in retrograde solving
+// they cross material classes and enter as boundary lookups, not as same-class
+// predecessors.
+std::vector<Board> generate_unmoves(const Board& b, Side mover);
+
 // Count leaf nodes at exactly `depth`, alternating sides, starting with `side`.
 std::uint64_t perft(const Board& b, Side side, int depth);
 

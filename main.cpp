@@ -345,6 +345,50 @@ static int run_tests() {
                   "/" + std::to_string(s1.size()) + ")");
     }
 
+    // ---- Un-move (predecessor) generator ----
+    // generate_unmoves(b, mover) must return exactly the quiet predecessors of
+    // b over `mover`'s moves: sound (each emitted board really has a quiet move
+    // to b) and complete (every quiet move into b is emitted).
+    {
+        auto contains = [](const std::vector<Board>& v, const Board& b) {
+            for (const Board& x : v) if (x == b) return true;
+            return false;
+        };
+        auto check_unmoves = [&](EndgameIndex& idx, std::uint64_t code,
+                                 bool& sound, bool& complete) {
+            auto [b, stm] = idx.unrank(code);
+            for (Side mover : {Side::Dwarf, Side::Troll}) {
+                // sound: each predecessor has a quiet forward move back to b.
+                for (const Board& qb : generate_unmoves(b, mover)) {
+                    bool ok = false;
+                    for (const Move& m : generate_moves(qb, mover))
+                        if (m.n_captures == 0 && apply_move(qb, m, mover) == b) { ok = true; break; }
+                    if (!ok) sound = false;
+                }
+                // complete: every quiet move from b is reversible back to b.
+                for (const Move& m : generate_moves(b, mover)) {
+                    if (m.n_captures != 0) continue;
+                    if (!contains(generate_unmoves(apply_move(b, m, mover), mover), b))
+                        complete = false;
+                }
+            }
+        };
+
+        EndgameIndex i1(1);
+        bool s1ok = true, c1ok = true;
+        for (std::uint64_t p = 0; p < i1.size(); ++p) check_unmoves(i1, p, s1ok, c1ok);
+        check(s1ok, "k=1: un-moves sound (all positions)");
+        check(c1ok, "k=1: un-moves complete (all positions)");
+
+        EndgameIndex i2(2);
+        std::mt19937_64 rng(99);
+        std::uniform_int_distribution<std::uint64_t> pick(0, i2.size() - 1);
+        bool s2ok = true, c2ok = true;
+        for (int t = 0; t < 100000; ++t) check_unmoves(i2, pick(rng), s2ok, c2ok);
+        check(s2ok, "k=2: un-moves sound (100k sample)");
+        check(c2ok, "k=2: un-moves complete (100k sample)");
+    }
+
     // ---- Retrograde solver: 1 dwarf vs k trolls ----
     using clock = std::chrono::steady_clock;
 
