@@ -417,7 +417,7 @@ static int run_tests() {
     }
 
     // Symmetry-folded solves -- these are the tables we keep and scale.
-    auto timed_solve = [&](int k, const Table* prev, const char* tag) {
+    auto timed_solve = [&](int k, const Table* prev) {
         const auto start = clock::now();
         Table tab = solve_endgame<SymIndex>(k, prev);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -441,7 +441,7 @@ static int run_tests() {
         check(m1, "k=1: sym solver matches full solver (all positions)");
     }
 
-    Table s2 = timed_solve(2, &s1, "k2");
+    Table s2 = timed_solve(2, &s1);
     verify_sym_class(s2, s1, 2, {-8, -7, -4, -3, 1});
 
     verify_dtc(s1, s0, 1);
