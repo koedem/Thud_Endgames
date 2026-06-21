@@ -447,6 +447,32 @@ static int run_tests() {
     verify_dtc(s1, s0, 1);
     verify_dtc(s2, s1, 2);
 
+    // ---- Graph-free retrograde driver: must reproduce the reference solver ----
+    {
+        Table r0 = solve_endgame_retro<SymIndex>(0, nullptr);
+        Table r1 = solve_endgame_retro<SymIndex>(1, &r0);
+        check(r1.value == s1.value && r1.dtc == s1.dtc,
+              "k=1: retrograde driver matches reference (value+DTC)");
+
+        // Exhaustive on the full (unfolded) index for k=1.
+        Table f0  = solve_endgame_retro<EndgameIndex>(0, nullptr);
+        Table f1r = solve_endgame_retro<EndgameIndex>(1, &f0);
+        check(f1r.value == t1.value && f1r.dtc == t1.dtc,
+              "k=1: retrograde matches full-index reference (all positions)");
+
+        // k=2 sym cross-check is the meaningful one but slower graph-free, so
+        // gate it (like the full-index solve) to keep the default suite fast.
+        if (std::getenv("THUD_FULL")) {
+            const auto start = clock::now();
+            Table r2 = solve_endgame_retro<SymIndex>(2, &r1);
+            std::cout << "  k=2 (sym, retrograde) solved in "
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(
+                             clock::now() - start).count() << " ms\n";
+            check(r2.value == s2.value && r2.dtc == s2.dtc,
+                  "k=2: retrograde driver matches reference (value+DTC)");
+        }
+    }
+
     // Optional: the full (unfolded) k=2 solve + cross-check. Slow (~45s), so it
     // is gated behind THUD_FULL=1; the fold is already proven at k=1 above.
     if (std::getenv("THUD_FULL")) {

@@ -153,6 +153,155 @@ Table solve_endgame(int k, const Table* prev) {
     return out;
 }
 
+// Graph-free retrograde solver: identical result to solve_endgame, but never
+// materializes the forward successor graph. Instead it regenerates a position's
+// forward moves on demand and propagates changes backwards through quiet
+// predecessors (generate_unmoves). This removes the CSR memory ceiling that
+// makes k>=4 infeasible for solve_endgame.
+//
+// Captures are handled exactly as before: a per-position `resolve` value (best
+// immediate capture) folded into the minimax. Only quiet, in-class edges are
+// followed backwards, which is why the quiet-only un-move generator suffices.
+template <class Index>
+Table solve_endgame_retro(int k, const Table* prev) {
+    Index               idx(k);
+    const std::uint64_t S    = idx.size();
+    const std::uint64_t half = idx.per_side();
+    const int           M    = 1 - 4 * k;
+
+    Table out{k, std::vector<int16_t>(S, static_cast<int16_t>(M))};
+    if (k == 0) {
+        std::fill(out.value.begin(), out.value.end(), static_cast<int16_t>(1));
+        out.dtc.assign(S, DTC_INF);
+        return out;
+    }
+
+    Index             prev_idx(k - 1);
+    constexpr int     NEG_INF = std::numeric_limits<int>::min();
+    constexpr int     POS_INF = std::numeric_limits<int>::max();
+    constexpr int16_t NO_CAP  = std::numeric_limits<int16_t>::min();
+
+    // Per-position value of the best immediate capture (NO_CAP if none).
+    std::vector<int16_t> resolve(S, NO_CAP);
+
+    std::vector<std::uint64_t> stack;        // worklist of changed positions
+    std::vector<std::uint8_t>  inq(S, 0);
+    auto push = [&](std::uint64_t q) { if (!inq[q]) { inq[q] = 1; stack.push_back(q); } };
+
+    // Pass 1: resolve[] + seed the worklist with capture-grounded values.
+    // With all quiet successors still at M, the initial minimax reduces to a
+    // comparison of resolve[] against M.
+    for (std::uint64_t p = 0; p < S; ++p) {
+        auto [b, stm] = idx.unrank(p);
+        const std::vector<Move> moves = generate_moves(b, stm);
+        if (stm == Side::Dwarf) {
+            int best = NEG_INF;
+            for (const Move& m : moves)
+                if (m.n_captures > 0)
+                    best = std::max(best, int(prev->value[prev_idx.rank(
+                                              apply_move(b, m, Side::Dwarf), Side::Troll)]));
+            if (best != NEG_INF) {
+                resolve[p] = static_cast<int16_t>(best);
+                if (best > M) { out.value[p] = resolve[p]; push(p); }
+            }
+        } else {
+            for (const Move& m : moves)
+                if (m.n_captures > 0) { resolve[p] = static_cast<int16_t>(-4 * k); break; }
+            if (resolve[p] != NO_CAP) { out.value[p] = resolve[p]; push(p); } // -4k < M
+        }
+    }
+
+    // Recompute a position's value from current neighbours (regenerating moves).
+    auto recompute_value = [&](std::uint64_t q) -> int {
+        auto [b, stm] = idx.unrank(q);
+        const std::vector<Move> moves = generate_moves(b, stm);
+        if (stm == Side::Dwarf) {
+            int best = (resolve[q] == NO_CAP) ? NEG_INF : int(resolve[q]);
+            for (const Move& m : moves)
+                if (m.n_captures == 0)
+                    best = std::max(best, int(out.value[idx.rank(
+                                       apply_move(b, m, Side::Dwarf), Side::Troll)]));
+            return best == NEG_INF ? M : best;
+        }
+        int best = (resolve[q] == NO_CAP) ? POS_INF : int(resolve[q]);
+        for (const Move& m : moves)
+            if (m.n_captures == 0)
+                best = std::min(best, int(out.value[idx.rank(
+                                   apply_move(b, m, Side::Troll), Side::Dwarf)]));
+        return best == POS_INF ? M : best;
+    };
+
+    // Pass 2: propagate. A position is re-evaluated only when one of its quiet
+    // successors changed; we reach those via the quiet predecessors of the node
+    // that changed.
+    while (!stack.empty()) {
+        const std::uint64_t p = stack.back();
+        stack.pop_back();
+        inq[p] = 0;
+        auto [b, stm] = idx.unrank(p);
+        const Side mover = other(stm); // the side that moved to reach p
+        for (const Board& qb : generate_unmoves(b, mover)) {
+            const std::uint64_t q = idx.rank(qb, mover);
+            const int nv = recompute_value(q);
+            if (nv != int(out.value[q])) { out.value[q] = static_cast<int16_t>(nv); push(q); }
+        }
+    }
+
+    // ---- DTC: distance to the next capture along optimal lines ----
+    out.dtc.assign(S, DTC_INF);
+    auto recompute_dtc = [&](std::uint64_t q) -> std::uint16_t {
+        const int v = out.value[q];
+        if (v == M) return DTC_INF;
+        auto [b, stm] = idx.unrank(q);
+        const bool dwarf_to_move = (q < half);
+        const bool troll_converts = (v < M);
+        const bool converter = dwarf_to_move ? !troll_converts : troll_converts;
+        const bool cap_optimal = (resolve[q] != NO_CAP && int(resolve[q]) == v);
+        const std::vector<Move> moves = generate_moves(b, stm);
+
+        if (converter) { // minimize distance to the capture
+            std::uint32_t best = cap_optimal ? 1u : DTC_INF;
+            for (const Move& m : moves)
+                if (m.n_captures == 0) {
+                    const std::uint64_t c = idx.rank(apply_move(b, m, stm), other(stm));
+                    if (out.value[c] == v && out.dtc[c] != DTC_INF)
+                        best = std::min(best, std::uint32_t(out.dtc[c]) + 1u);
+                }
+            return static_cast<std::uint16_t>(std::min<std::uint32_t>(best, DTC_INF));
+        }
+        std::uint32_t mx = cap_optimal ? 1u : 0u; // defender: maximize delay
+        for (const Move& m : moves)
+            if (m.n_captures == 0) {
+                const std::uint64_t c = idx.rank(apply_move(b, m, stm), other(stm));
+                if (out.value[c] == v) {
+                    if (out.dtc[c] == DTC_INF) return DTC_INF; // can hold forever
+                    mx = std::max(mx, std::uint32_t(out.dtc[c]) + 1u);
+                }
+            }
+        return (mx > 0) ? static_cast<std::uint16_t>(mx) : DTC_INF;
+    };
+
+    std::fill(inq.begin(), inq.end(), 0);
+    stack.clear();
+    for (std::uint64_t p = 0; p < S; ++p) {
+        const std::uint16_t d = recompute_dtc(p);
+        if (d != DTC_INF) { out.dtc[p] = d; push(p); }
+    }
+    while (!stack.empty()) {
+        const std::uint64_t p = stack.back();
+        stack.pop_back();
+        inq[p] = 0;
+        auto [b, stm] = idx.unrank(p);
+        const Side mover = other(stm);
+        for (const Board& qb : generate_unmoves(b, mover)) {
+            const std::uint64_t q = idx.rank(qb, mover);
+            const std::uint16_t nd = recompute_dtc(q);
+            if (nd != out.dtc[q]) { out.dtc[q] = nd; push(q); }
+        }
+    }
+    return out;
+}
+
 } // namespace thud
 
 #endif // THUD_SOLVER_H
