@@ -229,53 +229,67 @@ Table solve_endgame_retro(int k, const Table* prev) {
     report("pass1", t_phase);
 
     // Operation counters (gated by THUD_TIMING) to locate the hotspot.
-    std::uint64_t c_pops = 0, c_recompute = 0, c_succ_rank = 0, c_min_update = 0;
+    std::uint64_t c_pops = 0, c_recompute = 0, c_succ_rank = 0, c_min_update = 0,
+                  c_decr = 0;
 
-    // Recompute a position's value from current neighbours. Successors are ranked
+    // Counting method: for each dwarf (maximizing) node q, nsupport[q] holds the
+    // number of DISTINCT quiet-successor codes currently at value[q]. When a
+    // successor drops off the max that costs O(1) (a decrement) instead of a
+    // rescan; only when the count reaches 0 -- and resolve[] does not hold the
+    // value -- must q actually be rescanned. Counts are created lazily, on the
+    // first supporter drop (NSUP_UNKNOWN until then). Distinct codes, not moves:
+    // symmetry folding can map several children of one canonical board to one
+    // code, which pops (and thus decrements) only once.
+    constexpr std::uint8_t NSUP_UNKNOWN = 0xFF; // > max quiet dwarf mobility
+    std::vector<std::uint8_t> nsupport(half, NSUP_UNKNOWN);
+
+    // lastv[c - half]: the value of troll-to-move node c as of its last pop,
+    // i.e. the value its predecessors have last been told about. Dwarf rescans
+    // read lastv (not value[]) so counts stay consistent with the pop-time
+    // decrements: every lastv drop is broadcast with its old value in hand.
+    // Pending queue entries close any lastv/value gap when they pop.
+    std::vector<int16_t> lastv(half, static_cast<int16_t>(M));
+
+    // Rescan a dwarf (maximizing) node: value = max(resolve, quiet successors),
+    // counting the distinct successor codes at that max. Successors are ranked
     // directly from compact piece-indices (rank_pieces) rather than building a
     // board per move and re-scanning it -- a quiet move only shifts one piece.
-    std::array<int, MAX_K> trolls_buf{};
-    auto recompute_value = [&](std::uint64_t q) -> int {
+    std::array<int, MAX_K>        trolls_buf{};
+    std::array<std::uint64_t, 64> at_max{}; // >= max quiet dwarf mobility (~56)
+    auto rescan_dwarf = [&](std::uint64_t q) {
         ++c_recompute;
-        auto [b, stm] = idx.unrank(q);
+        auto [b, stm] = idx.unrank(q); // stm == Side::Dwarf
         int dwarf_si = 0, tc = 0;
         for (Square s = 0; s < NUM_CELLS; ++s) {
             const Cell c = b.at(s);
             if (c == Cell::Troll)      trolls_buf[tc++] = square_index(s);
             else if (c == Cell::Dwarf) dwarf_si = square_index(s);
         }
-        const std::vector<Move> moves = generate_moves(b, stm);
-
-        if (stm == Side::Dwarf) { // only the dwarf moves; troll set is unchanged
-            int best = (resolve[q] == NO_CAP) ? NEG_INF : int(resolve[q]);
-            for (const Move& m : moves)
-                if (m.n_captures == 0) {
-                    ++c_succ_rank;
-                    const int nd = square_index(m.to);
-                    best = std::max(best, int(out.value[
-                        idx.rank_pieces(nd, trolls_buf.data(), tc, Side::Troll)]));
-                }
-            return best == NEG_INF ? M : best;
-        }
-        int best = (resolve[q] == NO_CAP) ? POS_INF : int(resolve[q]);
-        for (const Move& m : moves) // one troll moves from -> to
+        int best = NEG_INF, n_at = 0;
+        for (const Move& m : generate_moves(b, Side::Dwarf))
             if (m.n_captures == 0) {
                 ++c_succ_rank;
-                const int fr = square_index(m.from), to = square_index(m.to);
-                for (int j = 0; j < tc; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
-                best = std::min(best, int(out.value[
-                    idx.rank_pieces(dwarf_si, trolls_buf.data(), tc, Side::Dwarf)]));
-                for (int j = 0; j < tc; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
+                const std::uint64_t c = idx.rank_pieces(
+                    square_index(m.to), trolls_buf.data(), tc, Side::Troll);
+                const int v = int(lastv[c - half]);
+                if (v > best) { best = v; n_at = 1; at_max[0] = c; }
+                else if (v == best) {
+                    bool seen = false;
+                    for (int j = 0; j < n_at; ++j) if (at_max[j] == c) { seen = true; break; }
+                    if (!seen) at_max[n_at++] = c;
+                }
             }
-        return best == POS_INF ? M : best;
+        if (resolve[q] != NO_CAP && int(resolve[q]) > best) { best = int(resolve[q]); n_at = 0; }
+        if (best == NEG_INF) best = M; // no moves at all
+        nsupport[q] = static_cast<std::uint8_t>(n_at);
+        if (best != int(out.value[q])) { out.value[q] = static_cast<int16_t>(best); push(q); }
     };
 
-    // Pass 2: propagate. A position is re-evaluated only when one of its quiet
-    // successors changed; we reach those via the quiet predecessors of the node
-    // that changed. All values are monotonically non-increasing here, so a
-    // troll (minimizing) predecessor needs no recompute: its new value is just
-    // min(old, value[p]). Only dwarf (maximizing) predecessors require a rescan,
-    // since losing a max-supporting successor forces a search for the new best.
+    // Pass 2: propagate. All values are monotonically non-increasing here.
+    // A troll (minimizing) predecessor needs no recompute: its new value is
+    // min(old, value[p]). A dwarf (maximizing) predecessor is only affected
+    // when the successor drops off its max (old == value[q]), and even then a
+    // decrement usually suffices; rescans happen only on support depletion.
     t_phase = now();
     while (!stack.empty()) {
         const std::uint64_t p = stack.back();
@@ -283,16 +297,28 @@ Table solve_endgame_retro(int k, const Table* prev) {
         inq[p] = 0;
         ++c_pops;
         auto [b, stm] = idx.unrank(p);
-        const Side mover = other(stm); // the side that moved to reach p
-        const int  vp    = int(out.value[p]);
-        for (const Board& qb : generate_unmoves(b, mover)) {
-            const std::uint64_t q = idx.rank(qb, mover);
-            if (mover == Side::Troll) { // minimizing predecessor: O(1) incremental
+        if (stm == Side::Dwarf) { // predecessors are troll (min) nodes
+            const int vp = int(out.value[p]);
+            for (const Board& qb : generate_unmoves(b, Side::Troll)) {
+                const std::uint64_t q = idx.rank(qb, Side::Troll);
                 ++c_min_update;
                 if (vp < int(out.value[q])) { out.value[q] = static_cast<int16_t>(vp); push(q); }
-            } else {                    // maximizing predecessor: rescan
-                const int nv = recompute_value(q);
-                if (nv != int(out.value[q])) { out.value[q] = static_cast<int16_t>(nv); push(q); }
+            }
+        } else { // p troll-to-move: publish to lastv, notify dwarf (max) preds
+            const int old = int(lastv[p - half]);
+            lastv[p - half] = out.value[p];
+            for (const Board& qb : generate_unmoves(b, Side::Dwarf)) {
+                const std::uint64_t q = idx.rank(qb, Side::Dwarf);
+                if (int(out.value[q]) != old) continue; // p was not a top supporter
+                const std::uint8_t c = nsupport[q];
+                if (c == NSUP_UNKNOWN) { rescan_dwarf(q); continue; } // lazy init
+                if (c == 0) continue; // depleted before; resolve[] holds the value
+                nsupport[q] = c - 1;
+                ++c_decr;
+                if (c == 1) { // support depleted: value must drop, unless resolve holds it
+                    if (resolve[q] != NO_CAP && int(resolve[q]) == int(out.value[q])) continue;
+                    rescan_dwarf(q);
+                }
             }
         }
     }
@@ -300,9 +326,10 @@ Table solve_endgame_retro(int k, const Table* prev) {
     report("pass2", t_phase);
     if (timing)
         std::fprintf(stderr,
-                     "  [retro k=%d] pass2 ops: pops=%llu recompute=%llu succ_rank=%llu min_upd=%llu\n",
+                     "  [retro k=%d] pass2 ops: pops=%llu recompute=%llu succ_rank=%llu min_upd=%llu decr=%llu\n",
                      k, (unsigned long long)c_pops, (unsigned long long)c_recompute,
-                     (unsigned long long)c_succ_rank, (unsigned long long)c_min_update);
+                     (unsigned long long)c_succ_rank, (unsigned long long)c_min_update,
+                     (unsigned long long)c_decr);
 
     // ---- DTC: distance to the next capture along optimal lines ----
     out.dtc.assign(S, DTC_INF);
