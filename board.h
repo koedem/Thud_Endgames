@@ -55,9 +55,24 @@ constexpr bool on_board(int r, int c) {
 
 constexpr bool is_stone(int r, int c) { return r == CENTER && c == CENTER; }
 
+namespace detail {
+// The empty board's cell layout, computed at compile time so Board() is a
+// plain 225-byte copy (it is constructed in the solvers' innermost loops).
+inline constexpr std::array<Cell, NUM_CELLS> EMPTY_BOARD = [] {
+    std::array<Cell, NUM_CELLS> a{};
+    for (int r = 0; r < BOARD_DIM; ++r)
+        for (int c = 0; c < BOARD_DIM; ++c)
+            a[sq(r, c)] = !on_board(r, c) ? Cell::Void
+                        : is_stone(r, c)  ? Cell::Stone
+                                          : Cell::Empty;
+    return a;
+}();
+} // namespace detail
+
 class Board {
 public:
-    Board();  // geometry set up: Void corners, central Stone, rest Empty
+    // Geometry set up: Void corners, central Stone, rest Empty.
+    constexpr Board() : cells_(detail::EMPTY_BOARD) {}
 
     Cell at(Square s)      const { return cells_[s]; }
     Cell at(int r, int c)  const { return cells_[sq(r, c)]; }

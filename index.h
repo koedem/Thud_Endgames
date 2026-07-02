@@ -9,14 +9,55 @@
 
 namespace thud {
 
-// Enumeration of the occupiable squares (the octagon minus the Thudstone).
-int    num_squares();           // == 164
-Square nth_square(int i);        // square-index [0,num_squares) -> board Square
-int    square_index(Square s);  // board Square -> square-index, or -1
-
 inline constexpr int MAX_K = 16; // largest supported troll count
 
-std::uint64_t binomial(int n, int r); // C(n,r) for 0 <= r <= 16, else 0
+namespace detail {
+
+// Compile-time geometry enumeration and binomial table. The accessors below
+// are the innermost operations of the solvers; as compile-time data with
+// inline accessors they reduce to plain array loads (as out-of-line functions
+// behind static-init guards they dominated the retro profile).
+struct Geo {
+    std::array<Square, 164>    squares{}; // exactly the occupiable squares
+    std::array<int, NUM_CELLS> to_idx{};
+    int                        n = 0;
+    constexpr Geo() {
+        for (auto& x : to_idx) x = -1;
+        for (int r = 0; r < BOARD_DIM; ++r)
+            for (int c = 0; c < BOARD_DIM; ++c)
+                if (on_board(r, c) && !is_stone(r, c)) {
+                    to_idx[sq(r, c)] = n;
+                    squares[n++]     = sq(r, c);
+                }
+    }
+};
+inline constexpr Geo GEO{};
+
+// C(n, r) for n <= 164, r <= MAX_K. The large-r middle of Pascal's triangle
+// is never built, so nothing overflows uint64.
+struct Binom {
+    std::array<std::array<std::uint64_t, MAX_K + 1>, 165> c{};
+    constexpr Binom() {
+        for (int i = 0; i < 165; ++i) {
+            c[i][0] = 1;
+            for (int j = 1; j <= MAX_K; ++j)
+                c[i][j] = i ? c[i - 1][j - 1] + c[i - 1][j] : 0;
+        }
+    }
+};
+inline constexpr Binom BINOM{};
+
+} // namespace detail
+
+// Enumeration of the occupiable squares (the octagon minus the Thudstone).
+constexpr int    num_squares()          { return detail::GEO.n; } // == 164
+constexpr Square nth_square(int i)      { return detail::GEO.squares[i]; }
+constexpr int    square_index(Square s) { return detail::GEO.to_idx[s]; }
+
+// C(n,r) for 0 <= r <= MAX_K, else 0.
+constexpr std::uint64_t binomial(int n, int r) {
+    return (n < 0 || r < 0 || r > MAX_K || r > n) ? 0 : detail::BINOM.c[n][r];
+}
 
 // Bijective indexing for the "1 dwarf vs k trolls" material class.
 //

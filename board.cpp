@@ -5,18 +5,6 @@
 
 namespace thud {
 
-Board::Board() {
-    for (int r = 0; r < BOARD_DIM; ++r) {
-        for (int c = 0; c < BOARD_DIM; ++c) {
-            Cell v;
-            if (!on_board(r, c))      v = Cell::Void;
-            else if (is_stone(r, c))  v = Cell::Stone;
-            else                      v = Cell::Empty;
-            cells_[sq(r, c)] = v;
-        }
-    }
-}
-
 int Board::count(Cell v) const {
     int n = 0;
     for (Cell c : cells_) if (c == v) ++n;
