@@ -317,7 +317,14 @@ Table solve_endgame_retro(int k, const Table* prev) {
     // whose dwarf sits on a mirror axis occupies two slots, and reverse edges
     // from a child's canonical board can land on either twin. Delivering to
     // just one would starve the other of its supporters' drops.
-    std::uint64_t twin[2];
+    //
+    // Predecessors are ranked from piece deltas: p's piece list is extracted
+    // once per pop, and each quiet un-move shifts a single piece (make/unmake
+    // on the buffer). No predecessor board is ever materialized. The pop loop
+    // has its own piece buffer -- rescan_dwarf clobbers trolls_buf mid-loop.
+    std::uint64_t                    twin[2];
+    std::array<UnMove, MAX_UNMOVES>  unmoves{};
+    std::array<int, MAX_K>           p_trolls{};
     t_phase = now();
     while (!stack.empty()) {
         const std::uint64_t p = stack.back();
@@ -325,21 +332,33 @@ Table solve_endgame_retro(int k, const Table* prev) {
         inq[p] = 0;
         ++c_pops;
         auto [b, stm] = idx.unrank(p);
-        if (stm == Side::Dwarf) { // predecessors are troll (min) nodes
+        int p_dwarf = 0, tc = 0;
+        for (Square s = 0; s < NUM_CELLS; ++s) {
+            const Cell c = b.at(s);
+            if (c == Cell::Troll)      p_trolls[tc++] = square_index(s);
+            else if (c == Cell::Dwarf) p_dwarf = square_index(s);
+        }
+        if (stm == Side::Dwarf) { // troll moved: predecessors are troll (min) nodes
             const int vp = int(out.value[p]);
-            for (const Board& qb : generate_unmoves(b, Side::Troll)) {
-                const int nq = idx.rank_all(qb, Side::Troll, twin);
+            const int nu = generate_unmoves(b, Side::Troll, unmoves.data());
+            for (int u = 0; u < nu; ++u) {
+                const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
+                for (int j = 0; j < tc; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
+                const int nq = idx.rank_all(p_dwarf, p_trolls.data(), tc, Side::Troll, twin);
+                for (int j = 0; j < tc; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
                 for (int i = 0; i < nq; ++i) {
                     const std::uint64_t q = twin[i];
                     ++c_min_update;
                     if (vp < int(out.value[q])) { out.value[q] = static_cast<int16_t>(vp); push(q); }
                 }
             }
-        } else { // p troll-to-move: publish to lastv, notify dwarf (max) preds
+        } else { // dwarf moved: publish to lastv, notify dwarf (max) preds
             const int old = int(lastv[p - half]);
             lastv[p - half] = out.value[p];
-            for (const Board& qb : generate_unmoves(b, Side::Dwarf)) {
-                const int nq = idx.rank_all(qb, Side::Dwarf, twin);
+            const int nu = generate_unmoves(b, Side::Dwarf, unmoves.data());
+            for (int u = 0; u < nu; ++u) { // only the dwarf differs from p
+                const int nq = idx.rank_all(square_index(unmoves[u].from),
+                                            p_trolls.data(), tc, Side::Dwarf, twin);
                 for (int i = 0; i < nq; ++i) {
                     const std::uint64_t q = twin[i];
                     if (int(out.value[q]) != old) continue; // p was not a top supporter
@@ -469,8 +488,24 @@ Table solve_endgame_retro(int k, const Table* prev) {
             (lastd[p] == DTC_INF) ? DTC_INF : std::uint32_t(lastd[p]) + 1u;
         const std::uint16_t nd = out.dtc[p]; // finite: only value!=M nodes get pushed
         lastd[p] = nd;
-        for (const Board& qb : generate_unmoves(b, mover)) {
-            const int nq = idx.rank_all(qb, mover, twin); // every twin slot
+        int p_dwarf = 0, tc = 0;
+        for (Square s = 0; s < NUM_CELLS; ++s) {
+            const Cell c = b.at(s);
+            if (c == Cell::Troll)      p_trolls[tc++] = square_index(s);
+            else if (c == Cell::Dwarf) p_dwarf = square_index(s);
+        }
+        const int nu = generate_unmoves(b, mover, unmoves.data());
+        for (int u = 0; u < nu; ++u) {
+            int nq;
+            if (mover == Side::Dwarf) { // only the dwarf differs from p
+                nq = idx.rank_all(square_index(unmoves[u].from),
+                                  p_trolls.data(), tc, Side::Dwarf, twin);
+            } else {
+                const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
+                for (int j = 0; j < tc; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
+                nq = idx.rank_all(p_dwarf, p_trolls.data(), tc, Side::Troll, twin);
+                for (int j = 0; j < tc; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
+            }
             for (int i = 0; i < nq; ++i) {
                 const std::uint64_t q = twin[i];
                 if (int(out.value[q]) != vp) continue; // edge not value-preserving
