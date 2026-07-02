@@ -36,6 +36,18 @@ public:
     // need not be sorted. Equivalent to rank() on the corresponding board.
     std::uint64_t rank_pieces(int dwarf, const int* trolls, int tc, Side stm) const;
 
+    // Same interface as SymIndex::rank_all: every slot code of the position's
+    // class. Without folding that is always exactly one code.
+    int rank_all(int dwarf, const int* trolls, int tc, Side stm,
+                 std::uint64_t out[2]) const {
+        out[0] = rank_pieces(dwarf, trolls, tc, stm);
+        return 1;
+    }
+    int rank_all(const Board& b, Side stm, std::uint64_t out[2]) const {
+        out[0] = rank(b, stm);
+        return 1;
+    }
+
     int k() const { return k_; }
 
 private:

@@ -35,6 +35,15 @@ public:
     // rank() on the corresponding board (canonicalizes internally).
     std::uint64_t rank_pieces(int dwarf, const int* trolls, int tc, Side stm) const;
 
+    // All slot codes of the position's symmetry class, written to out[0..n).
+    // Returns n = 1 for a generic dwarf square; n = 2 when the dwarf sits on a
+    // mirror axis or diagonal, where the residual reflection is deliberately
+    // not deduped and the class occupies two slots (out[0] == rank()'s code).
+    // Retrograde propagation must deliver events to every slot of a class.
+    int rank_all(int dwarf, const int* trolls, int tc, Side stm,
+                 std::uint64_t out[2]) const;
+    int rank_all(const Board& b, Side stm, std::uint64_t out[2]) const;
+
     int k() const { return k_; }
 
 private:

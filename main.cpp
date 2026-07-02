@@ -6,6 +6,7 @@
 #include <iostream>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -329,6 +330,29 @@ static int run_tests() {
         }
     }
 
+    // ---- rank_all returns exactly the class's slot codes ----
+    // The slot set of a position class is {rank(g(B)) : g in D4}: one code for
+    // a generic dwarf square, two (twins) when the dwarf is on a mirror axis.
+    {
+        std::mt19937_64 rng(31337);
+        bool ok = true, saw_twin = false;
+        for (int kk : {1, 2, 3}) {
+            SymIndex idx(kk);
+            std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
+            for (int t = 0; t < 20000 && ok; ++t) {
+                auto [b, stm] = idx.unrank(pick(rng));
+                std::set<std::uint64_t> brute;
+                for (int g = 0; g < 8; ++g) brute.insert(idx.rank(sym_transform(b, g), stm));
+                std::uint64_t twin[2];
+                const int n = idx.rank_all(b, stm, twin);
+                std::set<std::uint64_t> got(twin, twin + n);
+                if (got != brute) ok = false;
+                if (n == 2) saw_twin = true;
+            }
+        }
+        check(ok && saw_twin, "rank_all == {rank(g(B))} incl. axis twins (k=1..3, 20k each)");
+    }
+
     // ---- D4 symmetry index ----
     {
         std::mt19937_64 rng(7);
@@ -572,12 +596,15 @@ static int run_tests() {
 }
 
 // Solve classes k = 0..max_k on the folded index and write them to `dir`.
-static int cmd_solve(int max_k, const std::string& dir) {
+// `csr` selects the graph-caching reference solver (memory-hungry; kept as the
+// cross-check spec); the default is the graph-free retrograde driver.
+static int cmd_solve(int max_k, const std::string& dir, bool csr) {
     std::filesystem::create_directories(dir);
     Table prev;
     for (int k = 0; k <= max_k; ++k) {
         const auto start = sclock::now();
-        Table t = solve_endgame<SymIndex>(k, k == 0 ? nullptr : &prev);
+        Table t = csr ? solve_endgame<SymIndex>(k, k == 0 ? nullptr : &prev)
+                      : solve_endgame_retro<SymIndex>(k, k == 0 ? nullptr : &prev);
         const long ms = ms_since(start);
         save_table(t, table_path(dir, k));
         std::cout << "k=" << k << ": " << t.value.size() << " entries, " << ms
@@ -779,7 +806,9 @@ static int cmd_demo(const std::string& dir, int max_k) {
 int main(int argc, char** argv) {
     const std::string cmd = (argc >= 2) ? argv[1] : "test";
     try {
-        if (cmd == "solve" && argc >= 4) return cmd_solve(std::stoi(argv[2]), argv[3]);
+        if (cmd == "solve" && argc >= 4)
+            return cmd_solve(std::stoi(argv[2]), argv[3],
+                             argc >= 5 && std::string(argv[4]) == "csr");
         if (cmd == "probe" && argc >= 4) return cmd_probe(argv[2], std::stoi(argv[3]));
         if (cmd == "demo"  && argc >= 4) return cmd_demo(argv[2], std::stoi(argv[3]));
         if (cmd == "show"  && argc >= 5)
@@ -791,7 +820,7 @@ int main(int argc, char** argv) {
     }
     std::cerr << "usage:\n"
                  "  " << argv[0] << " test\n"
-                 "  " << argv[0] << " solve <max_k> <dir>\n"
+                 "  " << argv[0] << " solve <max_k> <dir> [csr]\n"
                  "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"
                  "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show /tmp/thud_tb t D05 T18 T32 T35\n";
