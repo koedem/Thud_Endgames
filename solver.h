@@ -594,18 +594,67 @@ Table solve_endgame_retro(int k, const Table* prev) {
         }
     };
 
-    // dtc-init: with every successor still at INF, a converter's DTC is 1 when
-    // its optimal capture is immediate (no successor ranking needed at all),
-    // INF otherwise; defenders get one consistent scan that doubles as their
-    // support-count initialization.
+    // Init scan for a converter without an immediate capture: DTC = min over
+    // value-preserving quiet successors of lastd+1 (no support count needed,
+    // the min-rule handles later drops in O(1)). Finite only when some
+    // successor is already published, i.e. an immediate-capture seed.
+    auto scan_converter = [&](std::uint64_t q) {
+        const int v = int(out.value[q]);
+        int dwarf_si = 0;
+        const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
+        const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
+        const Square dsq = nth_square(dwarf_si);
+        for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
+        std::uint32_t best = DTC_INF;
+        const int nm = quiet_moves_1d(b, stm, dsq, tsq_buf.data(), k, moves_buf.data());
+        for (int u = 0; u < nm; ++u) {
+            std::uint64_t c;
+            if (stm == Side::Dwarf)
+                c = idx.rank_pieces(square_index(moves_buf[u].to), trolls_buf.data(), k, Side::Troll);
+            else {
+                const int fr = square_index(moves_buf[u].from), to = square_index(moves_buf[u].to);
+                for (int j = 0; j < k; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
+                c = idx.rank_pieces(dwarf_si, trolls_buf.data(), k, Side::Dwarf);
+                for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
+            }
+            if (int(out.value[c]) != v) continue; // not value-preserving
+            if (lastd[c] != DTC_INF) best = std::min(best, std::uint32_t(lastd[c]) + 1u);
+        }
+        if (best < DTC_INF) {
+            out.dtc[q] = static_cast<std::uint16_t>(best);
+            push(q);
+        }
+    };
+
+    // dtc-init, sweep 1: immediate-capture converters. DTC 1 is the global
+    // minimum, so these are final; publish them to lastd WITHOUT queueing.
+    // Announcing them through the worklist would rank every predecessor of
+    // millions of seeds only to find that almost none share their value (the
+    // preds of a captured-dwarf node are forced-loss dwarf nodes, of which
+    // there are a few hundred): the init scans below read the published
+    // values directly instead.
     t_phase = now();
     std::fill(inq.begin(), inq.end(), 0);
     stack.clear();
     for (std::uint64_t p = 0; p < S; ++p) {
         const int v = int(out.value[p]);
         if (v == M) continue; // drawn shuffle: DTC_INF
+        if (is_converter(p, v) && cap_optimal(p, v)) {
+            out.dtc[p] = 1;
+            lastd[p]   = 1;
+        }
+    }
+    // dtc-init, sweep 2: one consistent scan of the rest of the decided
+    // region against the published seeds. Defenders double it as their
+    // support-count initialization (counting only still-INF successors) and
+    // go finite immediately when every successor is already published;
+    // remaining converters take a plain min. Only nodes set finite here are
+    // queued, so dtc-prop carries just the DTC > 1 cascade.
+    for (std::uint64_t p = 0; p < S; ++p) {
+        const int v = int(out.value[p]);
+        if (v == M) continue;
         if (is_converter(p, v)) {
-            if (cap_optimal(p, v)) { out.dtc[p] = 1; push(p); }
+            if (!cap_optimal(p, v)) scan_converter(p);
         } else {
             rescan_defender(p);
         }
