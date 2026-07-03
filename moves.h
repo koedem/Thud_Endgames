@@ -56,6 +56,30 @@ int generate_unmoves(const Board& b, Side mover, UnMove* out);
 // Board-materializing form of the above (validation and tests).
 std::vector<Board> generate_unmoves(const Board& b, Side mover);
 
+// ---- 1-dwarf specializations (retrograde solver fast paths) ----
+// These require the board to contain exactly ONE dwarf, at `dwarf_sq`, with
+// the trolls listed in troll_sqs[0..tc); they enumerate straight from the
+// piece list ("adjacent to a dwarf" collapses to one coordinate comparison,
+// and no board scan for pieces is needed). The board is only consulted for
+// square emptiness. The general generate_moves/generate_unmoves remain the
+// spec; these are validated against them.
+
+// True iff the trolls have a capturing move: some troll can step or shove
+// onto an empty square adjacent to the dwarf.
+bool troll_can_capture_1d(const Board& b, Square dwarf_sq);
+
+// Quiet moves of `side` as forward (from,to) deltas: dwarf queen-slides
+// (always quiet) or troll steps to empty squares not adjacent to the dwarf
+// (landing next to it captures; shoves always capture). out needs room for
+// MAX_UNMOVES.
+int quiet_moves_1d(const Board& b, Side side, Square dwarf_sq,
+                   const Square* troll_sqs, int tc, UnMove* out);
+
+// Piece-list form of generate_unmoves: identical output set, without the
+// board scan and adjacency scans.
+int quiet_unmoves_1d(const Board& b, Side mover, Square dwarf_sq,
+                     const Square* troll_sqs, int tc, UnMove* out);
+
 // Count leaf nodes at exactly `depth`, alternating sides, starting with `side`.
 std::uint64_t perft(const Board& b, Side side, int depth);
 

@@ -439,6 +439,80 @@ static int run_tests() {
         check(c2ok, "k=2: un-moves complete (100k sample)");
     }
 
+    // ---- 1-dwarf fast paths match the general generators ----
+    {
+        using FT = std::pair<Square, Square>;
+        std::mt19937_64 rng(555);
+        bool ok_m = true, ok_u = true, ok_c = true, ok_h = true;
+        auto check_1d = [&](const Board& b, Side stm) {
+            Square dwarf_sq = -1;
+            std::array<Square, 16> tsq{};
+            int tc = 0;
+            for (Square s = 0; s < NUM_CELLS; ++s) {
+                if (b.at(s) == Cell::Dwarf)      dwarf_sq = s;
+                else if (b.at(s) == Cell::Troll) tsq[tc++] = s;
+            }
+            std::array<UnMove, MAX_UNMOVES> buf{};
+            // quiet moves == quiet subset of generate_moves
+            std::set<FT> ref, got;
+            for (const Move& m : generate_moves(b, stm))
+                if (m.n_captures == 0) ref.insert({m.from, m.to});
+            int n = quiet_moves_1d(b, stm, dwarf_sq, tsq.data(), tc, buf.data());
+            for (int i = 0; i < n; ++i) got.insert({buf[i].from, buf[i].to});
+            if (got != ref) ok_m = false;
+            // quiet un-moves == generate_unmoves deltas
+            for (Side mover : {Side::Dwarf, Side::Troll}) {
+                ref.clear(); got.clear();
+                n = generate_unmoves(b, mover, buf.data());
+                for (int i = 0; i < n; ++i) ref.insert({buf[i].from, buf[i].to});
+                n = quiet_unmoves_1d(b, mover, dwarf_sq, tsq.data(), tc, buf.data());
+                for (int i = 0; i < n; ++i) got.insert({buf[i].from, buf[i].to});
+                if (got != ref) ok_u = false;
+            }
+            // troll capture existence; dwarf captures == adjacent trolls
+            bool ref_cap = false;
+            for (const Move& m : generate_moves(b, Side::Troll))
+                if (m.n_captures > 0) { ref_cap = true; break; }
+            if (troll_can_capture_1d(b, dwarf_sq) != ref_cap) ok_c = false;
+            std::set<Square> hurls, adj;
+            for (const Move& m : generate_moves(b, Side::Dwarf))
+                if (m.n_captures > 0) hurls.insert(m.to);
+            for (int j = 0; j < tc; ++j) {
+                const int dr = row(tsq[j]) - row(dwarf_sq), dc = col(tsq[j]) - col(dwarf_sq);
+                if (dr >= -1 && dr <= 1 && dc >= -1 && dc <= 1) adj.insert(tsq[j]);
+            }
+            if (hurls != adj) ok_h = false;
+        };
+        for (int kk : {1, 2, 3}) {
+            SymIndex idx(kk);
+            std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
+            for (int t = 0; t < 20000; ++t) {
+                auto [b, stm] = idx.unrank(pick(rng));
+                check_1d(b, stm);
+            }
+        }
+        // Handcrafted shove-capture positions (rare under random sampling):
+        // three trolls in a row aimed one short of the dwarf's neighbourhood.
+        {
+            Board b; // trolls h8..? use g9,g10,g11 line pointing down at dwarf g6's neighbour g8? build explicitly
+            b.set(sq(4, 6), Cell::Troll);  // g11
+            b.set(sq(5, 6), Cell::Troll);  // g10
+            b.set(sq(6, 6), Cell::Troll);  // g9  (lead), shove to g8/g7 possible
+            b.set(sq(9, 6), Cell::Dwarf);  // g6: g7 = sq(8,6) adjacent, dist 2 from lead
+            check_1d(b, Side::Troll);
+            if (!troll_can_capture_1d(b, sq(9, 6))) ok_c = false;
+            Board b2; // same but line too short for the distance: single troll
+            b2.set(sq(6, 6), Cell::Troll); // g9: step reaches g8 (not adjacent to g6)...
+            b2.set(sq(9, 6), Cell::Dwarf); // g6; troll can step g8? g8 adjacent to g7 not g6 -> no capture
+            check_1d(b2, Side::Troll);
+            if (troll_can_capture_1d(b2, sq(9, 6))) ok_c = false;
+        }
+        check(ok_m, "1d quiet moves == general generator (k=1..3, 20k each)");
+        check(ok_u, "1d quiet un-moves == general generator");
+        check(ok_c, "1d troll-capture test == general generator (+shove cases)");
+        check(ok_h, "1d dwarf hurls == adjacent trolls");
+    }
+
     // ---- Retrograde solver: 1 dwarf vs k trolls ----
     using clock = std::chrono::steady_clock;
 

@@ -163,6 +163,110 @@ std::vector<Board> generate_unmoves(const Board& b, Side mover) {
     return out;
 }
 
+namespace {
+
+// Chebyshev-adjacency (the "next to" of the capture rules).
+inline bool adjacent_sq(Square a, Square b) {
+    const int dr = row(a) - row(b), dc = col(a) - col(b);
+    return dr >= -1 && dr <= 1 && dc >= -1 && dc <= 1;
+}
+
+} // namespace
+
+bool troll_can_capture_1d(const Board& b, Square dwarf_sq) {
+    const int r = row(dwarf_sq), c = col(dwarf_sq);
+    // Step: an empty square adjacent to the dwarf with a troll adjacent to it.
+    for (const Dir& e : DIRS) {
+        const int er = r + e.dr, ec = c + e.dc;
+        if (!on_board(er, ec) || b.at(er, ec) != Cell::Empty) continue;
+        for (const Dir& t : DIRS) {
+            const int tr = er + t.dr, tc = ec + t.dc;
+            if (on_board(tr, tc) && b.at(tr, tc) == Cell::Troll) return true;
+        }
+    }
+    // Shove: from each candidate landing square e, walk each ray outward over
+    // empty squares; a troll met at distance dist >= 2 can be shoved to e iff
+    // the consecutive troll line continuing outward has length >= dist.
+    for (const Dir& e : DIRS) {
+        const int er = r + e.dr, ec = c + e.dc;
+        if (!on_board(er, ec) || b.at(er, ec) != Cell::Empty) continue;
+        for (const Dir& u : DIRS) {
+            int rr = er + u.dr, cc = ec + u.dc, dist = 1;
+            while (on_board(rr, cc) && b.at(rr, cc) == Cell::Empty) {
+                rr += u.dr;
+                cc += u.dc;
+                ++dist;
+            }
+            if (dist < 2 || !on_board(rr, cc) || b.at(rr, cc) != Cell::Troll) continue;
+            int L = 0, ar = rr, ac = cc; // troll run from the lead, outward
+            while (on_board(ar, ac) && b.at(ar, ac) == Cell::Troll) {
+                ++L;
+                ar += u.dr;
+                ac += u.dc;
+            }
+            if (L >= dist) return true;
+        }
+    }
+    return false;
+}
+
+int quiet_moves_1d(const Board& b, Side side, Square dwarf_sq,
+                   const Square* troll_sqs, int tc, UnMove* out) {
+    int n = 0;
+    if (side == Side::Dwarf) { // queen slides, never capturing
+        const int r = row(dwarf_sq), c = col(dwarf_sq);
+        for (const Dir& d : DIRS) {
+            int rr = r + d.dr, cc = c + d.dc;
+            while (on_board(rr, cc) && b.at(rr, cc) == Cell::Empty) {
+                out[n++] = {dwarf_sq, sq(rr, cc)};
+                rr += d.dr;
+                cc += d.dc;
+            }
+        }
+        return n;
+    }
+    for (int j = 0; j < tc; ++j) { // steps that do not land next to the dwarf
+        const Square t = troll_sqs[j];
+        const int r = row(t), c = col(t);
+        for (const Dir& d : DIRS) {
+            const int rr = r + d.dr, cc = c + d.dc;
+            if (!on_board(rr, cc) || b.at(rr, cc) != Cell::Empty) continue;
+            const Square to = sq(rr, cc);
+            if (adjacent_sq(to, dwarf_sq)) continue; // landing would capture
+            out[n++] = {t, to};
+        }
+    }
+    return n;
+}
+
+int quiet_unmoves_1d(const Board& b, Side mover, Square dwarf_sq,
+                     const Square* troll_sqs, int tc, UnMove* out) {
+    int n = 0;
+    if (mover == Side::Dwarf) { // slide origins = the same empty ray squares
+        const int r = row(dwarf_sq), c = col(dwarf_sq);
+        for (const Dir& d : DIRS) {
+            int rr = r + d.dr, cc = c + d.dc;
+            while (on_board(rr, cc) && b.at(rr, cc) == Cell::Empty) {
+                out[n++] = {sq(rr, cc), dwarf_sq};
+                rr += d.dr;
+                cc += d.dc;
+            }
+        }
+        return n;
+    }
+    for (int j = 0; j < tc; ++j) {
+        const Square t = troll_sqs[j];
+        if (adjacent_sq(t, dwarf_sq)) continue; // cannot have arrived quietly
+        const int r = row(t), c = col(t);
+        for (const Dir& d : DIRS) {
+            const int rr = r + d.dr, cc = c + d.dc;
+            if (on_board(rr, cc) && b.at(rr, cc) == Cell::Empty)
+                out[n++] = {sq(rr, cc), t};
+        }
+    }
+    return n;
+}
+
 Board apply_move(const Board& b, const Move& m, Side side) {
     Board nb = b;
     const Cell piece = (side == Side::Dwarf) ? Cell::Dwarf : Cell::Troll;

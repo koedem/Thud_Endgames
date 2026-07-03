@@ -228,24 +228,39 @@ Table solve_endgame_retro(int k, const Table* prev) {
 
     // Pass 1: resolve[] + seed the worklist with capture-grounded values.
     // With all quiet successors still at M, the initial minimax reduces to a
-    // comparison of resolve[] against M.
-    for (std::uint64_t p = 0; p < S; ++p) {
-        auto [b, stm] = idx.unrank(p);
-        const std::vector<Move> moves = generate_moves(b, stm);
-        if (stm == Side::Dwarf) {
-            int best = NEG_INF;
-            for (const Move& m : moves)
-                if (m.n_captures > 0)
-                    best = std::max(best, int(prev->value[prev_idx.rank(
-                                              apply_move(b, m, Side::Dwarf), Side::Troll)]));
-            if (best != NEG_INF) {
-                resolve[p] = static_cast<int16_t>(best);
-                if (best > M) { out.value[p] = resolve[p]; push(p); }
+    // comparison of resolve[] against M. Both capture tests are local to the
+    // dwarf: a lone dwarf's hurl line has length 1, so it can only hurl onto
+    // an adjacent troll; and the trolls can capture iff one of them can step
+    // or shove onto a square adjacent to the dwarf. No move lists are built.
+    {
+        std::array<int, MAX_K> p1_trolls{}, rest{};
+        for (std::uint64_t p = 0; p < S; ++p) {
+            int dwarf_si = 0;
+            const Side stm = idx.unrank_pieces(p, dwarf_si, p1_trolls.data());
+            const Board b = board_from_pieces(dwarf_si, p1_trolls.data(), k);
+            const Square dsq = nth_square(dwarf_si);
+            if (stm == Side::Dwarf) {
+                int best = NEG_INF;
+                const int r = row(dsq), c = col(dsq);
+                for (const Dir& d : DIRS) { // hurl targets: the adjacent trolls
+                    const int tr = r + d.dr, tcc = c + d.dc;
+                    if (!on_board(tr, tcc) || b.at(tr, tcc) != Cell::Troll) continue;
+                    const int cap = square_index(sq(tr, tcc));
+                    int n = 0;
+                    for (int j = 0; j < k; ++j)
+                        if (p1_trolls[j] != cap) rest[n++] = p1_trolls[j];
+                    best = std::max(best, int(prev->value[
+                        prev_idx.rank_pieces(cap, rest.data(), k - 1, Side::Troll)]));
+                }
+                if (best != NEG_INF) {
+                    resolve[p] = static_cast<int16_t>(best);
+                    if (best > M) { out.value[p] = resolve[p]; push(p); }
+                }
+            } else if (troll_can_capture_1d(b, dsq)) {
+                resolve[p]   = static_cast<int16_t>(-4 * k);
+                out.value[p] = resolve[p]; // -4k < M
+                push(p);
             }
-        } else {
-            for (const Move& m : moves)
-                if (m.n_captures > 0) { resolve[p] = static_cast<int16_t>(-4 * k); break; }
-            if (resolve[p] != NO_CAP) { out.value[p] = resolve[p]; push(p); } // -4k < M
         }
     }
     report("pass1", t_phase);
@@ -280,19 +295,18 @@ Table solve_endgame_retro(int k, const Table* prev) {
     std::array<std::uint64_t, 64> at_max{}; // >= max quiet dwarf mobility (~56)
     auto rescan_dwarf = [&](std::uint64_t q) {
         ++c_recompute;
-        auto [b, stm] = idx.unrank(q); // stm == Side::Dwarf
-        int dwarf_si = 0, tc = 0;
-        for (Square s = 0; s < NUM_CELLS; ++s) {
-            const Cell c = b.at(s);
-            if (c == Cell::Troll)      trolls_buf[tc++] = square_index(s);
-            else if (c == Cell::Dwarf) dwarf_si = square_index(s);
-        }
+        int dwarf_si = 0;
+        idx.unrank_pieces(q, dwarf_si, trolls_buf.data()); // q < half: dwarf to move
+        const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
+        const Square dsq = nth_square(dwarf_si);
         int best = NEG_INF, n_at = 0;
-        for (const Move& m : generate_moves(b, Side::Dwarf))
-            if (m.n_captures == 0) {
+        const int r = row(dsq), cl = col(dsq);
+        for (const Dir& d : DIRS) { // quiet children: the dwarf's slides
+            int rr = r + d.dr, cc = cl + d.dc;
+            while (on_board(rr, cc) && b.at(rr, cc) == Cell::Empty) {
                 ++c_succ_rank;
                 const std::uint64_t c = idx.rank_pieces(
-                    square_index(m.to), trolls_buf.data(), tc, Side::Troll);
+                    square_index(sq(rr, cc)), trolls_buf.data(), k, Side::Troll);
                 const int v = int(lastv[c - half]);
                 if (v > best) { best = v; n_at = 1; at_max[0] = c; }
                 else if (v == best) {
@@ -300,7 +314,10 @@ Table solve_endgame_retro(int k, const Table* prev) {
                     for (int j = 0; j < n_at; ++j) if (at_max[j] == c) { seen = true; break; }
                     if (!seen) at_max[n_at++] = c;
                 }
+                rr += d.dr;
+                cc += d.dc;
             }
+        }
         if (resolve[q] != NO_CAP && int(resolve[q]) > best) { best = int(resolve[q]); n_at = 0; }
         if (best == NEG_INF) best = M; // no moves at all
         nsupport[q] = static_cast<std::uint8_t>(n_at);
@@ -325,22 +342,22 @@ Table solve_endgame_retro(int k, const Table* prev) {
     std::uint64_t                    twin[2];
     std::array<UnMove, MAX_UNMOVES>  unmoves{};
     std::array<int, MAX_K>           p_trolls{};
+    std::array<Square, MAX_K>        p_tsq{};
     t_phase = now();
     while (!stack.empty()) {
         const std::uint64_t p = stack.back();
         stack.pop_back();
         inq[p] = 0;
         ++c_pops;
-        auto [b, stm] = idx.unrank(p);
-        int p_dwarf = 0, tc = 0;
-        for (Square s = 0; s < NUM_CELLS; ++s) {
-            const Cell c = b.at(s);
-            if (c == Cell::Troll)      p_trolls[tc++] = square_index(s);
-            else if (c == Cell::Dwarf) p_dwarf = square_index(s);
-        }
+        int p_dwarf = 0;
+        const Side stm = idx.unrank_pieces(p, p_dwarf, p_trolls.data());
+        const Board  b   = board_from_pieces(p_dwarf, p_trolls.data(), k);
+        const Square dsq = nth_square(p_dwarf);
+        for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
+        const int tc = k;
         if (stm == Side::Dwarf) { // troll moved: predecessors are troll (min) nodes
             const int vp = int(out.value[p]);
-            const int nu = generate_unmoves(b, Side::Troll, unmoves.data());
+            const int nu = quiet_unmoves_1d(b, Side::Troll, dsq, p_tsq.data(), tc, unmoves.data());
             for (int u = 0; u < nu; ++u) {
                 const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
                 for (int j = 0; j < tc; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
@@ -355,7 +372,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
         } else { // dwarf moved: publish to lastv, notify dwarf (max) preds
             const int old = int(lastv[p - half]);
             lastv[p - half] = out.value[p];
-            const int nu = generate_unmoves(b, Side::Dwarf, unmoves.data());
+            const int nu = quiet_unmoves_1d(b, Side::Dwarf, dsq, p_tsq.data(), tc, unmoves.data());
             for (int u = 0; u < nu; ++u) { // only the dwarf differs from p
                 const int nq = idx.rank_all(square_index(unmoves[u].from),
                                             p_trolls.data(), tc, Side::Dwarf, twin);
@@ -417,39 +434,39 @@ Table solve_endgame_retro(int k, const Table* prev) {
     // Rescan a defender: DTC = max over value-preserving quiet successors of
     // lastd+1 (INF saturating), counting the distinct codes at that max; with
     // no such successor, 1 if the optimal capture is immediate, else INF.
+    std::array<UnMove, MAX_UNMOVES> qmoves{};
+    std::array<Square, MAX_K>       qtsq{};
     auto rescan_defender = [&](std::uint64_t q) {
         ++c_dtc_rescan;
         const int v = int(out.value[q]);
-        auto [b, stm] = idx.unrank(q);
-        int dwarf_si = 0, tc = 0;
-        for (Square s = 0; s < NUM_CELLS; ++s) {
-            const Cell c = b.at(s);
-            if (c == Cell::Troll)      trolls_buf[tc++] = square_index(s);
-            else if (c == Cell::Dwarf) dwarf_si = square_index(s);
-        }
+        int dwarf_si = 0;
+        const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
+        const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
+        const Square dsq = nth_square(dwarf_si);
+        for (int j = 0; j < k; ++j) qtsq[j] = nth_square(trolls_buf[j]);
         std::uint32_t best = 0;
         int           n_at = 0;
-        for (const Move& m : generate_moves(b, stm))
-            if (m.n_captures == 0) {
-                std::uint64_t c;
-                if (stm == Side::Dwarf)
-                    c = idx.rank_pieces(square_index(m.to), trolls_buf.data(), tc, Side::Troll);
-                else {
-                    const int fr = square_index(m.from), to = square_index(m.to);
-                    for (int j = 0; j < tc; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
-                    c = idx.rank_pieces(dwarf_si, trolls_buf.data(), tc, Side::Dwarf);
-                    for (int j = 0; j < tc; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
-                }
-                if (int(out.value[c]) != v) continue; // not value-preserving
-                const std::uint32_t d =
-                    (lastd[c] == DTC_INF) ? DTC_INF : std::uint32_t(lastd[c]) + 1u;
-                if (d > best) { best = d; n_at = 1; at_max[0] = c; }
-                else if (d == best) {
-                    bool seen = false;
-                    for (int j = 0; j < n_at; ++j) if (at_max[j] == c) { seen = true; break; }
-                    if (!seen) at_max[n_at++] = c;
-                }
+        const int nm = quiet_moves_1d(b, stm, dsq, qtsq.data(), k, qmoves.data());
+        for (int u = 0; u < nm; ++u) {
+            std::uint64_t c;
+            if (stm == Side::Dwarf)
+                c = idx.rank_pieces(square_index(qmoves[u].to), trolls_buf.data(), k, Side::Troll);
+            else {
+                const int fr = square_index(qmoves[u].from), to = square_index(qmoves[u].to);
+                for (int j = 0; j < k; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
+                c = idx.rank_pieces(dwarf_si, trolls_buf.data(), k, Side::Dwarf);
+                for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
             }
+            if (int(out.value[c]) != v) continue; // not value-preserving
+            const std::uint32_t d =
+                (lastd[c] == DTC_INF) ? DTC_INF : std::uint32_t(lastd[c]) + 1u;
+            if (d > best) { best = d; n_at = 1; at_max[0] = c; }
+            else if (d == best) {
+                bool seen = false;
+                for (int j = 0; j < n_at; ++j) if (at_max[j] == c) { seen = true; break; }
+                if (!seen) at_max[n_at++] = c;
+            }
+        }
         if (n_at == 0) best = cap_optimal(q, v) ? 1u : DTC_INF;
         ndsup[q] = static_cast<std::uint8_t>(n_at);
         if (static_cast<std::uint16_t>(best) != out.dtc[q]) {
@@ -481,20 +498,19 @@ Table solve_endgame_retro(int k, const Table* prev) {
         const std::uint64_t p = stack.back();
         stack.pop_back();
         inq[p] = 0;
-        auto [b, stm] = idx.unrank(p);
+        int p_dwarf = 0;
+        const Side stm = idx.unrank_pieces(p, p_dwarf, p_trolls.data());
+        const Board  b   = board_from_pieces(p_dwarf, p_trolls.data(), k);
+        const Square dsq = nth_square(p_dwarf);
+        for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
         const Side mover = other(stm);
         const int  vp    = int(out.value[p]);
         const std::uint32_t old_c = // p's previous contribution to a defender's max
             (lastd[p] == DTC_INF) ? DTC_INF : std::uint32_t(lastd[p]) + 1u;
         const std::uint16_t nd = out.dtc[p]; // finite: only value!=M nodes get pushed
         lastd[p] = nd;
-        int p_dwarf = 0, tc = 0;
-        for (Square s = 0; s < NUM_CELLS; ++s) {
-            const Cell c = b.at(s);
-            if (c == Cell::Troll)      p_trolls[tc++] = square_index(s);
-            else if (c == Cell::Dwarf) p_dwarf = square_index(s);
-        }
-        const int nu = generate_unmoves(b, mover, unmoves.data());
+        const int tc = k;
+        const int nu = quiet_unmoves_1d(b, mover, dsq, p_tsq.data(), tc, unmoves.data());
         for (int u = 0; u < nu; ++u) {
             int nq;
             if (mover == Side::Dwarf) { // only the dwarf differs from p
