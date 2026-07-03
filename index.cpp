@@ -23,7 +23,12 @@ std::uint64_t EndgameIndex::rank_pieces(int dwarf, const int* trolls_in, int tc,
 
     std::array<int, KMAX> trolls{}; // combinatorial number system needs ascending
     for (int i = 0; i < tc; ++i) trolls[i] = trolls_in[i];
-    std::sort(trolls.begin(), trolls.begin() + tc);
+    for (int i = 1; i < tc; ++i) { // insertion sort: tc is tiny (and often sorted)
+        const int v = trolls[i];
+        int j = i - 1;
+        while (j >= 0 && trolls[j] > v) { trolls[j + 1] = trolls[j]; --j; }
+        trolls[j + 1] = v;
+    }
 
     // Rank the unordered troll set (combinatorial number system).
     std::uint64_t troll_rank = 0;
@@ -52,7 +57,7 @@ std::uint64_t EndgameIndex::rank(const Board& b, Side stm) const {
     return rank_pieces(dwarf, trolls.data(), tc, stm);
 }
 
-std::pair<Board, Side> EndgameIndex::unrank(std::uint64_t code) const {
+Side EndgameIndex::unrank_pieces(std::uint64_t code, int& dwarf, int* trolls) const {
     const int N = num_squares();
 
     const Side side = (code >= per_side_) ? Side::Troll : Side::Dwarf;
@@ -61,31 +66,33 @@ std::pair<Board, Side> EndgameIndex::unrank(std::uint64_t code) const {
     const std::uint64_t troll_rank  = pos / (N - k_);
     const std::uint64_t dwarf_order = pos % (N - k_);
 
-    // Decode the troll combination (ascending square indices).
-    std::array<int, KMAX> trolls{};
+    // Decode the troll combination (ascending square indices): the largest c
+    // with binomial(c, i) <= rem, found by binary search over the column.
     std::uint64_t rem = troll_rank;
     for (int i = k_; i >= 1; --i) {
-        int c = i - 1;
-        while (binomial(c + 1, i) <= rem) ++c;
-        trolls[i - 1] = c;
-        rem -= binomial(c, i);
+        int lo = i - 1, hi = N - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (binomial(mid, i) <= rem) lo = mid; else hi = mid - 1;
+        }
+        trolls[i - 1] = lo;
+        rem -= binomial(lo, i);
     }
 
-    // The dwarf is the dwarf_order-th square index not occupied by a troll.
-    int dwarf = -1, seen = 0;
-    for (int idx = 0; idx < N; ++idx) {
-        bool is_troll = false;
-        for (int j = 0; j < k_; ++j)
-            if (trolls[j] == idx) { is_troll = true; break; }
-        if (is_troll) continue;
-        if (seen == static_cast<int>(dwarf_order)) { dwarf = idx; break; }
-        ++seen;
-    }
+    // The dwarf is the dwarf_order-th free square index: bump it past each
+    // troll it does not precede (trolls ascending).
+    int d = static_cast<int>(dwarf_order);
+    for (int j = 0; j < k_; ++j)
+        if (trolls[j] <= d) ++d;
+    dwarf = d;
+    return side;
+}
 
-    Board b;
-    b.set(nth_square(dwarf), Cell::Dwarf);
-    for (int j = 0; j < k_; ++j) b.set(nth_square(trolls[j]), Cell::Troll);
-    return {b, side};
+std::pair<Board, Side> EndgameIndex::unrank(std::uint64_t code) const {
+    int dwarf = 0;
+    std::array<int, KMAX> trolls{};
+    const Side side = unrank_pieces(code, dwarf, trolls.data());
+    return {board_from_pieces(dwarf, trolls.data(), k_), side};
 }
 
 } // namespace thud

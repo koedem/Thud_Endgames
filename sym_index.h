@@ -14,6 +14,8 @@ namespace thud {
 // t = 0 is the identity. Used for validating symmetry invariance.
 Board sym_transform(const Board& b, int t);
 
+namespace detail { struct SymData; } // precomputed D4 tables (sym_index.cpp)
+
 // Symmetry-folded indexing for "1 dwarf vs k trolls".
 //
 // The dwarf is anchored to a fundamental-domain representative (the lowest-index
@@ -29,6 +31,11 @@ public:
     std::uint64_t per_side() const { return per_side_; }
     std::uint64_t rank(const Board& b, Side stm) const;      // canonicalizes internally
     std::pair<Board, Side> unrank(std::uint64_t code) const; // a canonical representative
+
+    // Decode straight to the piece list: the dwarf square-index (an orbit
+    // representative) and k troll square-indices (ascending) into trolls.
+    // Returns the side to move. unrank() is this plus board_from_pieces().
+    Side unrank_pieces(std::uint64_t code, int& dwarf, int* trolls) const;
 
     // Rank directly from compact square-indices (square_index values), skipping
     // the board scan rank() does; the trolls need not be sorted. Equivalent to
@@ -47,8 +54,9 @@ public:
     int k() const { return k_; }
 
 private:
-    int           k_;
-    std::uint64_t per_side_; // = |orbit reps| * C(num_squares-1, k)
+    int                    k_;
+    std::uint64_t          per_side_; // = |orbit reps| * C(num_squares-1, k)
+    const detail::SymData* s_;        // cached: avoids the static-init guard per call
 };
 
 } // namespace thud

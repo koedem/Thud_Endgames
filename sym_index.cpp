@@ -8,7 +8,7 @@ namespace thud {
 
 namespace {
 
-constexpr int KMAX = 16;
+constexpr int KMAX = MAX_K;
 
 // The 8 dihedral transforms of the 15x15 board about its centre (7,7).
 std::pair<int, int> xf(int t, int r, int c) {
@@ -25,8 +25,12 @@ std::pair<int, int> xf(int t, int r, int c) {
     }
 }
 
+} // namespace
+
+namespace detail {
+
 // Precomputed symmetry data over the occupiable square indices.
-struct Sym {
+struct SymData {
     std::array<std::vector<int>, 8> perm; // perm[t][i] = image of square-index i
     std::vector<int>               canon; // lowest-index image over all transforms
     std::vector<int>               reps;  // orbit representatives (canon[i]==i), sorted
@@ -34,7 +38,7 @@ struct Sym {
     std::vector<int>               tstar;  // first transform with perm[t][i]==canon[i]
     std::vector<int>               t2;     // second such transform, or -1 (generic square)
 
-    Sym() {
+    SymData() {
         const int N = num_squares();
         for (int t = 0; t < 8; ++t) {
             perm[t].resize(N);
@@ -70,8 +74,12 @@ struct Sym {
     }
 };
 
-const Sym& sym() {
-    static const Sym s;
+} // namespace detail
+
+namespace {
+
+const detail::SymData& sym() {
+    static const detail::SymData s;
     return s;
 }
 
@@ -91,19 +99,24 @@ Board sym_transform(const Board& b, int t) {
     return nb;
 }
 
-SymIndex::SymIndex(int k) : k_(k) {
-    per_side_ = sym().reps.size() * binomial(num_squares() - 1, k_);
+SymIndex::SymIndex(int k) : k_(k), s_(&sym()) {
+    per_side_ = s_->reps.size() * binomial(num_squares() - 1, k_);
 }
 
 namespace {
 
 // Rank the position (dwarf at rep w after transform t; trolls mapped by t)
 // within the dwarf side of the table.
-std::uint64_t rank_via(const Sym& s, int t, int w, const int* trolls_in, int tc,
+std::uint64_t rank_via(const detail::SymData& s, int t, int w, const int* trolls_in, int tc,
                        std::uint64_t half_stride) {
     std::array<int, KMAX> ct{};
     for (int j = 0; j < tc; ++j) ct[j] = s.perm[t][trolls_in[j]];
-    std::sort(ct.begin(), ct.begin() + tc);
+    for (int i = 1; i < tc; ++i) { // insertion sort: tc is tiny
+        const int v = ct[i];
+        int j = i - 1;
+        while (j >= 0 && ct[j] > v) { ct[j + 1] = ct[j]; --j; }
+        ct[j + 1] = v;
+    }
 
     // Rank the troll combination over the N-1 squares other than w.
     std::uint64_t troll_rank = 0;
@@ -118,8 +131,8 @@ std::uint64_t rank_via(const Sym& s, int t, int w, const int* trolls_in, int tc,
 
 std::uint64_t SymIndex::rank_pieces(int dwarf, const int* trolls_in, int tc,
                                     Side stm) const {
-    const Sym& s = sym();
-    const int  w = s.canon[dwarf];
+    const detail::SymData& s = *s_;
+    const int              w = s.canon[dwarf];
     const std::uint64_t pos =
         rank_via(s, s.tstar[dwarf], w, trolls_in, tc, binomial(num_squares() - 1, k_));
     return (stm == Side::Troll ? per_side_ : 0) + pos;
@@ -127,8 +140,8 @@ std::uint64_t SymIndex::rank_pieces(int dwarf, const int* trolls_in, int tc,
 
 int SymIndex::rank_all(int dwarf, const int* trolls_in, int tc, Side stm,
                        std::uint64_t out[2]) const {
-    const Sym& s = sym();
-    const int  w = s.canon[dwarf];
+    const detail::SymData& s = *s_;
+    const int              w = s.canon[dwarf];
     const std::uint64_t half_stride = binomial(num_squares() - 1, k_);
     const std::uint64_t off = (stm == Side::Troll ? per_side_ : 0);
     out[0] = off + rank_via(s, s.tstar[dwarf], w, trolls_in, tc, half_stride);
@@ -163,33 +176,36 @@ std::uint64_t SymIndex::rank(const Board& b, Side stm) const {
     return rank_pieces(dwarf, trolls.data(), tc, stm);
 }
 
-std::pair<Board, Side> SymIndex::unrank(std::uint64_t code) const {
+Side SymIndex::unrank_pieces(std::uint64_t code, int& dwarf, int* trolls) const {
     const int N = num_squares();
     const Side side = (code >= per_side_) ? Side::Troll : Side::Dwarf;
     std::uint64_t pos = code % per_side_;
 
     const std::uint64_t C  = binomial(N - 1, k_);
     const int           wi = static_cast<int>(pos / C);
-    std::uint64_t troll_rank = pos % C;
-    const int w = sym().reps[wi];
+    const int           w  = s_->reps[wi];
 
-    // Decode the troll combination over labels [0, N-1).
-    std::array<int, KMAX> labels{};
-    std::uint64_t rem = troll_rank;
+    // Decode the troll combination over labels [0, N-1): the largest c with
+    // binomial(c, i) <= rem, by binary search; then skip the dwarf square w.
+    std::uint64_t rem = pos % C;
     for (int i = k_; i >= 1; --i) {
-        int c = i - 1;
-        while (binomial(c + 1, i) <= rem) ++c;
-        labels[i - 1] = c;
-        rem -= binomial(c, i);
+        int lo = i - 1, hi = N - 2;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (binomial(mid, i) <= rem) lo = mid; else hi = mid - 1;
+        }
+        rem -= binomial(lo, i);
+        trolls[i - 1] = (lo >= w) ? lo + 1 : lo;
     }
+    dwarf = w;
+    return side;
+}
 
-    Board b;
-    b.set(nth_square(w), Cell::Dwarf);
-    for (int j = 0; j < k_; ++j) {
-        const int s = (labels[j] >= w) ? labels[j] + 1 : labels[j]; // skip dwarf square w
-        b.set(nth_square(s), Cell::Troll);
-    }
-    return {b, side};
+std::pair<Board, Side> SymIndex::unrank(std::uint64_t code) const {
+    int dwarf = 0;
+    std::array<int, KMAX> trolls{};
+    const Side side = unrank_pieces(code, dwarf, trolls.data());
+    return {board_from_pieces(dwarf, trolls.data(), k_), side};
 }
 
 } // namespace thud

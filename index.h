@@ -59,6 +59,14 @@ constexpr std::uint64_t binomial(int n, int r) {
     return (n < 0 || r < 0 || r > MAX_K || r > n) ? 0 : detail::BINOM.c[n][r];
 }
 
+// Build the board for a decoded piece list (square-indices).
+inline Board board_from_pieces(int dwarf, const int* trolls, int tc) {
+    Board b;
+    b.set(nth_square(dwarf), Cell::Dwarf);
+    for (int j = 0; j < tc; ++j) b.set(nth_square(trolls[j]), Cell::Troll);
+    return b;
+}
+
 // Bijective indexing for the "1 dwarf vs k trolls" material class.
 //
 // A position is (side-to-move, dwarf square, unordered set of k troll squares).
@@ -71,6 +79,11 @@ public:
     std::uint64_t per_side() const { return per_side_; }     // codes per side
     std::uint64_t rank(const Board& b, Side stm) const;
     std::pair<Board, Side> unrank(std::uint64_t code) const;
+
+    // Decode straight to the piece list: the dwarf square-index and k troll
+    // square-indices (ascending) into trolls[0..k). Returns the side to move.
+    // unrank() is this plus board_from_pieces().
+    Side unrank_pieces(std::uint64_t code, int& dwarf, int* trolls) const;
 
     // Rank directly from compact square-indices (square_index values): the dwarf
     // and `tc` troll indices. Skips the board scan that rank() does; the trolls
