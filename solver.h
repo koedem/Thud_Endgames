@@ -233,7 +233,8 @@ Table solve_endgame_retro(int k, const Table* prev) {
     // an adjacent troll; and the trolls can capture iff one of them can step
     // or shove onto a square adjacent to the dwarf. No move lists are built.
     {
-        std::array<int, MAX_K> p1_trolls{}, rest{};
+        std::array<int, MAX_K>    p1_trolls{}, rest{};
+        std::array<Square, MAX_K> p1_tsq{};
         for (std::uint64_t p = 0; p < S; ++p) {
             int dwarf_si = 0;
             const Side stm = idx.unrank_pieces(p, dwarf_si, p1_trolls.data());
@@ -256,10 +257,13 @@ Table solve_endgame_retro(int k, const Table* prev) {
                     resolve[p] = static_cast<int16_t>(best);
                     if (best > M) { out.value[p] = resolve[p]; push(p); }
                 }
-            } else if (troll_can_capture_1d(b, dsq)) {
-                resolve[p]   = static_cast<int16_t>(-4 * k);
-                out.value[p] = resolve[p]; // -4k < M
-                push(p);
+            } else {
+                for (int j = 0; j < k; ++j) p1_tsq[j] = nth_square(p1_trolls[j]);
+                if (troll_can_capture_1d(b, dsq, p1_tsq.data(), k)) {
+                    resolve[p]   = static_cast<int16_t>(-4 * k);
+                    out.value[p] = resolve[p]; // -4k < M
+                    push(p);
+                }
             }
         }
     }

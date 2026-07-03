@@ -171,19 +171,40 @@ inline bool adjacent_sq(Square a, Square b) {
     return dr >= -1 && dr <= 1 && dc >= -1 && dc <= 1;
 }
 
+inline int cheb_dist(Square a, Square b) {
+    int dr = row(a) - row(b);
+    if (dr < 0) dr = -dr;
+    int dc = col(a) - col(b);
+    if (dc < 0) dc = -dc;
+    return dr > dc ? dr : dc;
+}
+
 } // namespace
 
-bool troll_can_capture_1d(const Board& b, Square dwarf_sq) {
-    const int r = row(dwarf_sq), c = col(dwarf_sq);
-    // Step: an empty square adjacent to the dwarf with a troll adjacent to it.
-    for (const Dir& e : DIRS) {
-        const int er = r + e.dr, ec = c + e.dc;
-        if (!on_board(er, ec) || b.at(er, ec) != Cell::Empty) continue;
-        for (const Dir& t : DIRS) {
-            const int tr = er + t.dr, tc = ec + t.dc;
-            if (on_board(tr, tc) && b.at(tr, tc) == Cell::Troll) return true;
+bool troll_can_capture_1d(const Board& b, Square dwarf_sq,
+                          const Square* troll_sqs, int tc) {
+    // Step captures, driven from the piece list: only a troll within
+    // Chebyshev distance 2 of the dwarf can step onto a square next to it.
+    for (int i = 0; i < tc; ++i) {
+        const Square t = troll_sqs[i];
+        if (cheb_dist(t, dwarf_sq) > 2) continue;
+        const int r = row(t), c = col(t);
+        for (const Dir& d : DIRS) {
+            const int rr = r + d.dr, cc = c + d.dc;
+            if (!on_board(rr, cc)) continue;
+            const Square e = sq(rr, cc);
+            if (cheb_dist(e, dwarf_sq) > 1) continue; // would not capture
+            if (b.at(e) == Cell::Empty) return true;
         }
     }
+    // A shove needs a line of at least two trolls somewhere.
+    bool shove_possible = false;
+    for (int i = 0; i < tc && !shove_possible; ++i)
+        for (int j = i + 1; j < tc; ++j)
+            if (adjacent_sq(troll_sqs[i], troll_sqs[j])) { shove_possible = true; break; }
+    if (!shove_possible) return false;
+
+    const int r = row(dwarf_sq), c = col(dwarf_sq);
     // Shove: from each candidate landing square e, walk each ray outward over
     // empty squares; a troll met at distance dist >= 2 can be shoved to e iff
     // the consecutive troll line continuing outward has length >= dist.

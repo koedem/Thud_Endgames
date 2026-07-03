@@ -65,8 +65,12 @@ std::vector<Board> generate_unmoves(const Board& b, Side mover);
 // spec; these are validated against them.
 
 // True iff the trolls have a capturing move: some troll can step or shove
-// onto an empty square adjacent to the dwarf.
-bool troll_can_capture_1d(const Board& b, Square dwarf_sq);
+// onto an empty square adjacent to the dwarf. Prefilters from the piece
+// list: a step capture needs a troll within Chebyshev distance 2 of the
+// dwarf, a shove needs two adjacent trolls; most positions decide in a few
+// coordinate compares without touching the board.
+bool troll_can_capture_1d(const Board& b, Square dwarf_sq,
+                          const Square* troll_sqs, int tc);
 
 // Quiet moves of `side` as forward (from,to) deltas: dwarf queen-slides
 // (always quiet) or troll steps to empty squares not adjacent to the dwarf

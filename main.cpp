@@ -473,7 +473,7 @@ static int run_tests() {
             bool ref_cap = false;
             for (const Move& m : generate_moves(b, Side::Troll))
                 if (m.n_captures > 0) { ref_cap = true; break; }
-            if (troll_can_capture_1d(b, dwarf_sq) != ref_cap) ok_c = false;
+            if (troll_can_capture_1d(b, dwarf_sq, tsq.data(), tc) != ref_cap) ok_c = false;
             std::set<Square> hurls, adj;
             for (const Move& m : generate_moves(b, Side::Dwarf))
                 if (m.n_captures > 0) hurls.insert(m.to);
@@ -499,13 +499,14 @@ static int run_tests() {
             b.set(sq(5, 6), Cell::Troll);  // g10
             b.set(sq(6, 6), Cell::Troll);  // g9  (lead), shove to g8/g7 possible
             b.set(sq(9, 6), Cell::Dwarf);  // g6: g7 = sq(8,6) adjacent, dist 2 from lead
+            const std::array<Square, 3> line = {sq(4, 6), sq(5, 6), sq(6, 6)};
             check_1d(b, Side::Troll);
-            if (!troll_can_capture_1d(b, sq(9, 6))) ok_c = false;
+            if (!troll_can_capture_1d(b, sq(9, 6), line.data(), 3)) ok_c = false;
             Board b2; // same but line too short for the distance: single troll
             b2.set(sq(6, 6), Cell::Troll); // g9: step reaches g8 (not adjacent to g6)...
             b2.set(sq(9, 6), Cell::Dwarf); // g6; troll can step g8? g8 adjacent to g7 not g6 -> no capture
             check_1d(b2, Side::Troll);
-            if (troll_can_capture_1d(b2, sq(9, 6))) ok_c = false;
+            if (troll_can_capture_1d(b2, sq(9, 6), line.data(), 1)) ok_c = false;
         }
         check(ok_m, "1d quiet moves == general generator (k=1..3, 20k each)");
         check(ok_u, "1d quiet un-moves == general generator");
