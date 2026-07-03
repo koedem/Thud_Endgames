@@ -226,12 +226,13 @@ Table solve_endgame_retro(int k, const Table* prev) {
     };
     auto t_phase = now();
 
-    // Pass 1: resolve[] + seed the worklist with capture-grounded values.
-    // With all quiet successors still at M, the initial minimax reduces to a
-    // comparison of resolve[] against M. Both capture tests are local to the
-    // dwarf: a lone dwarf's hurl line has length 1, so it can only hurl onto
-    // an adjacent troll; and the trolls can capture iff one of them can step
-    // or shove onto a square adjacent to the dwarf. No move lists are built.
+    // Pass 1: resolve[] + capture-grounded initial values. Both capture tests
+    // are local to the dwarf: a lone dwarf's hurl line has length 1, so it can
+    // only hurl onto an adjacent troll; and the trolls can capture iff one of
+    // them can step or shove onto a square adjacent to the dwarf. No move
+    // lists are built. (The propagation passes below seed their worklists by
+    // scanning resolve[], so nothing is pushed here.) Note every dwarf capture
+    // beats M: the worst case after a hurl is -4(k-1) = M+3.
     {
         std::array<int, MAX_K>    p1_trolls{}, rest{};
         std::array<Square, MAX_K> p1_tsq{};
@@ -255,19 +256,150 @@ Table solve_endgame_retro(int k, const Table* prev) {
                 }
                 if (best != NEG_INF) {
                     resolve[p] = static_cast<int16_t>(best);
-                    if (best > M) { out.value[p] = resolve[p]; push(p); }
+                    if (best > M) out.value[p] = resolve[p];
                 }
             } else {
                 for (int j = 0; j < k; ++j) p1_tsq[j] = nth_square(p1_trolls[j]);
                 if (troll_can_capture_1d(b, dsq, p1_tsq.data(), k)) {
                     resolve[p]   = static_cast<int16_t>(-4 * k);
                     out.value[p] = resolve[p]; // -4k < M
-                    push(p);
                 }
             }
         }
     }
     report("pass1", t_phase);
+
+    // Scratch shared by the propagation passes below. Every event goes to
+    // EVERY slot of a predecessor's class (rank_all): a class whose dwarf sits
+    // on a mirror axis occupies two slots, and reverse edges from a child's
+    // canonical board can land on either twin -- delivering to just one would
+    // starve the other of its supporters' events. Predecessors and successors
+    // are ranked from piece deltas (a quiet move shifts a single piece). The
+    // pop loops own p_trolls/p_tsq; the rescan lambdas own trolls_buf/tsq_buf.
+    std::uint64_t                   twin[2];
+    std::array<UnMove, MAX_UNMOVES> unmoves{}, moves_buf{};
+    std::array<int, MAX_K>          p_trolls{}, trolls_buf{};
+    std::array<Square, MAX_K>       p_tsq{}, tsq_buf{};
+    std::array<std::uint64_t, 64>   at_max{};   // >= max quiet mobility per side
+    constexpr std::uint8_t NSUP_UNKNOWN = 0xFF; // counts are created lazily
+
+    // ---- Upward pass: the dwarf-converts region (values ABOVE M) ----
+    // Values > M are grounded in dwarf captures (resolve > M) and propagate
+    // monotonically UPWARD from M, the exact mirror of pass 2: a dwarf (max)
+    // predecessor takes max(old, value[p]) in O(1); a troll (min) predecessor
+    // only rises when its ENTIRE min support has risen (counting method over
+    // lastv_up, the published dwarf-node values). Troll nodes with a capture
+    // are pinned at -4k and never rise. This region exists from k=4 on (e.g.
+    // four trolls enclosing the dwarf on a corner square: no troll capture,
+    // yet every troll move concedes a hurl), and it is fully independent of
+    // the downward pass: an upward-final node's children never drop, so no
+    // downward event can ever match its value.
+    std::uint64_t c_up_pops = 0, c_up_rescan = 0, c_up_rank = 0, c_up_max = 0,
+                  c_up_decr = 0, c_up_raised = 0;
+    t_phase = now();
+    {
+        std::vector<std::uint8_t> nsup_up(half, NSUP_UNKNOWN); // troll node q: [q-half]
+        std::vector<int16_t>      lastv_up(half, static_cast<int16_t>(M)); // dwarf node q: [q]
+
+        // Rescan a troll (minimizing) node: value = min over its quiet
+        // successors' published values, counting the distinct codes at that
+        // min. Only reached for nodes without a capture (resolve == NO_CAP).
+        auto rescan_troll_up = [&](std::uint64_t q) {
+            ++c_up_rescan;
+            int dwarf_si = 0;
+            idx.unrank_pieces(q, dwarf_si, trolls_buf.data()); // q >= half
+            const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
+            const Square dsq = nth_square(dwarf_si);
+            for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
+            int best = POS_INF, n_at = 0;
+            const int nm = quiet_moves_1d(b, Side::Troll, dsq, tsq_buf.data(), k,
+                                          moves_buf.data());
+            for (int u = 0; u < nm; ++u) {
+                ++c_up_rank;
+                const int fr = square_index(moves_buf[u].from), to = square_index(moves_buf[u].to);
+                for (int j = 0; j < k; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
+                const std::uint64_t c = idx.rank_pieces(dwarf_si, trolls_buf.data(), k, Side::Dwarf);
+                for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
+                const int v = int(lastv_up[c]);
+                if (v < best) { best = v; n_at = 1; at_max[0] = c; }
+                else if (v == best) {
+                    bool seen = false;
+                    for (int j = 0; j < n_at; ++j) if (at_max[j] == c) { seen = true; break; }
+                    if (!seen) at_max[n_at++] = c;
+                }
+            }
+            if (best == POS_INF) best = M; // no quiet moves (and no capture)
+            nsup_up[q - half] = static_cast<std::uint8_t>(n_at);
+            if (best != int(out.value[q])) {
+                out.value[q] = static_cast<int16_t>(best);
+                push(q);
+                ++c_up_raised;
+            }
+        };
+
+        // Seeds: every dwarf node with a capture (its resolve always beats M).
+        for (std::uint64_t p = 0; p < half; ++p)
+            if (resolve[p] != NO_CAP && int(resolve[p]) > M) push(p);
+
+        while (!stack.empty()) {
+            const std::uint64_t p = stack.back();
+            stack.pop_back();
+            inq[p] = 0;
+            ++c_up_pops;
+            int p_dwarf = 0;
+            const Side stm = idx.unrank_pieces(p, p_dwarf, p_trolls.data());
+            const Board  b   = board_from_pieces(p_dwarf, p_trolls.data(), k);
+            const Square dsq = nth_square(p_dwarf);
+            for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
+            if (stm == Side::Dwarf) { // dwarf node rose: troll (min) preds, counting
+                const int old = int(lastv_up[p]);
+                lastv_up[p] = out.value[p];
+                const int nu = quiet_unmoves_1d(b, Side::Troll, dsq, p_tsq.data(), k,
+                                                unmoves.data());
+                for (int u = 0; u < nu; ++u) {
+                    const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
+                    for (int j = 0; j < k; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
+                    const int nq = idx.rank_all(p_dwarf, p_trolls.data(), k, Side::Troll, twin);
+                    for (int j = 0; j < k; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
+                    for (int i = 0; i < nq; ++i) {
+                        const std::uint64_t q = twin[i];
+                        if (resolve[q] != NO_CAP) continue;      // pinned at -4k
+                        if (int(out.value[q]) != old) continue;  // p was not on q's min
+                        const std::uint8_t c = nsup_up[q - half];
+                        if (c == NSUP_UNKNOWN) { rescan_troll_up(q); continue; }
+                        if (c == 0) continue;
+                        nsup_up[q - half] = c - 1;
+                        ++c_up_decr;
+                        if (c == 1) rescan_troll_up(q); // whole min support rose
+                    }
+                }
+            } else { // troll node rose: O(1) max-rule on dwarf (max) preds
+                const int vp = int(out.value[p]);
+                const int nu = quiet_unmoves_1d(b, Side::Dwarf, dsq, p_tsq.data(), k,
+                                                unmoves.data());
+                for (int u = 0; u < nu; ++u) {
+                    const int nq = idx.rank_all(square_index(unmoves[u].from),
+                                                p_trolls.data(), k, Side::Dwarf, twin);
+                    for (int i = 0; i < nq; ++i) {
+                        const std::uint64_t q = twin[i];
+                        ++c_up_max;
+                        if (vp > int(out.value[q])) {
+                            out.value[q] = static_cast<int16_t>(vp);
+                            push(q);
+                            ++c_up_raised;
+                        }
+                    }
+                }
+            }
+        }
+    } // upward scratch freed here
+    report("up-pass", t_phase);
+    if (timing)
+        std::fprintf(stderr,
+                     "  [retro k=%d] up ops: pops=%llu rescan=%llu succ_rank=%llu max_upd=%llu decr=%llu raised=%llu\n",
+                     k, (unsigned long long)c_up_pops, (unsigned long long)c_up_rescan,
+                     (unsigned long long)c_up_rank, (unsigned long long)c_up_max,
+                     (unsigned long long)c_up_decr, (unsigned long long)c_up_raised);
 
     // Operation counters (gated by THUD_TIMING) to locate the hotspot.
     std::uint64_t c_pops = 0, c_recompute = 0, c_succ_rank = 0, c_min_update = 0,
@@ -281,7 +413,6 @@ Table solve_endgame_retro(int k, const Table* prev) {
     // first supporter drop (NSUP_UNKNOWN until then). Distinct codes, not moves:
     // symmetry folding can map several children of one canonical board to one
     // code, which pops (and thus decrements) only once.
-    constexpr std::uint8_t NSUP_UNKNOWN = 0xFF; // > max quiet dwarf mobility
     std::vector<std::uint8_t> nsupport(half, NSUP_UNKNOWN);
 
     // lastv[c - half]: the value of troll-to-move node c as of its last pop,
@@ -292,11 +423,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
     std::vector<int16_t> lastv(half, static_cast<int16_t>(M));
 
     // Rescan a dwarf (maximizing) node: value = max(resolve, quiet successors),
-    // counting the distinct successor codes at that max. Successors are ranked
-    // directly from compact piece-indices (rank_pieces) rather than building a
-    // board per move and re-scanning it -- a quiet move only shifts one piece.
-    std::array<int, MAX_K>        trolls_buf{};
-    std::array<std::uint64_t, 64> at_max{}; // >= max quiet dwarf mobility (~56)
+    // counting the distinct successor codes at that max.
     auto rescan_dwarf = [&](std::uint64_t q) {
         ++c_recompute;
         int dwarf_si = 0;
@@ -328,26 +455,16 @@ Table solve_endgame_retro(int k, const Table* prev) {
         if (best != int(out.value[q])) { out.value[q] = static_cast<int16_t>(best); push(q); }
     };
 
-    // Pass 2: propagate. All values are monotonically non-increasing here.
+    // Pass 2 (downward): values here are monotonically non-increasing from M.
     // A troll (minimizing) predecessor needs no recompute: its new value is
     // min(old, value[p]). A dwarf (maximizing) predecessor is only affected
     // when the successor drops off its max (old == value[q]), and even then a
     // decrement usually suffices; rescans happen only on support depletion.
-    //
-    // Events go to EVERY slot of a predecessor's class (rank_all): a class
-    // whose dwarf sits on a mirror axis occupies two slots, and reverse edges
-    // from a child's canonical board can land on either twin. Delivering to
-    // just one would starve the other of its supporters' drops.
-    //
-    // Predecessors are ranked from piece deltas: p's piece list is extracted
-    // once per pop, and each quiet un-move shifts a single piece (make/unmake
-    // on the buffer). No predecessor board is ever materialized. The pop loop
-    // has its own piece buffer -- rescan_dwarf clobbers trolls_buf mid-loop.
-    std::uint64_t                    twin[2];
-    std::array<UnMove, MAX_UNMOVES>  unmoves{};
-    std::array<int, MAX_K>           p_trolls{};
-    std::array<Square, MAX_K>        p_tsq{};
+    // Upward-final nodes (value > M) are naturally inert here: their children
+    // never drop, and downward events carry old <= M which cannot match them.
     t_phase = now();
+    for (std::uint64_t p = half; p < S; ++p) // seeds: troll capture nodes (-4k)
+        if (resolve[p] != NO_CAP) push(p);
     while (!stack.empty()) {
         const std::uint64_t p = stack.back();
         stack.pop_back();
@@ -438,8 +555,6 @@ Table solve_endgame_retro(int k, const Table* prev) {
     // Rescan a defender: DTC = max over value-preserving quiet successors of
     // lastd+1 (INF saturating), counting the distinct codes at that max; with
     // no such successor, 1 if the optimal capture is immediate, else INF.
-    std::array<UnMove, MAX_UNMOVES> qmoves{};
-    std::array<Square, MAX_K>       qtsq{};
     auto rescan_defender = [&](std::uint64_t q) {
         ++c_dtc_rescan;
         const int v = int(out.value[q]);
@@ -447,16 +562,16 @@ Table solve_endgame_retro(int k, const Table* prev) {
         const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
         const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
         const Square dsq = nth_square(dwarf_si);
-        for (int j = 0; j < k; ++j) qtsq[j] = nth_square(trolls_buf[j]);
+        for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
         std::uint32_t best = 0;
         int           n_at = 0;
-        const int nm = quiet_moves_1d(b, stm, dsq, qtsq.data(), k, qmoves.data());
+        const int nm = quiet_moves_1d(b, stm, dsq, tsq_buf.data(), k, moves_buf.data());
         for (int u = 0; u < nm; ++u) {
             std::uint64_t c;
             if (stm == Side::Dwarf)
-                c = idx.rank_pieces(square_index(qmoves[u].to), trolls_buf.data(), k, Side::Troll);
+                c = idx.rank_pieces(square_index(moves_buf[u].to), trolls_buf.data(), k, Side::Troll);
             else {
-                const int fr = square_index(qmoves[u].from), to = square_index(qmoves[u].to);
+                const int fr = square_index(moves_buf[u].from), to = square_index(moves_buf[u].to);
                 for (int j = 0; j < k; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
                 c = idx.rank_pieces(dwarf_si, trolls_buf.data(), k, Side::Dwarf);
                 for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
