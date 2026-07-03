@@ -689,6 +689,120 @@ static int cmd_solve(int max_k, const std::string& dir, bool csr) {
     return 0;
 }
 
+// Independent verification of solved tables on disk. This is the trust anchor
+// for k >= 4, where no reference solve fits in memory: full-scan structural
+// invariants, (sampled or full) Bellman and DTC recurrences, behavioural DTC
+// playouts, twin-slot consistency across all 8 transforms, and the k=4
+// corner-enclosure witnesses. Everything goes through the general move
+// generator and board-based canonical ranking (the spec paths), not the
+// solver's piece-list fast paths.
+static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
+    if (k < 1) { std::cerr << "verify: need k >= 1\n"; return 2; }
+    const Table prev = load_table(table_path(dir, k - 1));
+    const Table tab  = load_table(table_path(dir, k));
+    SymIndex idx(k), prev_idx(k - 1);
+    const std::uint64_t S = idx.size();
+    const int M = 1 - 4 * k;
+    std::cout << "verifying " << table_path(dir, k) << " (" << S << " positions)\n";
+
+    int bad = 0;
+    auto require = [&](bool ok, const std::string& what) {
+        std::cout << (ok ? "[ OK ] " : "[FAIL] ") << what << '\n';
+        if (!ok) ++bad;
+    };
+
+    // Full-scan structural invariants (no unranking, cheap).
+    bool range_ok = true, below_ok = true, fin_ok = true;
+    for (std::uint64_t p = 0; p < S; ++p) {
+        const int v = tab.value[p];
+        if (v < -4 * k || v > 1) range_ok = false;
+        if (v < M && v != -4 * k) below_ok = false; // no partial credit below M
+        if ((tab.dtc[p] != DTC_INF) != (v != M)) fin_ok = false;
+    }
+    require(range_ok, "values in [-4k, +1]");
+    require(below_ok, "every value below M is exactly -4k");
+    require(fin_ok, "DTC finite iff value != M");
+    histogram(tab, "k=" + std::to_string(k));
+    {
+        std::map<int, std::uint64_t> h;
+        int mx = 0;
+        for (std::uint16_t d : tab.dtc)
+            if (d != DTC_INF) { ++h[d]; mx = std::max(mx, int(d)); }
+        std::cout << "  DTC (finite) histogram:";
+        for (auto [d, cnt] : h) std::cout << " " << d << ":" << cnt;
+        std::cout << "\n  max DTC = " << mx << '\n';
+    }
+
+    // Corner-enclosure witnesses: dwarf on a square with exactly four
+    // neighbours, all four occupied by trolls, troll to move. The trolls have
+    // no capture, yet every move concedes a hurl, so the true value is above
+    // M (and at least -4(k-1)). These are the smallest members of the upward
+    // region -- the class of position the k<=3 validation cannot contain and
+    // the pre-upward-pass solver got wrong.
+    if (k == 4) {
+        bool wit_ok = true;
+        int  nw     = 0;
+        for (int i = 0; i < num_squares(); ++i) {
+            const Square s = nth_square(i);
+            std::array<Square, 8> nbs{};
+            int cnt = 0;
+            for (const Dir& d : DIRS) {
+                const int r = row(s) + d.dr, c = col(s) + d.dc;
+                if (on_board(r, c)) { if (cnt < 8) nbs[cnt] = sq(r, c); ++cnt; }
+            }
+            if (cnt != 4) continue;
+            Board b;
+            b.set(s, Cell::Dwarf);
+            for (int j = 0; j < 4; ++j) b.set(nbs[j], Cell::Troll);
+            const std::uint64_t p = idx.rank(b, Side::Troll);
+            const int v = tab.value[p];
+            ++nw;
+            if (!(v > M && v >= -4 * (k - 1))) wit_ok = false;
+        }
+        require(wit_ok && nw > 0, "corner-enclosure witnesses valued above M (" +
+                                      std::to_string(nw) + " boards)");
+    }
+
+    // Local checks per position: one-ply Bellman recomputation, the DTC
+    // recurrence, a behavioural playout (walk an optimal value-preserving
+    // line and confirm the capture lands at exactly DTC plies), and twin
+    // consistency (all 8 transforms rank to slots with identical data).
+    const bool          full = (samples == 0);
+    const std::uint64_t n    = full ? S : samples;
+    std::mt19937_64 rng(0xBE11 + k);
+    std::uniform_int_distribution<std::uint64_t> pick(0, S - 1);
+    std::uint64_t bell_bad = 0, drec_bad = 0, sim_bad = 0, twin_bad = 0;
+    const auto t0 = sclock::now();
+    for (std::uint64_t i = 0; i < n; ++i) {
+        const std::uint64_t p = full ? i : pick(rng);
+        if (bellman(idx, prev_idx, prev, tab, k, p) != int(tab.value[p]))
+            if (bell_bad++ == 0) std::cout << "  first Bellman mismatch: code " << p << '\n';
+        if (dtc_recompute(idx, prev_idx, prev, tab, k, p) != tab.dtc[p])
+            if (drec_bad++ == 0) std::cout << "  first DTC mismatch: code " << p << '\n';
+        if (!dtc_simulate(idx, prev_idx, prev, tab, k, p))
+            if (sim_bad++ == 0) std::cout << "  first playout failure: code " << p << '\n';
+        const auto pos = idx.unrank(p);
+        for (int t = 0; t < 8; ++t) {
+            const std::uint64_t q = idx.rank(sym_transform(pos.first, t), pos.second);
+            if (tab.value[q] != tab.value[p] || tab.dtc[q] != tab.dtc[p]) {
+                if (twin_bad++ == 0) std::cout << "  first twin mismatch: code " << p << '\n';
+                break;
+            }
+        }
+        if (((i + 1) & 0xFFFFF) == 0)
+            std::cout << "  ... " << (i + 1) << " / " << n << " checked, "
+                      << ms_since(t0) << " ms\n";
+    }
+    const std::string scope = full ? "full sweep" : std::to_string(n) + " samples";
+    require(bell_bad == 0, "Bellman fixed point (" + scope + ")");
+    require(drec_bad == 0, "DTC recurrence (" + scope + ")");
+    require(sim_bad == 0, "DTC playout lands a capture at exactly DTC plies (" + scope + ")");
+    require(twin_bad == 0, "all 8 transforms share value+DTC (" + scope + ")");
+
+    std::cout << (bad == 0 ? "VERIFY PASSED\n" : "VERIFY FAILED\n");
+    return bad == 0 ? 0 : 1;
+}
+
 // Load tables from `dir` and report the forced (non-immediate) captures for the
 // highest class -- the positions where the trolls hunt the dwarf down.
 static int cmd_probe(const std::string& dir, int max_k) {
@@ -884,6 +998,9 @@ int main(int argc, char** argv) {
         if (cmd == "solve" && argc >= 4)
             return cmd_solve(std::stoi(argv[2]), argv[3],
                              argc >= 5 && std::string(argv[4]) == "csr");
+        if (cmd == "verify" && argc >= 4)
+            return cmd_verify(argv[2], std::stoi(argv[3]),
+                              argc >= 5 ? std::stoull(argv[4]) : 5000000ULL);
         if (cmd == "probe" && argc >= 4) return cmd_probe(argv[2], std::stoi(argv[3]));
         if (cmd == "demo"  && argc >= 4) return cmd_demo(argv[2], std::stoi(argv[3]));
         if (cmd == "show"  && argc >= 5)
@@ -896,6 +1013,7 @@ int main(int argc, char** argv) {
     std::cerr << "usage:\n"
                  "  " << argv[0] << " test\n"
                  "  " << argv[0] << " solve <max_k> <dir> [csr]\n"
+                 "  " << argv[0] << " verify <dir> <k> [samples]     (samples 0 = full sweep; default 5M)\n"
                  "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"
                  "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show /tmp/thud_tb t D05 T18 T32 T35\n";
