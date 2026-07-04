@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "board.h"
@@ -16,8 +17,23 @@
 
 namespace thud {
 
+// Storage types. MAX_K = 16 keeps every score margin of this family in
+// [-64, +1], so values (and the resolve/last-published scratch arrays) fit
+// int8. DTC fits uint8 with 0xFF as the infinity sentinel; every place that
+// extends a finite DTC chain goes through dtc_succ(), which aborts loudly
+// instead of silently aliasing 255 into infinity (observed max: 21 at k = 4).
+using Value = std::int8_t;
+using Dtc   = std::uint8_t;
+
 // DTC sentinel: no capture occurs under optimal play (a drawn shuffle).
-constexpr std::uint16_t DTC_INF = 0xFFFF;
+constexpr Dtc DTC_INF = 0xFF;
+
+// d must be finite; returns d + 1, refusing to reach the sentinel.
+inline std::uint32_t dtc_succ(Dtc d) {
+    if (d + 1u >= std::uint32_t(DTC_INF))
+        throw std::runtime_error("DTC overflow: uint8 storage saturated");
+    return d + 1u;
+}
 
 // Current / peak resident set size in MB (Linux; zeros elsewhere).
 struct RssMb { double cur = 0, peak = 0; };
@@ -44,8 +60,8 @@ inline RssMb rss_mb() {
 //                 DTC_INF when value == the no-progress margin M.
 struct Table {
     int                       k = 0;
-    std::vector<int16_t>      value;
-    std::vector<std::uint16_t> dtc;
+    std::vector<Value>      value;
+    std::vector<Dtc> dtc;
 };
 
 // Solve class (1 dwarf, k trolls) over the given Index type (EndgameIndex or
@@ -62,9 +78,9 @@ Table solve_endgame(int k, const Table* prev) {
     const std::uint64_t half = idx.per_side();
     const int           M    = 1 - 4 * k;
 
-    Table out{k, std::vector<int16_t>(S, static_cast<int16_t>(M))};
+    Table out{k, std::vector<Value>(S, static_cast<Value>(M))};
     if (k == 0) { // lone dwarf: value +1 everywhere, no captures ever
-        std::fill(out.value.begin(), out.value.end(), static_cast<int16_t>(1));
+        std::fill(out.value.begin(), out.value.end(), static_cast<Value>(1));
         out.dtc.assign(S, DTC_INF);
         return out;
     }
@@ -125,7 +141,7 @@ Table solve_endgame(int k, const Table* prev) {
                 if (best == POS_INF) best = M;
             }
             if (best != out.value[p]) {
-                out.value[p] = static_cast<int16_t>(best);
+                out.value[p] = static_cast<Value>(best);
                 changed = true;
             }
         }
@@ -152,23 +168,23 @@ Table solve_endgame(int k, const Table* prev) {
                 best = (resolve[p] == v) ? 1u : DTC_INF; // capture this move
                 for (std::uint64_t e = off[p]; e < off[p + 1]; ++e)
                     if (out.value[succ[e]] == v) {
-                        const std::uint16_t cq = out.dtc[succ[e]];
-                        if (cq != DTC_INF) best = std::min(best, std::uint32_t(cq) + 1u);
+                        const Dtc cq = out.dtc[succ[e]];
+                        if (cq != DTC_INF) best = std::min(best, dtc_succ(cq));
                     }
             } else { // defender: maximize delay over value-preserving moves
                 std::uint32_t mx = (resolve[p] == v) ? 1u : 0u;
                 bool all_known = true;
                 for (std::uint64_t e = off[p]; e < off[p + 1]; ++e)
                     if (out.value[succ[e]] == v) {
-                        const std::uint16_t cq = out.dtc[succ[e]];
+                        const Dtc cq = out.dtc[succ[e]];
                         if (cq == DTC_INF) { all_known = false; break; }
-                        mx = std::max(mx, std::uint32_t(cq) + 1u);
+                        mx = std::max(mx, dtc_succ(cq));
                     }
                 best = (all_known && mx > 0) ? mx : DTC_INF;
             }
             if (best >= DTC_INF) best = DTC_INF;
-            if (static_cast<std::uint16_t>(best) < out.dtc[p]) {
-                out.dtc[p] = static_cast<std::uint16_t>(best);
+            if (static_cast<Dtc>(best) < out.dtc[p]) {
+                out.dtc[p] = static_cast<Dtc>(best);
                 d_changed = true;
             }
         }
@@ -192,9 +208,9 @@ Table solve_endgame_retro(int k, const Table* prev) {
     const std::uint64_t half = idx.per_side();
     const int           M    = 1 - 4 * k;
 
-    Table out{k, std::vector<int16_t>(S, static_cast<int16_t>(M))};
+    Table out{k, std::vector<Value>(S, static_cast<Value>(M))};
     if (k == 0) {
-        std::fill(out.value.begin(), out.value.end(), static_cast<int16_t>(1));
+        std::fill(out.value.begin(), out.value.end(), static_cast<Value>(1));
         out.dtc.assign(S, DTC_INF);
         return out;
     }
@@ -202,10 +218,10 @@ Table solve_endgame_retro(int k, const Table* prev) {
     Index             prev_idx(k - 1);
     constexpr int     NEG_INF = std::numeric_limits<int>::min();
     constexpr int     POS_INF = std::numeric_limits<int>::max();
-    constexpr int16_t NO_CAP  = std::numeric_limits<int16_t>::min();
+    constexpr Value NO_CAP  = std::numeric_limits<Value>::min();
 
     // Per-position value of the best immediate capture (NO_CAP if none).
-    std::vector<int16_t> resolve(S, NO_CAP);
+    std::vector<Value> resolve(S, NO_CAP);
 
     std::vector<std::uint64_t> stack;        // worklist of changed positions
     std::vector<std::uint8_t>  inq(S, 0);
@@ -255,13 +271,13 @@ Table solve_endgame_retro(int k, const Table* prev) {
                         prev_idx.rank_pieces(cap, rest.data(), k - 1, Side::Troll)]));
                 }
                 if (best != NEG_INF) {
-                    resolve[p] = static_cast<int16_t>(best);
+                    resolve[p] = static_cast<Value>(best);
                     if (best > M) out.value[p] = resolve[p];
                 }
             } else {
                 for (int j = 0; j < k; ++j) p1_tsq[j] = nth_square(p1_trolls[j]);
                 if (troll_can_capture_1d(b, dsq, p1_tsq.data(), k)) {
-                    resolve[p]   = static_cast<int16_t>(-4 * k);
+                    resolve[p]   = static_cast<Value>(-4 * k);
                     out.value[p] = resolve[p]; // -4k < M
                 }
             }
@@ -299,7 +315,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
     t_phase = now();
     {
         std::vector<std::uint8_t> nsup_up(half, NSUP_UNKNOWN); // troll node q: [q-half]
-        std::vector<int16_t>      lastv_up(half, static_cast<int16_t>(M)); // dwarf node q: [q]
+        std::vector<Value>      lastv_up(half, static_cast<Value>(M)); // dwarf node q: [q]
 
         // Rescan a troll (minimizing) node: value = min over its quiet
         // successors' published values, counting the distinct codes at that
@@ -331,7 +347,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
             if (best == POS_INF) best = M; // no quiet moves (and no capture)
             nsup_up[q - half] = static_cast<std::uint8_t>(n_at);
             if (best != int(out.value[q])) {
-                out.value[q] = static_cast<int16_t>(best);
+                out.value[q] = static_cast<Value>(best);
                 push(q);
                 ++c_up_raised;
             }
@@ -384,7 +400,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
                         const std::uint64_t q = twin[i];
                         ++c_up_max;
                         if (vp > int(out.value[q])) {
-                            out.value[q] = static_cast<int16_t>(vp);
+                            out.value[q] = static_cast<Value>(vp);
                             push(q);
                             ++c_up_raised;
                         }
@@ -420,7 +436,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
     // read lastv (not value[]) so counts stay consistent with the pop-time
     // decrements: every lastv drop is broadcast with its old value in hand.
     // Pending queue entries close any lastv/value gap when they pop.
-    std::vector<int16_t> lastv(half, static_cast<int16_t>(M));
+    std::vector<Value> lastv(half, static_cast<Value>(M));
 
     // Rescan a dwarf (maximizing) node: value = max(resolve, quiet successors),
     // counting the distinct successor codes at that max.
@@ -452,7 +468,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
         if (resolve[q] != NO_CAP && int(resolve[q]) > best) { best = int(resolve[q]); n_at = 0; }
         if (best == NEG_INF) best = M; // no moves at all
         nsupport[q] = static_cast<std::uint8_t>(n_at);
-        if (best != int(out.value[q])) { out.value[q] = static_cast<int16_t>(best); push(q); }
+        if (best != int(out.value[q])) { out.value[q] = static_cast<Value>(best); push(q); }
     };
 
     // Pass 2 (downward): values here are monotonically non-increasing from M.
@@ -487,7 +503,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
                 for (int i = 0; i < nq; ++i) {
                     const std::uint64_t q = twin[i];
                     ++c_min_update;
-                    if (vp < int(out.value[q])) { out.value[q] = static_cast<int16_t>(vp); push(q); }
+                    if (vp < int(out.value[q])) { out.value[q] = static_cast<Value>(vp); push(q); }
                 }
             }
         } else { // dwarf moved: publish to lastv, notify dwarf (max) preds
@@ -541,7 +557,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
     // successors, so this spans all of S). ndsup[q]: for defenders, the number
     // of distinct value-preserving successor codes at DTC dtc[q]-1 (or at INF
     // while dtc[q] is INF); unused for converters.
-    std::vector<std::uint16_t> lastd(S, DTC_INF);
+    std::vector<Dtc> lastd(S, DTC_INF);
     std::vector<std::uint8_t>  ndsup(S, 0);
     std::uint64_t c_dtc_rescan = 0, c_dtc_min = 0, c_dtc_decr = 0;
 
@@ -578,7 +594,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
             }
             if (int(out.value[c]) != v) continue; // not value-preserving
             const std::uint32_t d =
-                (lastd[c] == DTC_INF) ? DTC_INF : std::uint32_t(lastd[c]) + 1u;
+                (lastd[c] == DTC_INF) ? DTC_INF : dtc_succ(lastd[c]);
             if (d > best) { best = d; n_at = 1; at_max[0] = c; }
             else if (d == best) {
                 bool seen = false;
@@ -588,8 +604,8 @@ Table solve_endgame_retro(int k, const Table* prev) {
         }
         if (n_at == 0) best = cap_optimal(q, v) ? 1u : DTC_INF;
         ndsup[q] = static_cast<std::uint8_t>(n_at);
-        if (static_cast<std::uint16_t>(best) != out.dtc[q]) {
-            out.dtc[q] = static_cast<std::uint16_t>(best);
+        if (static_cast<Dtc>(best) != out.dtc[q]) {
+            out.dtc[q] = static_cast<Dtc>(best);
             push(q);
         }
     };
@@ -618,10 +634,10 @@ Table solve_endgame_retro(int k, const Table* prev) {
                 for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
             }
             if (int(out.value[c]) != v) continue; // not value-preserving
-            if (lastd[c] != DTC_INF) best = std::min(best, std::uint32_t(lastd[c]) + 1u);
+            if (lastd[c] != DTC_INF) best = std::min(best, dtc_succ(lastd[c]));
         }
         if (best < DTC_INF) {
-            out.dtc[q] = static_cast<std::uint16_t>(best);
+            out.dtc[q] = static_cast<Dtc>(best);
             push(q);
         }
     };
@@ -674,8 +690,8 @@ Table solve_endgame_retro(int k, const Table* prev) {
         const Side mover = other(stm);
         const int  vp    = int(out.value[p]);
         const std::uint32_t old_c = // p's previous contribution to a defender's max
-            (lastd[p] == DTC_INF) ? DTC_INF : std::uint32_t(lastd[p]) + 1u;
-        const std::uint16_t nd = out.dtc[p]; // finite: only value!=M nodes get pushed
+            (lastd[p] == DTC_INF) ? DTC_INF : dtc_succ(lastd[p]);
+        const Dtc nd = out.dtc[p]; // finite: only value!=M nodes get pushed
         lastd[p] = nd;
         const int tc = k;
         const int nu = quiet_unmoves_1d(b, mover, dsq, p_tsq.data(), tc, unmoves.data());
@@ -695,8 +711,8 @@ Table solve_endgame_retro(int k, const Table* prev) {
                 if (int(out.value[q]) != vp) continue; // edge not value-preserving
                 if (is_converter(q, vp)) { // minimizing: O(1) incremental
                     ++c_dtc_min;
-                    if (std::uint32_t(nd) + 1u < out.dtc[q]) {
-                        out.dtc[q] = static_cast<std::uint16_t>(nd + 1);
+                    if (dtc_succ(nd) < out.dtc[q]) {
+                        out.dtc[q] = static_cast<Dtc>(dtc_succ(nd));
                         push(q);
                     }
                 } else { // defender (maximizing): counting method

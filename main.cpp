@@ -74,7 +74,7 @@ static int bellman(const Index& idx, const Index& prev_idx,
 
 static void histogram(const Table& t, const std::string& label) {
     std::map<int, std::uint64_t> h;
-    for (int16_t v : t.value) ++h[v];
+    for (Value v : t.value) ++h[v];
     std::cout << "  " << label << " value histogram:";
     for (auto [v, n] : h) std::cout << "  " << v << ":" << n;
     std::cout << '\n';
@@ -82,7 +82,7 @@ static void histogram(const Table& t, const std::string& label) {
 
 // Recompute DTC at p from neighbours (independent of how it was stored).
 template <class Index>
-static std::uint16_t dtc_recompute(const Index& idx, const Index& prev_idx,
+static Dtc dtc_recompute(const Index& idx, const Index& prev_idx,
                                    const Table& prev, const Table& tab, int k,
                                    std::uint64_t p) {
     const int v = tab.value[p];
@@ -108,10 +108,10 @@ static std::uint16_t dtc_recompute(const Index& idx, const Index& prev_idx,
         for (const Move& m : moves) {
             if (yielded(m) != v) continue;
             if (m.n_captures > 0) { best = std::min<std::uint32_t>(best, 1u); continue; }
-            const std::uint16_t cq = tab.dtc[idx.rank(apply_move(b, m, stm), other(stm))];
+            const Dtc cq = tab.dtc[idx.rank(apply_move(b, m, stm), other(stm))];
             if (cq != DTC_INF) best = std::min(best, std::uint32_t(cq) + 1u);
         }
-        return static_cast<std::uint16_t>(best);
+        return static_cast<Dtc>(best);
     }
     std::uint32_t mx = 0; // defender: maximize delay
     for (const Move& m : moves) {
@@ -121,7 +121,7 @@ static std::uint16_t dtc_recompute(const Index& idx, const Index& prev_idx,
         if (cq == DTC_INF) return DTC_INF;
         mx = std::max(mx, std::uint32_t(cq) + 1u);
     }
-    return static_cast<std::uint16_t>(mx == 0 ? DTC_INF : mx);
+    return static_cast<Dtc>(mx == 0 ? DTC_INF : mx);
 }
 
 // Follow one optimal value-preserving line and confirm a capture lands at
@@ -132,7 +132,7 @@ static bool dtc_simulate(const Index& idx, const Index& prev_idx,
                          std::uint64_t p) {
     const int M = 1 - 4 * k;
     const int v = tab.value[p];
-    std::uint16_t rem = tab.dtc[p];
+    Dtc rem = tab.dtc[p];
     if (v == M) return rem == DTC_INF;
     if (rem == DTC_INF) return false;
 
@@ -187,7 +187,7 @@ static void verify_dtc(const Table& tab, const Table& prev, int k) {
 
     std::map<int, std::uint64_t> h;
     int mx = 0;
-    for (std::uint16_t d : tab.dtc) if (d != DTC_INF) { ++h[d]; mx = std::max(mx, int(d)); }
+    for (Dtc d : tab.dtc) if (d != DTC_INF) { ++h[d]; mx = std::max(mx, int(d)); }
     std::cout << "  " << tag << " DTC (finite) histogram:";
     for (auto [d, n] : h) std::cout << " " << d << ":" << n;
     std::cout << "\n  " << tag << " max DTC = " << mx << "\n";
@@ -201,7 +201,7 @@ static void verify_sym_class(const Table& tab, const Table& prev, int k,
     const std::string tag = "k=" + std::to_string(k);
 
     bool range_ok = true;
-    for (int16_t v : tab.value)
+    for (Value v : tab.value)
         if (std::find(allowed.begin(), allowed.end(), v) == allowed.end()) range_ok = false;
     check(range_ok, tag + ": all values in expected set");
 
@@ -523,7 +523,7 @@ static int run_tests() {
     Table t0 = solve_endgame<EndgameIndex>(0, nullptr);
     {
         bool all_one = true;
-        for (int16_t v : t0.value) if (v != 1) all_one = false;
+        for (Value v : t0.value) if (v != 1) all_one = false;
         check(all_one, "k=0: lone dwarf valued +1 everywhere");
     }
 
@@ -728,7 +728,7 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     {
         std::map<int, std::uint64_t> h;
         int mx = 0;
-        for (std::uint16_t d : tab.dtc)
+        for (Dtc d : tab.dtc)
             if (d != DTC_INF) { ++h[d]; mx = std::max(mx, int(d)); }
         std::cout << "  DTC (finite) histogram:";
         for (auto [d, cnt] : h) std::cout << " " << d << ":" << cnt;

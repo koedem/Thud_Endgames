@@ -1,5 +1,6 @@
 #include "tablebase.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -12,7 +13,8 @@ namespace thud {
 namespace {
 
 constexpr char     MAGIC[4] = {'T', 'H', 'U', 'D'};
-constexpr uint32_t VERSION  = 2; // v2 stores value[] followed by dtc[]
+constexpr uint32_t VERSION  = 3; // v3: int8 value[] then uint8 dtc[]
+                                 // (v2 -- int16/uint16 -- still readable)
 
 struct Header {
     char          magic[4];
@@ -34,9 +36,9 @@ void save_table(const Table& t, const std::string& path) {
     h.size    = t.value.size();
     f.write(reinterpret_cast<const char*>(&h), sizeof(h));
     f.write(reinterpret_cast<const char*>(t.value.data()),
-            static_cast<std::streamsize>(t.value.size() * sizeof(std::int16_t)));
+            static_cast<std::streamsize>(t.value.size() * sizeof(Value)));
     f.write(reinterpret_cast<const char*>(t.dtc.data()),
-            static_cast<std::streamsize>(t.dtc.size() * sizeof(std::uint16_t)));
+            static_cast<std::streamsize>(t.dtc.size() * sizeof(Dtc)));
     if (!f) throw std::runtime_error("write failed: " + path);
 }
 
@@ -48,7 +50,7 @@ Table load_table(const std::string& path) {
     f.read(reinterpret_cast<char*>(&h), sizeof(h));
     if (!f || std::memcmp(h.magic, MAGIC, 4) != 0)
         throw std::runtime_error("not a Thud tablebase: " + path);
-    if (h.version != VERSION)
+    if (h.version != VERSION && h.version != 2)
         throw std::runtime_error("unsupported tablebase version: " + path);
 
     const std::uint64_t expected = SymIndex(h.k).size();
@@ -60,10 +62,41 @@ Table load_table(const std::string& path) {
     t.k = h.k;
     t.value.resize(h.size);
     t.dtc.resize(h.size);
-    f.read(reinterpret_cast<char*>(t.value.data()),
-           static_cast<std::streamsize>(h.size * sizeof(std::int16_t)));
-    f.read(reinterpret_cast<char*>(t.dtc.data()),
-           static_cast<std::streamsize>(h.size * sizeof(std::uint16_t)));
+    if (h.version == VERSION) {
+        f.read(reinterpret_cast<char*>(t.value.data()),
+               static_cast<std::streamsize>(h.size * sizeof(Value)));
+        f.read(reinterpret_cast<char*>(t.dtc.data()),
+               static_cast<std::streamsize>(h.size * sizeof(Dtc)));
+        if (!f) throw std::runtime_error("truncated tablebase: " + path);
+        return t;
+    }
+
+    // v2: widen-stored int16 value / uint16 dtc, narrowed on read. Read in
+    // chunks so loading a big old table doesn't double its memory.
+    constexpr std::uint64_t CHUNK = 1u << 20;
+    std::vector<std::int16_t>  vbuf(std::min(h.size, CHUNK));
+    std::vector<std::uint16_t> dbuf(std::min(h.size, CHUNK));
+    for (std::uint64_t at = 0; at < h.size; at += CHUNK) {
+        const std::uint64_t n = std::min(CHUNK, h.size - at);
+        f.read(reinterpret_cast<char*>(vbuf.data()),
+               static_cast<std::streamsize>(n * sizeof(std::int16_t)));
+        for (std::uint64_t i = 0; i < n; ++i) {
+            if (vbuf[i] < -64 || vbuf[i] > 1)
+                throw std::runtime_error("v2 value out of int8 range: " + path);
+            t.value[at + i] = static_cast<Value>(vbuf[i]);
+        }
+    }
+    for (std::uint64_t at = 0; at < h.size; at += CHUNK) {
+        const std::uint64_t n = std::min(CHUNK, h.size - at);
+        f.read(reinterpret_cast<char*>(dbuf.data()),
+               static_cast<std::streamsize>(n * sizeof(std::uint16_t)));
+        for (std::uint64_t i = 0; i < n; ++i) {
+            const std::uint16_t d = dbuf[i];
+            if (d != 0xFFFF && d >= DTC_INF)
+                throw std::runtime_error("v2 dtc out of uint8 range: " + path);
+            t.dtc[at + i] = (d == 0xFFFF) ? DTC_INF : static_cast<Dtc>(d);
+        }
+    }
     if (!f) throw std::runtime_error("truncated tablebase: " + path);
     return t;
 }
