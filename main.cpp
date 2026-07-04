@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "board.h"
@@ -767,32 +769,78 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     // recurrence, a behavioural playout (walk an optimal value-preserving
     // line and confirm the capture lands at exactly DTC plies), and twin
     // consistency (all 8 transforms rank to slots with identical data).
+    //
+    // Every check only reads the (const) tables, so the loop fans out over
+    // threads: blocks are handed out from an atomic cursor, each thread keeps
+    // private tallies (merged afterwards), and sampled mode gives each thread
+    // its own RNG stream. THUD_THREADS overrides the thread count.
     const bool          full = (samples == 0);
     const std::uint64_t n    = full ? S : samples;
-    std::mt19937_64 rng(0xBE11 + k);
-    std::uniform_int_distribution<std::uint64_t> pick(0, S - 1);
-    std::uint64_t bell_bad = 0, drec_bad = 0, sim_bad = 0, twin_bad = 0;
+    unsigned nt = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* e = std::getenv("THUD_THREADS"))
+        nt = std::clamp(unsigned(std::atoi(e)), 1u, 1024u);
+
+    struct Tally {
+        std::uint64_t bell = 0, drec = 0, sim = 0, twin = 0;
+        std::uint64_t first_bell = ~0ULL, first_drec = ~0ULL,
+                      first_sim  = ~0ULL, first_twin = ~0ULL;
+    };
+    std::vector<Tally>         tally(nt);
+    std::atomic<std::uint64_t> cursor{0}, checked{0};
+    constexpr std::uint64_t    BLOCK = 1 << 18;
     const auto t0 = sclock::now();
-    for (std::uint64_t i = 0; i < n; ++i) {
-        const std::uint64_t p = full ? i : pick(rng);
-        if (bellman(idx, prev_idx, prev, tab, k, p) != int(tab.value[p]))
-            if (bell_bad++ == 0) std::cout << "  first Bellman mismatch: code " << p << '\n';
-        if (dtc_recompute(idx, prev_idx, prev, tab, k, p) != tab.dtc[p])
-            if (drec_bad++ == 0) std::cout << "  first DTC mismatch: code " << p << '\n';
-        if (!dtc_simulate(idx, prev_idx, prev, tab, k, p))
-            if (sim_bad++ == 0) std::cout << "  first playout failure: code " << p << '\n';
-        const auto pos = idx.unrank(p);
-        for (int t = 0; t < 8; ++t) {
-            const std::uint64_t q = idx.rank(sym_transform(pos.first, t), pos.second);
-            if (tab.value[q] != tab.value[p] || tab.dtc[q] != tab.dtc[p]) {
-                if (twin_bad++ == 0) std::cout << "  first twin mismatch: code " << p << '\n';
-                break;
+
+    auto worker = [&](unsigned tid) {
+        Tally& tl = tally[tid];
+        std::mt19937_64 rng((0xBE11 + k) * 0x9E3779B97F4A7C15ULL + tid);
+        std::uniform_int_distribution<std::uint64_t> pick(0, S - 1);
+        for (;;) {
+            const std::uint64_t lo = cursor.fetch_add(BLOCK, std::memory_order_relaxed);
+            if (lo >= n) break;
+            const std::uint64_t hi = std::min(n, lo + BLOCK);
+            for (std::uint64_t i = lo; i < hi; ++i) {
+                const std::uint64_t p = full ? i : pick(rng);
+                if (bellman(idx, prev_idx, prev, tab, k, p) != int(tab.value[p]))
+                    if (tl.bell++ == 0) tl.first_bell = p;
+                if (dtc_recompute(idx, prev_idx, prev, tab, k, p) != tab.dtc[p])
+                    if (tl.drec++ == 0) tl.first_drec = p;
+                if (!dtc_simulate(idx, prev_idx, prev, tab, k, p))
+                    if (tl.sim++ == 0) tl.first_sim = p;
+                const auto pos = idx.unrank(p);
+                for (int t = 0; t < 8; ++t) {
+                    const std::uint64_t q = idx.rank(sym_transform(pos.first, t), pos.second);
+                    if (tab.value[q] != tab.value[p] || tab.dtc[q] != tab.dtc[p]) {
+                        if (tl.twin++ == 0) tl.first_twin = p;
+                        break;
+                    }
+                }
             }
+            const std::uint64_t d =
+                checked.fetch_add(hi - lo, std::memory_order_relaxed) + (hi - lo);
+            if (tid == 0)
+                std::cout << "  ... " << d << " / " << n << " checked, "
+                          << ms_since(t0) << " ms (" << nt << " threads)\n";
         }
-        if (((i + 1) & 0xFFFFF) == 0)
-            std::cout << "  ... " << (i + 1) << " / " << n << " checked, "
-                      << ms_since(t0) << " ms\n";
+    };
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(nt - 1);
+        for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(worker, tid);
+        worker(0);
     }
+
+    std::uint64_t bell_bad = 0, drec_bad = 0, sim_bad = 0, twin_bad = 0;
+    std::uint64_t bell_at = ~0ULL, drec_at = ~0ULL, sim_at = ~0ULL, twin_at = ~0ULL;
+    for (const Tally& tl : tally) {
+        bell_bad += tl.bell;  bell_at = std::min(bell_at, tl.first_bell);
+        drec_bad += tl.drec;  drec_at = std::min(drec_at, tl.first_drec);
+        sim_bad  += tl.sim;   sim_at  = std::min(sim_at,  tl.first_sim);
+        twin_bad += tl.twin;  twin_at = std::min(twin_at, tl.first_twin);
+    }
+    if (bell_bad) std::cout << "  Bellman mismatch e.g. at code "  << bell_at << '\n';
+    if (drec_bad) std::cout << "  DTC mismatch e.g. at code "      << drec_at << '\n';
+    if (sim_bad)  std::cout << "  playout failure e.g. at code "   << sim_at  << '\n';
+    if (twin_bad) std::cout << "  twin mismatch e.g. at code "     << twin_at << '\n';
     const std::string scope = full ? "full sweep" : std::to_string(n) + " samples";
     require(bell_bad == 0, "Bellman fixed point (" + scope + ")");
     require(drec_bad == 0, "DTC recurrence (" + scope + ")");
