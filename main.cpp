@@ -406,7 +406,7 @@ static int run_tests() {
             for (const Board& x : v) if (x == b) return true;
             return false;
         };
-        auto check_unmoves = [&](EndgameIndex& idx, std::uint64_t code,
+        auto check_unmoves = [&](const EndgameIndex& idx, std::uint64_t code,
                                  bool& sound, bool& complete) {
             auto [b, stm] = idx.unrank(code);
             for (Side mover : {Side::Dwarf, Side::Troll}) {
@@ -778,7 +778,8 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     const std::uint64_t n    = full ? S : samples;
     unsigned nt = std::max(1u, std::thread::hardware_concurrency());
     if (const char* e = std::getenv("THUD_THREADS"))
-        nt = std::clamp(unsigned(std::atoi(e)), 1u, 1024u);
+        if (const long v = std::strtol(e, nullptr, 10); v > 0)
+            nt = std::clamp(unsigned(v), 1u, 1024u);
 
     struct Tally {
         std::uint64_t bell = 0, drec = 0, sim = 0, twin = 0;
