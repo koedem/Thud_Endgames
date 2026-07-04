@@ -1,0 +1,234 @@
+# Thud endgame tablebases
+
+Retrograde-solved endgame tables for [Thud](https://en.wikipedia.org/wiki/Thud_(game)),
+the asymmetric board game from Terry Pratchett's Discworld. The project currently
+solves the **1 dwarf vs k trolls** family (k ≤ 4 computed so far) exactly: for every
+legal position it stores the game-theoretic value and the distance to the first
+capture under optimal play.
+
+Written in C++23, no dependencies beyond the standard library. Single-threaded
+solver; multi-threaded verifier.
+
+## The game, briefly
+
+Thud is played on a 15×15 board with a leg-5 triangle cut from each corner
+(an octagon of 165 playable cells). The central square (h8) holds the immovable
+Thudstone, leaving 164 occupiable squares. The board has full 8-fold (D4)
+symmetry.
+
+- **Dwarfs** move like chess queens (any distance, no jumping, never capture by
+  moving). A *line* of n dwarfs can hurl the front dwarf up to n squares onto a
+  troll, capturing it. A lone dwarf is a line of 1: it can only "hurl" itself
+  onto a troll on an **adjacent** square.
+- **Trolls** step one square in any direction; on landing they capture **all**
+  dwarfs adjacent to the landing square. A line of n trolls can shove the front
+  troll up to n squares, but only onto a square adjacent to at least one dwarf
+  (distance ≥ 2, and again everything adjacent to the landing square is taken).
+
+## Value model
+
+Each position stores the **optimal score margin from the dwarfs' point of
+view**, with a troll worth 4 dwarfs. In the 1-vs-k class the interesting
+quantities are:
+
+- `M = 1 − 4k` — the *no-progress* value: dwarf alive, k trolls alive, and
+  neither side can force a capture (the dwarf shuffles forever).
+- Values **below** M are exactly `−4k`: the dwarf was caught without converting.
+  (This is a theorem, not a convention: any hurl first would put the line above
+  M, because `−4(k−1) = M + 3`.)
+- Values **above** M mean the dwarf forces a hurl and the game converts to the
+  solved 1-vs-(k−1) table.
+
+Alongside the value, each position stores **DTC** (distance to capture, in
+plies): the converting side drives toward the nearest value-preserving capture,
+the defender delays it. `DTC = ∞` iff the value is exactly M.
+
+## Results
+
+Folded class sizes and single-threaded solve cost (24-thread desktop,
+32 GB RAM):
+
+| k | folded positions | solve time | peak RSS | table on disk |
+|--:|-----------------:|-----------:|---------:|--------------:|
+| 0 | 52 | — | — | 232 B |
+| 1 | 8,476 | 2 ms | — | 34 KB |
+| 2 | 686,556 | 0.33 s | ~10 MB | 2.7 MB |
+| 3 | 36,845,172 | 27 s | 0.42 GB | 147 MB |
+| 4 | 1,473,806,880 | 28 min | 16.6 GB | 5.9 GB |
+
+Findings so far:
+
+- **One or two trolls can never catch a lone dwarf.** Every k ≤ 2 capture is
+  immediate (max DTC = 1); there are zero positions where a capture is forced
+  but takes preparation.
+- **Three trolls can.** The pursuit theorem breaks at k = 3: 77 folded
+  troll-to-move positions are forced-but-not-immediate wins, with max DTC = 3.
+- **Four trolls hunt in earnest.** k = 4 has 25,445 forced-but-not-immediate
+  positions and **max DTC = 21**. The deepest win is a pure caging pattern:
+  dwarf h15, trolls f12/f11/a10/m10, troll to move. One preparatory move
+  (f12–g12) seals a two-square cage — the dwarf can only shuttle f15↔g15 —
+  then the far troll marches a nine-step staircase from m10 to h13 while two
+  trolls never move at all, and h13–g14 lands adjacent and captures.
+  Reproduce it with:
+
+  ```
+  ./Thud_Endgames show <dir> t Dh15 Tf12 Tf11 Ta10 Tm10
+  ```
+
+- **k = 4 is also the first class with an "upward" region**: positions above M
+  that are not direct conversion seeds. The minimal witnesses are the eight
+  corner squares with exactly four neighbours — four trolls occupying all four
+  neighbours have no capture (no empty square adjacent to the dwarf) but must
+  vacate one on their turn, giving the dwarf a hurl. Three trolls can never
+  enclose this way, which is why k ≤ 3 solves have no such region.
+
+k = 4 value histogram (M = −15): `−16: 306,654,347 | −15: 1,044,628,328 |
+−12: 34,950,240 | −11: 87,573,965` — so with best play, 21% of placements end
+with the dwarf caught, 71% shuffle forever, and 8% convert via a hurl.
+The DTC histogram thins roughly geometrically (`2: 17,056 … 21: 20`) with a
+strong odd-depth skew: forcing the *defender* into zugzwang is the rare step.
+
+## Building
+
+```
+cmake -DCMAKE_BUILD_TYPE=Release -B build
+cmake --build build -j
+```
+
+Requires a C++23 compiler (developed with GCC). All commands below refer to the
+resulting `build/Thud_Endgames` binary.
+
+## Usage
+
+```
+Thud_Endgames test
+Thud_Endgames solve  <max_k> <dir> [csr]
+Thud_Endgames verify <dir> <k> [samples]
+Thud_Endgames probe  <dir> <max_k>
+Thud_Endgames demo   <dir> <max_k>
+Thud_Endgames show   <dir> <side> <piece...>
+```
+
+- **`test`** (default) — self-checks: perft, index round-trips, un-move
+  soundness/completeness, fast-path vs spec-generator equivalence, and small
+  solver cross-checks. `THUD_FULL=1` adds the slow k=2 cross-checks.
+- **`solve <max_k> <dir>`** — solves k = 0..max_k in order (each table feeds
+  the next) and writes `<dir>/thud_1vK_<k>.tb`. The optional `csr` argument
+  selects the memory-hungry reference solver instead of the retrograde one
+  (only feasible for k ≤ 3; kept as the executable spec).
+- **`verify <dir> <k> [samples]`** — independent verification of a solved
+  table; `samples = 0` sweeps every position, default is 5,000,000 random
+  ones. Exit code 0/1. See *Verification* below.
+- **`probe <dir> <max_k>`** — histograms, the list of forced-but-not-immediate
+  captures, and the deepest (max-DTC) position of class max_k.
+- **`demo <dir> <max_k>`** — picks a DTC-3 position and prints the optimal line.
+- **`show <dir> <side> <piece...>`** — prints the optimal line from a concrete
+  position. Side is `d`/`t` (side to move); pieces are `D`/`T` plus a
+  coordinate, e.g. `show tb t Dh15 Tf12 Tf11 Ta10 Tm10`. Coordinates are
+  files `a`–`o` and rows `1`–`15`; the Thudstone sits on h8.
+
+Environment variables:
+
+| variable | effect |
+|---|---|
+| `THUD_TIMING=1` | per-phase timing, op counters, and RSS/peak-RSS for the solver |
+| `THUD_THREADS=n` | thread count for `verify` (default: hardware concurrency) |
+| `THUD_FULL=1` | enables the slow parts of `test` |
+
+## Source layout
+
+| file | contents |
+|---|---|
+| `board.h/.cpp` | the octagonal board as a 225-byte array (`Void`/`Empty`/`Dwarf`/`Troll`/`Stone`), compile-time empty-board template, coordinate helpers, ASCII rendering |
+| `moves.h/.cpp` | the **spec** move generator (`generate_moves`), quiet un-move generator (`generate_unmoves`), and validated 1-dwarf fast paths used by the solver (`troll_can_capture_1d`, `quiet_moves_1d`, `quiet_unmoves_1d`); perft |
+| `index.h/.cpp` | compile-time geometry and binomial tables; `EndgameIndex` — plain combinatorial rank/unrank of (dwarf square, troll set, side to move), no symmetry |
+| `sym_index.h/.cpp` | `SymIndex` — the D4-folded index the solver runs on (~6.3× smaller), including `rank_all` for twin slots and `sym_transform` |
+| `solver.h` | both solvers: `solve_endgame` (reference: cached CSR successor graph + value iteration) and `solve_endgame_retro` (production: graph-free retrograde, described below) |
+| `tablebase.h/.cpp` | binary table format (v2: header, `int16 value[]`, `uint16 dtc[]`) and the `Tablebase` probe API for arbitrary boards |
+| `main.cpp` | test suite, CLI commands, and the independent verifier |
+
+## How the solver works
+
+`solve_endgame_retro` never stores the game graph. The key observation is that
+while solving class (1, k), **capturing moves never change value**: a troll
+capture ends the game (`−4k`) and a dwarf hurl converts into the already-solved
+(1, k−1) table. Only *quiet* moves stay inside the class, so backward
+propagation only needs the quiet un-move generator, and all capture information
+is condensed once into a `resolve[]` array (best capture available at each
+node, or "none").
+
+The solve then runs in phases:
+
+1. **Pass 1** — compute `resolve[]` from local piece-list tests (no move
+   generation): can a troll step/shove next to the dwarf, can the dwarf hurl
+   onto an adjacent troll (child value looked up in the k−1 table).
+2. **Upward pass** — monotone-increasing propagation of the region *above* M
+   (dwarf converts). Seeds are `resolve > M` nodes; dwarf (max) predecessors
+   take an O(1) max-rule, troll (min) predecessors rise only when *all* quiet
+   children rose, tracked with the counting method below. Empty for k ≤ 3;
+   real from k = 4 (the corner enclosures).
+3. **Pass 2** — monotone-decreasing propagation of the region *below* M
+   (dwarf caught), the mirror image and the bulk of the runtime. Because
+   below-M values are binary (−4k or not), every node changes value at most
+   once.
+4. **DTC passes** — a second retrograde over value-preserving edges only:
+   converters minimize (O(1) min-rule), defenders maximize (counting method,
+   with `DTC = ∞` as the saturating top). DTC-1 nodes are globally minimal, so
+   they are published as final at init without ever entering the worklist.
+
+Two mechanisms make this fast and correct:
+
+- **The counting method**: for each max-style node, keep the number of
+  *distinct* quiet-successor codes currently supporting its value. A successor
+  dropping off is an O(1) decrement; only depletion triggers a rescan. A
+  shadow array of "published" values (`lastv`/`lastd`) keeps rescans exactly
+  consistent with pop-time decrements. Counts are initialized lazily on first
+  touch.
+- **The twin-slot rule**: `SymIndex` deliberately does not dedup the residual
+  axis reflection, so a class whose dwarf sits on a mirror axis occupies *two*
+  slot codes. Every retro event must be delivered to **every** slot of the
+  predecessor's class (`rank_all`), never just the canonical one —
+  under-delivery starves a twin and wedges the fixpoint (a bug class the
+  k=3 cross-check caught); over-delivery is self-healing.
+
+Everything on the hot path works on piece lists (dwarf square + sorted troll
+squares) rather than boards: ranking, unranking (binary search over a binomial
+column), move/un-move enumeration, and adjacency tests are a handful of
+coordinate compares. Geometry and binomial tables are `constexpr`, so the
+accessors compile to inline array loads.
+
+The older `solve_endgame` (build the full CSR successor graph once, then value
+iteration) is kept as the executable specification: it is independent, simple,
+and byte-exact-comparable — but its graph for k = 4 would need ~150 GB, which
+is what motivated the retrograde rewrite (16.6 GB peak instead).
+
+## Verification
+
+Tables for k ≤ 3 were verified **byte-exact** against the reference solver.
+For k = 4 no reference solve fits in memory, so `verify` is the trust anchor.
+It deliberately uses only the spec paths (`generate_moves`, board-based
+canonical ranking) — none of the solver's fast paths can validate themselves —
+and checks:
+
+- full-scan invariants: value range, "below M is exactly −4k", DTC finite ⟺
+  value ≠ M;
+- per position (sampled or full sweep, multi-threaded): a one-ply **Bellman
+  recomputation** of the value, the **DTC recurrence**, a **behavioural
+  playout** (walk an optimal line and confirm the capture lands at exactly DTC
+  plies), and **twin consistency** (all 8 symmetry transforms rank to slots
+  with identical data);
+- the eight **corner-enclosure witnesses** at k = 4 (must be valued above M).
+
+A deliberately corrupted table (one value flipped) fails four independent
+checks. The full 1.47-billion-position k = 4 sweep passed in ~22 minutes on
+24 threads.
+
+## Status / roadmap
+
+- k = 0..4 solved and verified; tables total ~6 GB on disk.
+- Next: parallelize the solver (pass 2 is 87% of the k = 4 runtime and needs a
+  sharded worklist; the other phases are embarrassingly parallel), then the
+  harder class **1 troll vs k dwarfs**, where the dwarfs can force captures
+  and values are no longer near-binary.
+- k = 5 (≈ 47 billion folded positions) would need the DTC scratch arrays
+  slimmed and out-of-core or distributed passes; not currently planned.
