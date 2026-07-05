@@ -59,8 +59,8 @@ Folded class sizes and single-threaded solve cost (24-thread desktop,
 | 0 | 52 | — | — | 128 B |
 | 1 | 8,476 | 6 ms | — | 17 KB |
 | 2 | 686,556 | 0.37 s | ~7 MB | 1.4 MB |
-| 3 | 36,845,172 | 30 s | 0.20 GB | 74 MB |
-| 4 | 1,473,806,880 | 24 min | 7.4 GB | 2.9 GB |
+| 3 | 36,845,172 | 23 s | 0.16 GB | 74 MB |
+| 4 | 1,473,806,880 | 24 min | 5.3 GB | 2.9 GB |
 
 Findings so far:
 
@@ -199,10 +199,15 @@ Two mechanisms make this fast and correct:
 
 Storage is sized by the four-value theorem: the working value array,
 `resolve[]`, and the published-value shadows all hold 2-bit codes (with
-"no capture" reusing the code for M, which no capture can be worth), and the
-worklist membership flags are a bitmap. What remains byte-wide is the DTC
-scratch (`dtc`, `lastd` and the defender support counts), which now dominates
-the peak: 3 of the ~3.6 bytes per position during the DTC phase.
+"no capture" reusing the code for M, which no capture can be worth).
+Propagation runs on a pair of frontier bitmaps swept in alternating
+generations instead of an explicit worklist — the passes are monotone
+fixpoints, so processing order cannot change the result — which caps the
+scratch at a fixed 2 bits per position (a worklist's spikes grow with the
+event burst; at k = 4 they added ~4 GB) and turns out to be faster, since
+index-ordered sweeps are kinder to the cache than LIFO popping. What remains
+byte-wide is the DTC scratch (`dtc`, `lastd` and the defender support
+counts): 3 of the ~3.6 bytes per position during the DTC phase.
 
 Everything on the hot path works on piece lists (dwarf square + sorted troll
 squares) rather than boards: ranking, unranking (binary search over a binomial
@@ -213,7 +218,7 @@ accessors compile to inline array loads.
 The older `solve_endgame` (build the full CSR successor graph once, then value
 iteration) is kept as the executable specification: it is independent, simple,
 and byte-exact-comparable — but its graph for k = 4 would need ~150 GB, which
-is what motivated the retrograde rewrite (7.4 GB peak instead).
+is what motivated the retrograde rewrite (5.3 GB peak instead).
 
 ## Verification
 
@@ -239,11 +244,13 @@ checks. The full 1.47-billion-position k = 4 sweep passed in ~22 minutes on
 ## Status / roadmap
 
 - k = 0..4 solved and verified; tables total ~3 GB on disk.
-- k = 5 (≈ 47 billion folded positions) projects to ~170 GB peak, dominated
-  by the byte-wide DTC scratch; the value passes alone need ~56 GB. Feasible
-  on a 256 GB machine once the worklist spikes are bounded (frontier bitmaps
-  instead of an explicit stack).
-- Also ahead: parallelize the solver (pass 2 is ~85% of the k = 4 runtime and
-  needs a sharded worklist; the other phases are embarrassingly parallel),
+- k = 5 (≈ 47 billion folded positions) projects to ~175 GB peak as the code
+  stands, dominated by the byte-wide DTC scratch; the value passes alone need
+  ~56 GB. Next planned step: exploit the fact that generational sweeps make
+  the DTC pass an exact BFS layering (the first finite DTC a position
+  receives is final, and the generation number *is* the DTC), which
+  eliminates `lastd` and lets `dtc[]` become a write-once file-backed mmap
+  instead of a RAM array — projecting ~90 GB, i.e. k = 5 on a 128 GB machine.
+- Also ahead: parallelize the solver (pass 2 is ~85% of the k = 4 runtime),
   then the harder class **1 troll vs k dwarfs**, where the dwarfs can force
   captures and values are no longer near-binary.

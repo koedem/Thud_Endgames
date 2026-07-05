@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -85,15 +86,27 @@ private:
     std::vector<std::uint64_t> w_;
 };
 
-// Fixed-size bit set (worklist membership flags).
+// Fixed-size bit set (the propagation frontiers).
 class Bit1 {
 public:
     Bit1() = default;
     explicit Bit1(std::uint64_t n) : w_((n + 63) / 64, 0) {}
     bool get(std::uint64_t i) const { return (w_[i >> 6] >> (i & 63)) & 1u; }
     void set(std::uint64_t i)       { w_[i >> 6] |=  (1ULL << (i & 63)); }
-    void reset(std::uint64_t i)     { w_[i >> 6] &= ~(1ULL << (i & 63)); }
     void reset_all() { std::fill(w_.begin(), w_.end(), 0); }
+    void swap(Bit1& o) { w_.swap(o.w_); }
+    // Call f on every set bit in ascending order, clearing as it goes.
+    template <class F> void drain(F&& f) {
+        for (std::uint64_t wi = 0; wi < w_.size(); ++wi) {
+            std::uint64_t w = w_[wi];
+            if (!w) continue;
+            w_[wi] = 0;
+            do {
+                f((wi << 6) + std::uint64_t(std::countr_zero(w)));
+                w &= w - 1;
+            } while (w);
+        }
+    }
 private:
     std::vector<std::uint64_t> w_;
 };
@@ -283,9 +296,24 @@ Table solve_endgame_retro(int k, const Table* prev) {
     auto rget = [&](std::uint64_t p) -> int { return vdec(res.get(p)); };
     auto rset = [&](std::uint64_t p, int v) { res.set(p, venc(v)); };
 
-    std::vector<std::uint64_t> stack;        // worklist of changed positions
-    Bit1 inq(S);
-    auto push = [&](std::uint64_t q) { if (!inq.get(q)) { inq.set(q); stack.push_back(q); } };
+    // Frontier bitmaps instead of an explicit worklist: cur is the generation
+    // being swept, nxt collects the positions it changes; sweep alternates
+    // until a generation stays empty. Fixed 2 x S bits, where a worklist's
+    // spikes grow with the event burst. All passes below are monotone
+    // fixpoints, so generation order reaches the same result as any worklist
+    // order. A position changed after its slot in the current sweep is
+    // processed again next generation with nothing new to broadcast; the
+    // published-shadow guards at the top of each handler make that a no-op.
+    Bit1 cur(S), nxt(S);
+    bool nxt_any = false;
+    auto push  = [&](std::uint64_t q) { if (!nxt.get(q)) { nxt.set(q); nxt_any = true; } };
+    auto sweep = [&](auto&& process) {
+        while (nxt_any) {
+            nxt_any = false;
+            cur.swap(nxt);
+            cur.drain(process);
+        }
+    };
 
     // Optional phase timing (THUD_TIMING=1) to see where the work actually is.
     const bool timing = std::getenv("THUD_TIMING") != nullptr;
@@ -417,10 +445,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
         for (std::uint64_t p = 0; p < half; ++p)
             if (has_cap(p) && rget(p) > M) push(p);
 
-        while (!stack.empty()) {
-            const std::uint64_t p = stack.back();
-            stack.pop_back();
-            inq.reset(p);
+        sweep([&](std::uint64_t p) {
             ++c_up_pops;
             int p_dwarf = 0;
             const Side stm = idx.unrank_pieces(p, p_dwarf, p_trolls.data());
@@ -429,6 +454,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
             for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
             if (stm == Side::Dwarf) { // dwarf node rose: troll (min) preds, counting
                 const int old = vdec(lastv_up.get(p));
+                if (old == vget(p)) return; // re-swept: already broadcast
                 lastv_up.set(p, val.get(p));
                 const int nu = quiet_unmoves_1d(b, Side::Troll, dsq, p_tsq.data(), k,
                                                 unmoves.data());
@@ -467,7 +493,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
                     }
                 }
             }
-        }
+        });
     } // upward scratch freed here
     report("up-pass", t_phase);
     if (timing)
@@ -541,10 +567,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
     t_phase = now();
     for (std::uint64_t p = half; p < S; ++p) // seeds: troll capture nodes (-4k)
         if (has_cap(p)) push(p);
-    while (!stack.empty()) {
-        const std::uint64_t p = stack.back();
-        stack.pop_back();
-        inq.reset(p);
+    sweep([&](std::uint64_t p) {
         ++c_pops;
         int p_dwarf = 0;
         const Side stm = idx.unrank_pieces(p, p_dwarf, p_trolls.data());
@@ -568,6 +591,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
             }
         } else { // dwarf moved: publish to lastv, notify dwarf (max) preds
             const int old = vdec(lastv.get(p - half));
+            if (old == vget(p)) return; // re-swept: already broadcast
             lastv.set(p - half, val.get(p));
             const int nu = quiet_unmoves_1d(b, Side::Dwarf, dsq, p_tsq.data(), tc, unmoves.data());
             for (int u = 0; u < nu; ++u) { // only the dwarf differs from p
@@ -588,7 +612,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
                 }
             }
         }
-    }
+    });
 
     report("pass2", t_phase);
     if (timing)
@@ -710,8 +734,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
     // there are a few hundred): the init scans below read the published
     // values directly instead.
     t_phase = now();
-    inq.reset_all();
-    stack.clear();
+    // The frontiers are empty here: a finished sweep drains every generation.
     for (std::uint64_t p = 0; p < S; ++p) {
         const int v = vget(p);
         if (v == M) continue; // drawn shuffle: DTC_INF
@@ -738,10 +761,9 @@ Table solve_endgame_retro(int k, const Table* prev) {
     report("dtc-init", t_phase);
 
     t_phase = now();
-    while (!stack.empty()) {
-        const std::uint64_t p = stack.back();
-        stack.pop_back();
-        inq.reset(p);
+    sweep([&](std::uint64_t p) {
+        const Dtc nd = out.dtc[p]; // finite: only value!=M nodes get pushed
+        if (lastd[p] == nd) return; // re-swept: already broadcast
         int p_dwarf = 0;
         const Side stm = idx.unrank_pieces(p, p_dwarf, p_trolls.data());
         const Board  b   = board_from_pieces(p_dwarf, p_trolls.data(), k);
@@ -751,7 +773,6 @@ Table solve_endgame_retro(int k, const Table* prev) {
         const int  vp    = vget(p);
         const std::uint32_t old_c = // p's previous contribution to a defender's max
             (lastd[p] == DTC_INF) ? DTC_INF : dtc_succ(lastd[p]);
-        const Dtc nd = out.dtc[p]; // finite: only value!=M nodes get pushed
         lastd[p] = nd;
         const int tc = k;
         const int nu = quiet_unmoves_1d(b, mover, dsq, p_tsq.data(), tc, unmoves.data());
@@ -785,7 +806,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
                 }
             }
         }
-    }
+    });
     report("dtc-prop", t_phase);
     if (timing)
         std::fprintf(stderr,
