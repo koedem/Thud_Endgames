@@ -39,6 +39,12 @@ quantities are:
 - Values **above** M mean the dwarf forces a hurl and the game converts to the
   solved 1-vs-(k−1) table.
 
+Together these give the **four-value theorem**: every position of the class is
+worth exactly one of `M−1`, `M`, `M+3`, `M+4` — a converting hurl can never be
+followed by a second conversion, because a troll landing next to the dwarf
+captures it in the same move, so no wall can ever close around a live dwarf.
+The solver exploits this by storing all value-like arrays as 2-bit codes.
+
 Alongside the value, each position stores **DTC** (distance to capture, in
 plies): the converting side drives toward the nearest value-preserving capture,
 the defender delays it. `DTC = ∞` iff the value is exactly M.
@@ -50,11 +56,11 @@ Folded class sizes and single-threaded solve cost (24-thread desktop,
 
 | k | folded positions | solve time | peak RSS | table on disk |
 |--:|-----------------:|-----------:|---------:|--------------:|
-| 0 | 52 | — | — | 232 B |
-| 1 | 8,476 | 2 ms | — | 34 KB |
-| 2 | 686,556 | 0.33 s | ~10 MB | 2.7 MB |
-| 3 | 36,845,172 | 27 s | 0.42 GB | 147 MB |
-| 4 | 1,473,806,880 | 28 min | 16.6 GB | 5.9 GB |
+| 0 | 52 | — | — | 128 B |
+| 1 | 8,476 | 6 ms | — | 17 KB |
+| 2 | 686,556 | 0.37 s | ~7 MB | 1.4 MB |
+| 3 | 36,845,172 | 30 s | 0.20 GB | 74 MB |
+| 4 | 1,473,806,880 | 24 min | 7.4 GB | 2.9 GB |
 
 Findings so far:
 
@@ -144,7 +150,7 @@ Environment variables:
 | `index.h/.cpp` | compile-time geometry and binomial tables; `EndgameIndex` — plain combinatorial rank/unrank of (dwarf square, troll set, side to move), no symmetry |
 | `sym_index.h/.cpp` | `SymIndex` — the D4-folded index the solver runs on (~6.3× smaller), including `rank_all` for twin slots and `sym_transform` |
 | `solver.h` | both solvers: `solve_endgame` (reference: cached CSR successor graph + value iteration) and `solve_endgame_retro` (production: graph-free retrograde, described below) |
-| `tablebase.h/.cpp` | binary table format (v2: header, `int16 value[]`, `uint16 dtc[]`) and the `Tablebase` probe API for arbitrary boards |
+| `tablebase.h/.cpp` | binary table format (v3: header, `int8 value[]`, `uint8 dtc[]`; v2 files still readable) and the `Tablebase` probe API for arbitrary boards |
 | `main.cpp` | test suite, CLI commands, and the independent verifier |
 
 ## How the solver works
@@ -191,6 +197,13 @@ Two mechanisms make this fast and correct:
   under-delivery starves a twin and wedges the fixpoint (a bug class the
   k=3 cross-check caught); over-delivery is self-healing.
 
+Storage is sized by the four-value theorem: the working value array,
+`resolve[]`, and the published-value shadows all hold 2-bit codes (with
+"no capture" reusing the code for M, which no capture can be worth), and the
+worklist membership flags are a bitmap. What remains byte-wide is the DTC
+scratch (`dtc`, `lastd` and the defender support counts), which now dominates
+the peak: 3 of the ~3.6 bytes per position during the DTC phase.
+
 Everything on the hot path works on piece lists (dwarf square + sorted troll
 squares) rather than boards: ranking, unranking (binary search over a binomial
 column), move/un-move enumeration, and adjacency tests are a handful of
@@ -200,7 +213,7 @@ accessors compile to inline array loads.
 The older `solve_endgame` (build the full CSR successor graph once, then value
 iteration) is kept as the executable specification: it is independent, simple,
 and byte-exact-comparable — but its graph for k = 4 would need ~150 GB, which
-is what motivated the retrograde rewrite (16.6 GB peak instead).
+is what motivated the retrograde rewrite (7.4 GB peak instead).
 
 ## Verification
 
@@ -225,10 +238,12 @@ checks. The full 1.47-billion-position k = 4 sweep passed in ~22 minutes on
 
 ## Status / roadmap
 
-- k = 0..4 solved and verified; tables total ~6 GB on disk.
-- Next: parallelize the solver (pass 2 is 87% of the k = 4 runtime and needs a
-  sharded worklist; the other phases are embarrassingly parallel), then the
-  harder class **1 troll vs k dwarfs**, where the dwarfs can force captures
-  and values are no longer near-binary.
-- k = 5 (≈ 47 billion folded positions) would need the DTC scratch arrays
-  slimmed and out-of-core or distributed passes; not currently planned.
+- k = 0..4 solved and verified; tables total ~3 GB on disk.
+- k = 5 (≈ 47 billion folded positions) projects to ~170 GB peak, dominated
+  by the byte-wide DTC scratch; the value passes alone need ~56 GB. Feasible
+  on a 256 GB machine once the worklist spikes are bounded (frontier bitmaps
+  instead of an explicit stack).
+- Also ahead: parallelize the solver (pass 2 is ~85% of the k = 4 runtime and
+  needs a sharded worklist; the other phases are embarrassingly parallel),
+  then the harder class **1 troll vs k dwarfs**, where the dwarfs can force
+  captures and values are no longer near-binary.
