@@ -14,6 +14,32 @@ namespace thud {
 void  save_table(const Table& t, const std::string& path);
 Table load_table(const std::string& path);
 
+// Creates a table file at its final size up front and maps it writable, so
+// the retrograde solver can fill the dtc region in place (write-once,
+// read-never): the dirty pages are evictable page cache instead of anonymous
+// RAM. dtc() is prefilled with DTC_INF, as solve_endgame_retro's dtc_ext
+// contract requires. finish() copies the value array in and stamps the header
+// LAST, so an interrupted solve leaves a file without a valid magic that
+// load_table refuses. The bytes written are identical to save_table's.
+class TableFileWriter {
+public:
+    TableFileWriter(const std::string& path, int k, std::uint64_t size);
+    ~TableFileWriter();
+    TableFileWriter(const TableFileWriter&)            = delete;
+    TableFileWriter& operator=(const TableFileWriter&) = delete;
+
+    Dtc* dtc() { return dtc_; }
+    void finish(const Value* values);
+
+private:
+    std::uint64_t size_  = 0; // positions
+    std::uint64_t bytes_ = 0; // total file size
+    int           k_     = 0;
+    int           fd_    = -1;
+    char*         map_   = nullptr;
+    Dtc*          dtc_   = nullptr;
+};
+
 // Conventional path for the k-troll table inside a directory.
 std::string table_path(const std::string& dir, int k);
 

@@ -4,7 +4,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <random>
 #include <set>
@@ -600,6 +602,37 @@ static int run_tests() {
         }
     }
 
+    // ---- File-backed DTC output: the writer path (solve straight into a
+    // mapped table file) must produce byte-for-byte what save_table writes. ----
+    {
+        const std::string dir = "/tmp/thud_tb_selftest";
+        std::filesystem::create_directories(dir);
+        auto file_bytes = [](const std::string& p) {
+            std::ifstream f(p, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(f), {});
+        };
+        Table w0, w1;
+        {
+            TableFileWriter w(table_path(dir, 0) + ".mmap", 0, SymIndex(0).size());
+            w0 = solve_endgame_retro<SymIndex>(0, nullptr, w.dtc());
+            w.finish(w0.value.data());
+        }
+        {
+            TableFileWriter w(table_path(dir, 1) + ".mmap", 1, SymIndex(1).size());
+            w1 = solve_endgame_retro<SymIndex>(1, &w0, w.dtc());
+            w.finish(w1.value.data());
+        }
+        check(w0.dtc.empty() && w1.dtc.empty(),
+              "file-backed solve leaves Table.dtc external");
+        save_table(s0, table_path(dir, 0));
+        save_table(s1, table_path(dir, 1));
+        const std::string ref0 = file_bytes(table_path(dir, 0));
+        check(!ref0.empty() &&
+              ref0 == file_bytes(table_path(dir, 0) + ".mmap") &&
+              file_bytes(table_path(dir, 1)) == file_bytes(table_path(dir, 1) + ".mmap"),
+              "file-backed solve writes byte-identical tables (k=0,1)");
+    }
+
     // Optional: the full (unfolded) k=2 solve + cross-check. Slow (~45s), so it
     // is gated behind THUD_FULL=1; the fold is already proven at k=1 above.
     if (std::getenv("THUD_FULL")) {
@@ -680,10 +713,20 @@ static int cmd_solve(int max_k, const std::string& dir, bool csr) {
     Table prev;
     for (int k = 0; k <= max_k; ++k) {
         const auto start = sclock::now();
-        Table t = csr ? solve_endgame<SymIndex>(k, k == 0 ? nullptr : &prev)
-                      : solve_endgame_retro<SymIndex>(k, k == 0 ? nullptr : &prev);
+        Table t;
+        if (csr) {
+            t = solve_endgame<SymIndex>(k, k == 0 ? nullptr : &prev);
+            save_table(t, table_path(dir, k));
+        } else {
+            // The retro solver writes each DTC straight into the mapped
+            // output file (write-once, read-never), so the DTC pass keeps no
+            // anonymous dtc array at all; only value[] is decoded into RAM,
+            // where the next class needs it as `prev`.
+            TableFileWriter w(table_path(dir, k), k, SymIndex(k).size());
+            t = solve_endgame_retro<SymIndex>(k, k == 0 ? nullptr : &prev, w.dtc());
+            w.finish(t.value.data());
+        }
         const long ms = ms_since(start);
-        save_table(t, table_path(dir, k));
         std::cout << "k=" << k << ": " << t.value.size() << " entries, " << ms
                   << " ms -> " << table_path(dir, k) << '\n';
         prev = std::move(t);

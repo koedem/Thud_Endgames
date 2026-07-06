@@ -6,6 +6,10 @@
 #include <fstream>
 #include <stdexcept>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include "sym_index.h"
 
 namespace thud {
@@ -99,6 +103,43 @@ Table load_table(const std::string& path) {
     }
     if (!f) throw std::runtime_error("truncated tablebase: " + path);
     return t;
+}
+
+TableFileWriter::TableFileWriter(const std::string& path, int k, std::uint64_t size)
+    : size_(size), k_(k) {
+    bytes_ = sizeof(Header) + size_ * (sizeof(Value) + sizeof(Dtc));
+    fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd_ < 0) throw std::runtime_error("cannot create: " + path);
+    if (::ftruncate(fd_, static_cast<off_t>(bytes_)) != 0) {
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error("cannot size: " + path);
+    }
+    void* m = ::mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    if (m == MAP_FAILED) {
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error("cannot mmap: " + path);
+    }
+    map_ = static_cast<char*>(m);
+    dtc_ = reinterpret_cast<Dtc*>(map_ + sizeof(Header) + size_ * sizeof(Value));
+    std::memset(dtc_, DTC_INF, size_); // undecided slots keep this
+}
+
+void TableFileWriter::finish(const Value* values) {
+    std::memcpy(map_ + sizeof(Header), values, size_ * sizeof(Value));
+    Header h{};
+    std::memcpy(h.magic, MAGIC, 4);
+    h.version = VERSION;
+    h.k       = k_;
+    h.size    = size_;
+    std::memcpy(map_, &h, sizeof h);
+    ::msync(map_, bytes_, MS_ASYNC);
+}
+
+TableFileWriter::~TableFileWriter() {
+    if (map_) ::munmap(map_, bytes_);
+    if (fd_ >= 0) ::close(fd_);
 }
 
 std::string table_path(const std::string& dir, int k) {

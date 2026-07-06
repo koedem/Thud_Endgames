@@ -59,8 +59,12 @@ Folded class sizes and single-threaded solve cost (24-thread desktop,
 | 0 | 52 | — | — | 128 B |
 | 1 | 8,476 | 6 ms | — | 17 KB |
 | 2 | 686,556 | 0.37 s | ~7 MB | 1.4 MB |
-| 3 | 36,845,172 | 23 s | 0.16 GB | 74 MB |
-| 4 | 1,473,806,880 | 24 min | 5.3 GB | 2.9 GB |
+| 3 | 36,845,172 | 24 s | 0.12 GB | 74 MB |
+| 4 | 1,473,806,880 | 23 min | 4.1 GB | 2.9 GB |
+
+(Peak RSS includes the resident pages of the memory-mapped output file, which
+are evictable page cache rather than anonymous RAM — the hard anonymous
+footprint at k = 4 is ~2.8 GB.)
 
 Findings so far:
 
@@ -150,7 +154,7 @@ Environment variables:
 | `index.h/.cpp` | compile-time geometry and binomial tables; `EndgameIndex` — plain combinatorial rank/unrank of (dwarf square, troll set, side to move), no symmetry |
 | `sym_index.h/.cpp` | `SymIndex` — the D4-folded index the solver runs on (~6.3× smaller), including `rank_all` for twin slots and `sym_transform` |
 | `solver.h` | both solvers: `solve_endgame` (reference: cached CSR successor graph + value iteration) and `solve_endgame_retro` (production: graph-free retrograde, described below) |
-| `tablebase.h/.cpp` | binary table format (v3: header, `int8 value[]`, `uint8 dtc[]`; v2 files still readable) and the `Tablebase` probe API for arbitrary boards |
+| `tablebase.h/.cpp` | binary table format (v3: header, `int8 value[]`, `uint8 dtc[]`; v2 files still readable), the `TableFileWriter` mapped-output writer the solver fills in place, and the `Tablebase` probe API for arbitrary boards |
 | `main.cpp` | test suite, CLI commands, and the independent verifier |
 
 ## How the solver works
@@ -177,19 +181,29 @@ The solve then runs in phases:
    (dwarf caught), the mirror image and the bulk of the runtime. Because
    below-M values are binary (−4k or not), every node changes value at most
    once.
-4. **DTC passes** — a second retrograde over value-preserving edges only:
-   converters minimize (O(1) min-rule), defenders maximize (counting method,
-   with `DTC = ∞` as the saturating top). DTC-1 nodes are globally minimal, so
-   they are published as final at init without ever entering the worklist.
+4. **DTC pass** — a second retrograde over value-preserving edges only, and
+   under generation order it is an exact **BFS layering**: the frontier
+   drained on iteration g holds precisely the nodes of DTC g, so the
+   generation counter *is* the DTC. Converters (who minimize) are settled by
+   the first broadcast they hear — events arrive in layer order, so first
+   heard = min = final. Defenders (who maximize) settle one layer after the
+   last of their value-preserving successors, tracked by a countdown of the
+   ones still unsettled (twin over-delivery can over-decrement, so depletion
+   triggers a recount against a "published" bitmap rather than being
+   trusted). DTC-1 nodes are globally minimal, so they are published as final
+   at init without ever entering a frontier. Every slot is written exactly
+   once and never read back — which is why `dtc[]` does not live in RAM at
+   all: the solver writes it straight into the memory-mapped output file,
+   whose dirty pages are evictable page cache.
 
 Two mechanisms make this fast and correct:
 
 - **The counting method**: for each max-style node, keep the number of
   *distinct* quiet-successor codes currently supporting its value. A successor
   dropping off is an O(1) decrement; only depletion triggers a rescan. A
-  shadow array of "published" values (`lastv`/`lastd`) keeps rescans exactly
-  consistent with pop-time decrements. Counts are initialized lazily on first
-  touch.
+  shadow of "published" state (the `lastv` value arrays in the value passes,
+  the broadcast bitmap in the DTC pass) keeps rescans exactly consistent with
+  pop-time decrements. Counts are initialized lazily on first touch.
 - **The twin-slot rule**: `SymIndex` deliberately does not dedup the residual
   axis reflection, so a class whose dwarf sits on a mirror axis occupies *two*
   slot codes. Every retro event must be delivered to **every** slot of the
@@ -205,9 +219,9 @@ generations instead of an explicit worklist — the passes are monotone
 fixpoints, so processing order cannot change the result — which caps the
 scratch at a fixed 2 bits per position (a worklist's spikes grow with the
 event burst; at k = 4 they added ~4 GB) and turns out to be faster, since
-index-ordered sweeps are kinder to the cache than LIFO popping. What remains
-byte-wide is the DTC scratch (`dtc`, `lastd` and the defender support
-counts): 3 of the ~3.6 bytes per position during the DTC phase.
+index-ordered sweeps are kinder to the cache than LIFO popping. The only
+byte-wide array left anywhere is the DTC defender countdown (`ndsup`); the
+DTC values themselves go straight to the mapped file.
 
 Everything on the hot path works on piece lists (dwarf square + sorted troll
 squares) rather than boards: ranking, unranking (binary search over a binomial
@@ -218,7 +232,7 @@ accessors compile to inline array loads.
 The older `solve_endgame` (build the full CSR successor graph once, then value
 iteration) is kept as the executable specification: it is independent, simple,
 and byte-exact-comparable — but its graph for k = 4 would need ~150 GB, which
-is what motivated the retrograde rewrite (5.3 GB peak instead).
+is what motivated the retrograde rewrite (~4 GB peak instead).
 
 ## Verification
 
@@ -244,13 +258,11 @@ checks. The full 1.47-billion-position k = 4 sweep passed in ~22 minutes on
 ## Status / roadmap
 
 - k = 0..4 solved and verified; tables total ~3 GB on disk.
-- k = 5 (≈ 47 billion folded positions) projects to ~175 GB peak as the code
-  stands, dominated by the byte-wide DTC scratch; the value passes alone need
-  ~56 GB. Next planned step: exploit the fact that generational sweeps make
-  the DTC pass an exact BFS layering (the first finite DTC a position
-  receives is final, and the generation number *is* the DTC), which
-  eliminates `lastd` and lets `dtc[]` become a write-once file-backed mmap
-  instead of a RAM array — projecting ~90 GB, i.e. k = 5 on a 128 GB machine.
+- k = 5 (≈ 47 billion folded positions) now projects to ~90 GB of anonymous
+  peak (~1.9 B/position through the DTC phase, with `dtc[]` itself living in
+  the mapped output file) — i.e. k = 5 fits a 128 GB machine. The uint8 DTC
+  format caps at 254 plies; `dtc_succ` throws rather than alias into ∞, and
+  a uint16 file format would be the (mechanical) escape hatch.
 - Also ahead: parallelize the solver (pass 2 is ~85% of the k = 4 runtime),
   then the harder class **1 troll vs k dwarfs**, where the dwarfs can force
   captures and values are no longer near-binary.

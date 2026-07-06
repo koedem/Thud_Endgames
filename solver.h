@@ -58,7 +58,9 @@ inline RssMb rss_mb() {
 //  - value[code]: optimal score margin (dwarf POV)
 //  - dtc[code]:   plies to the next capture under optimal, value-preserving
 //                 play (the side it favours minimizes, the other maximizes);
-//                 DTC_INF when value == the no-progress margin M.
+//                 DTC_INF when value == the no-progress margin M. Empty when
+//                 the solve wrote its DTCs to external storage instead (the
+//                 dtc_ext mode of solve_endgame_retro).
 struct Table {
     int                       k = 0;
     std::vector<Value>      value;
@@ -248,8 +250,16 @@ Table solve_endgame(int k, const Table* prev) {
 // Captures are handled exactly as before: a per-position `resolve` value (best
 // immediate capture) folded into the minimax. Only quiet, in-class edges are
 // followed backwards, which is why the quiet-only un-move generator suffices.
+//
+// `dtc_ext`, when given, must point to idx.size() bytes prefilled with
+// DTC_INF -- typically the dtc region of a mapped output file (see
+// TableFileWriter). The DTC pass writes each decided slot exactly once and
+// never reads any of them back, so the backing can be a file-backed mapping
+// whose dirty pages are evictable page cache instead of anonymous RAM;
+// out.dtc then stays empty. With dtc_ext == nullptr the DTCs land in out.dtc
+// as before.
 template <class Index>
-Table solve_endgame_retro(int k, const Table* prev) {
+Table solve_endgame_retro(int k, const Table* prev, Dtc* dtc_ext = nullptr) {
     Index               idx(k);
     const std::uint64_t S    = idx.size();
     const std::uint64_t half = idx.per_side();
@@ -259,7 +269,7 @@ Table solve_endgame_retro(int k, const Table* prev) {
     out.k = k;
     if (k == 0) {
         out.value.assign(S, static_cast<Value>(1));
-        out.dtc.assign(S, DTC_INF);
+        if (!dtc_ext) out.dtc.assign(S, DTC_INF); // external storage is prefilled
         return out;
     }
 
@@ -623,201 +633,211 @@ Table solve_endgame_retro(int k, const Table* prev) {
                      (unsigned long long)c_decr);
 
     // ---- DTC: distance to the next capture along optimal lines ----
-    // Same event-driven scheme as pass 2, with the roles set by whom the (now
-    // final) value favours instead of by side-to-move: the converter minimizes
-    // DTC (O(1) min-rule), the defender maximizes it (counting method). Only
-    // value-preserving quiet edges participate. All DTCs are monotone
-    // non-increasing from DTC_INF, which acts as the top of a saturating max:
-    // a defender stays at INF until every value-preserving successor has
-    // reported a finite DTC, at which point its support depletes and the
-    // rescan lands on the finite maximum -- no separate "all known" logic.
-    out.dtc.assign(S, DTC_INF);
+    // Under generation order this pass is exact BFS layering: every finite
+    // DTC derives from the immediate-capture seeds (layer 1) by +1 steps, so
+    // the frontier drained on iteration g holds exactly the nodes of DTC g.
+    // A converter (minimizing) is settled by the FIRST broadcast it hears --
+    // events arrive in layer order, so first heard == min == final. A
+    // defender (maximizing) settles one layer after the LAST of its
+    // value-preserving successors, tracked by a countdown of the ones still
+    // unsettled. Every slot is therefore written EXACTLY ONCE and never read
+    // back, which is what lets dtc[] leave the heap entirely (see dtc_ext).
+    Dtc* dtc = dtc_ext;
+    if (!dtc) {
+        out.dtc.assign(S, DTC_INF);
+        dtc = out.dtc.data();
+    }
 
     // Free the value-pass scratch before allocating the DTC-pass scratch.
     lastv.free();
     nsupport.clear(); nsupport.shrink_to_fit();
 
-    // lastd[c]: DTC of node c as of its last pop (both sides can be defenders'
-    // successors, so this spans all of S). ndsup[q]: for defenders, the number
-    // of distinct value-preserving successor codes at DTC dtc[q]-1 (or at INF
-    // while dtc[q] is INF); unused for converters.
-    std::vector<Dtc> lastd(S, DTC_INF);
-    std::vector<std::uint8_t>  ndsup(S, 0);
-    std::uint64_t c_dtc_rescan = 0, c_dtc_min = 0, c_dtc_decr = 0;
+    std::uint64_t c_dtc_settle = 0, c_dtc_recount = 0, c_dtc_decr = 0;
+    std::uint32_t gen = 1; // layer already published; seeds are layer 1
+    {
+        // bcast: the node's settlement is visible to recounts. Set when the
+        // node is DRAINED (its events are on the wire), not when it settles:
+        // a node settled earlier in the same generation has not broadcast
+        // yet, and counting it settled would cut a defender one layer short.
+        // Seeds are the exception -- they never queue (their events are the
+        // init scans below), so they are published here directly.
+        Bit1 bcast(S);
+        // ndsup[q]: for defenders, the countdown of UNSETTLED distinct
+        // value-preserving successor codes (exact at init; twin over-delivery
+        // and duplicate reverse edges can over-decrement, so depletion
+        // triggers a recount instead of being trusted). 0 doubles as the
+        // "settled" mark for both roles; converters start at the 0xFF
+        // placeholder and never count.
+        std::vector<std::uint8_t> ndsup(S, 0xFF);
 
-    auto is_converter = [&](std::uint64_t q, int v) {
-        return (q < half) ? !(v < M) : (v < M);
-    };
-    auto cap_optimal = [&](std::uint64_t q, int v) {
-        return has_cap(q) && rget(q) == v;
-    };
-
-    // Rescan a defender: DTC = max over value-preserving quiet successors of
-    // lastd+1 (INF saturating), counting the distinct codes at that max; with
-    // no such successor, 1 if the optimal capture is immediate, else INF.
-    auto rescan_defender = [&](std::uint64_t q) {
-        ++c_dtc_rescan;
-        const int v = vget(q);
-        int dwarf_si = 0;
-        const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
-        const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
-        const Square dsq = nth_square(dwarf_si);
-        for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
-        std::uint32_t best = 0;
-        int           n_at = 0;
-        const int nm = quiet_moves_1d(b, stm, dsq, tsq_buf.data(), k, moves_buf.data());
-        for (int u = 0; u < nm; ++u) {
-            std::uint64_t c;
-            if (stm == Side::Dwarf)
-                c = idx.rank_pieces(square_index(moves_buf[u].to), trolls_buf.data(), k, Side::Troll);
-            else {
-                const int fr = square_index(moves_buf[u].from), to = square_index(moves_buf[u].to);
-                for (int j = 0; j < k; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
-                c = idx.rank_pieces(dwarf_si, trolls_buf.data(), k, Side::Dwarf);
-                for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
-            }
-            if (vget(c) != v) continue; // not value-preserving
-            const std::uint32_t d =
-                (lastd[c] == DTC_INF) ? DTC_INF : dtc_succ(lastd[c]);
-            if (d > best) { best = d; n_at = 1; at_max[0] = c; }
-            else if (d == best) {
-                bool seen = false;
-                for (int j = 0; j < n_at; ++j) if (at_max[j] == c) { seen = true; break; }
-                if (!seen) at_max[n_at++] = c;
-            }
-        }
-        if (n_at == 0) best = cap_optimal(q, v) ? 1u : DTC_INF;
-        ndsup[q] = static_cast<std::uint8_t>(n_at);
-        if (static_cast<Dtc>(best) != out.dtc[q]) {
-            out.dtc[q] = static_cast<Dtc>(best);
+        auto is_converter = [&](std::uint64_t q, int v) {
+            return (q < half) ? !(v < M) : (v < M);
+        };
+        auto cap_optimal = [&](std::uint64_t q, int v) {
+            return has_cap(q) && rget(q) == v;
+        };
+        auto settle = [&](std::uint64_t q, std::uint32_t d) {
+            if (d >= std::uint32_t(DTC_INF))
+                throw std::runtime_error("DTC overflow: uint8 storage saturated");
+            dtc[q]   = static_cast<Dtc>(d);
+            ndsup[q] = 0;
             push(q);
-        }
-    };
+            ++c_dtc_settle;
+        };
 
-    // Init scan for a converter without an immediate capture: DTC = min over
-    // value-preserving quiet successors of lastd+1 (no support count needed,
-    // the min-rule handles later drops in O(1)). Finite only when some
-    // successor is already published, i.e. an immediate-capture seed.
-    auto scan_converter = [&](std::uint64_t q) {
-        const int v = vget(q);
-        int dwarf_si = 0;
-        const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
-        const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
-        const Square dsq = nth_square(dwarf_si);
-        for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
-        std::uint32_t best = DTC_INF;
-        const int nm = quiet_moves_1d(b, stm, dsq, tsq_buf.data(), k, moves_buf.data());
-        for (int u = 0; u < nm; ++u) {
-            std::uint64_t c;
-            if (stm == Side::Dwarf)
-                c = idx.rank_pieces(square_index(moves_buf[u].to), trolls_buf.data(), k, Side::Troll);
-            else {
-                const int fr = square_index(moves_buf[u].from), to = square_index(moves_buf[u].to);
-                for (int j = 0; j < k; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
-                c = idx.rank_pieces(dwarf_si, trolls_buf.data(), k, Side::Dwarf);
-                for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
-            }
-            if (vget(c) != v) continue; // not value-preserving
-            if (lastd[c] != DTC_INF) best = std::min(best, dtc_succ(lastd[c]));
-        }
-        if (best < DTC_INF) {
-            out.dtc[q] = static_cast<Dtc>(best);
-            push(q);
-        }
-    };
-
-    // dtc-init, sweep 1: immediate-capture converters. DTC 1 is the global
-    // minimum, so these are final; publish them to lastd WITHOUT queueing.
-    // Announcing them through the worklist would rank every predecessor of
-    // millions of seeds only to find that almost none share their value (the
-    // preds of a captured-dwarf node are forced-loss dwarf nodes, of which
-    // there are a few hundred): the init scans below read the published
-    // values directly instead.
-    t_phase = now();
-    // The frontiers are empty here: a finished sweep drains every generation.
-    for (std::uint64_t p = 0; p < S; ++p) {
-        const int v = vget(p);
-        if (v == M) continue; // drawn shuffle: DTC_INF
-        if (is_converter(p, v) && cap_optimal(p, v)) {
-            out.dtc[p] = 1;
-            lastd[p]   = 1;
-        }
-    }
-    // dtc-init, sweep 2: one consistent scan of the rest of the decided
-    // region against the published seeds. Defenders double it as their
-    // support-count initialization (counting only still-INF successors) and
-    // go finite immediately when every successor is already published;
-    // remaining converters take a plain min. Only nodes set finite here are
-    // queued, so dtc-prop carries just the DTC > 1 cascade.
-    for (std::uint64_t p = 0; p < S; ++p) {
-        const int v = vget(p);
-        if (v == M) continue;
-        if (is_converter(p, v)) {
-            if (!cap_optimal(p, v)) scan_converter(p);
-        } else {
-            rescan_defender(p);
-        }
-    }
-    report("dtc-init", t_phase);
-
-    t_phase = now();
-    sweep([&](std::uint64_t p) {
-        const Dtc nd = out.dtc[p]; // finite: only value!=M nodes get pushed
-        if (lastd[p] == nd) return; // re-swept: already broadcast
-        int p_dwarf = 0;
-        const Side stm = idx.unrank_pieces(p, p_dwarf, p_trolls.data());
-        const Board  b   = board_from_pieces(p_dwarf, p_trolls.data(), k);
-        const Square dsq = nth_square(p_dwarf);
-        for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
-        const Side mover = other(stm);
-        const int  vp    = vget(p);
-        const std::uint32_t old_c = // p's previous contribution to a defender's max
-            (lastd[p] == DTC_INF) ? DTC_INF : dtc_succ(lastd[p]);
-        lastd[p] = nd;
-        const int tc = k;
-        const int nu = quiet_unmoves_1d(b, mover, dsq, p_tsq.data(), tc, unmoves.data());
-        for (int u = 0; u < nu; ++u) {
-            int nq;
-            if (mover == Side::Dwarf) { // only the dwarf differs from p
-                nq = idx.rank_all(square_index(unmoves[u].from),
-                                  p_trolls.data(), tc, Side::Dwarf, twin);
-            } else {
-                const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
-                for (int j = 0; j < tc; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
-                nq = idx.rank_all(p_dwarf, p_trolls.data(), tc, Side::Troll, twin);
-                for (int j = 0; j < tc; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
-            }
-            for (int i = 0; i < nq; ++i) {
-                const std::uint64_t q = twin[i];
-                if (vget(q) != vp) continue; // edge not value-preserving
-                if (is_converter(q, vp)) { // minimizing: O(1) incremental
-                    ++c_dtc_min;
-                    if (dtc_succ(nd) < out.dtc[q]) {
-                        out.dtc[q] = static_cast<Dtc>(dtc_succ(nd));
-                        push(q);
-                    }
-                } else { // defender (maximizing): counting method
-                    if (old_c != out.dtc[q]) continue; // p was not a top supporter
-                    const std::uint8_t c = ndsup[q];
-                    if (c == 0) continue;
-                    ndsup[q] = c - 1;
-                    ++c_dtc_decr;
-                    if (c == 1) rescan_defender(q); // support depleted
+        // (Re)count q's unsettled value-preserving successors -- distinct
+        // codes, because symmetry folding can map several moves to one code,
+        // which settles (and so decrements) only once. Depletion means the
+        // last one settled in the layer being broadcast: q settles one layer
+        // above it. A decided defender with NO value-preserving successor
+        // cannot exist in this family (a defender's captures never yield its
+        // own value: dwarf hurls beat M while a dwarf defender sits at -4k,
+        // and a troll capture is -4k while a troll defender sits above M), so
+        // that case is a theorem guard, like venc.
+        auto recount_defender = [&](std::uint64_t q, std::uint32_t d_settle) {
+            ++c_dtc_recount;
+            const int v = vget(q);
+            int dwarf_si = 0;
+            const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
+            const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
+            const Square dsq = nth_square(dwarf_si);
+            for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
+            int  n_unset = 0;
+            bool any_vp  = false;
+            const int nm = quiet_moves_1d(b, stm, dsq, tsq_buf.data(), k, moves_buf.data());
+            for (int u = 0; u < nm; ++u) {
+                std::uint64_t c;
+                if (stm == Side::Dwarf)
+                    c = idx.rank_pieces(square_index(moves_buf[u].to), trolls_buf.data(), k, Side::Troll);
+                else {
+                    const int fr = square_index(moves_buf[u].from), to = square_index(moves_buf[u].to);
+                    for (int j = 0; j < k; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
+                    c = idx.rank_pieces(dwarf_si, trolls_buf.data(), k, Side::Dwarf);
+                    for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
                 }
+                if (vget(c) != v) continue; // not value-preserving
+                any_vp = true;
+                if (bcast.get(c)) continue; // settled and published
+                bool seen = false;
+                for (int j = 0; j < n_unset; ++j) if (at_max[j] == c) { seen = true; break; }
+                if (!seen) at_max[n_unset++] = c;
+            }
+            if (!any_vp)
+                throw std::runtime_error("defender with no value-preserving successor");
+            if (n_unset == 0) settle(q, d_settle);
+            else              ndsup[q] = static_cast<std::uint8_t>(n_unset);
+        };
+
+        // Init scan for a converter without an immediate capture: it settles
+        // at layer 2 iff some value-preserving successor is a seed (seeds are
+        // the global minimum, so the first one found is the min).
+        auto scan_converter = [&](std::uint64_t q) {
+            const int v = vget(q);
+            int dwarf_si = 0;
+            const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
+            const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
+            const Square dsq = nth_square(dwarf_si);
+            for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
+            const int nm = quiet_moves_1d(b, stm, dsq, tsq_buf.data(), k, moves_buf.data());
+            for (int u = 0; u < nm; ++u) {
+                std::uint64_t c;
+                if (stm == Side::Dwarf)
+                    c = idx.rank_pieces(square_index(moves_buf[u].to), trolls_buf.data(), k, Side::Troll);
+                else {
+                    const int fr = square_index(moves_buf[u].from), to = square_index(moves_buf[u].to);
+                    for (int j = 0; j < k; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
+                    c = idx.rank_pieces(dwarf_si, trolls_buf.data(), k, Side::Dwarf);
+                    for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
+                }
+                if (vget(c) != v) continue; // not value-preserving
+                if (bcast.get(c)) { settle(q, 2); return; }
+            }
+        };
+
+        // dtc-init, sweep 1: immediate-capture converters -- layer 1, final
+        // by definition (1 is the global minimum). Published WITHOUT
+        // queueing: broadcasting millions of seeds would rank every
+        // predecessor only for the init scans below to re-derive the same
+        // information from the published bits.
+        t_phase = now();
+        // The frontiers are empty here: a finished sweep drains every generation.
+        for (std::uint64_t p = 0; p < S; ++p) {
+            const int v = vget(p);
+            if (v == M) continue; // drawn shuffle: stays DTC_INF
+            if (is_converter(p, v) && cap_optimal(p, v)) {
+                dtc[p]   = 1;
+                ndsup[p] = 0;
+                bcast.set(p);
             }
         }
-    });
-    report("dtc-prop", t_phase);
+        // dtc-init, sweep 2: one consistent scan of the rest of the decided
+        // region against the published seeds. Converters settle at layer 2
+        // when a seed supports them; defenders initialize their countdown
+        // (and settle at layer 2 when every successor is a seed). Only
+        // layer-2 settles are queued, so the BFS below starts at generation 2.
+        for (std::uint64_t p = 0; p < S; ++p) {
+            const int v = vget(p);
+            if (v == M) continue;
+            if (is_converter(p, v)) {
+                if (!cap_optimal(p, v)) scan_converter(p);
+            } else {
+                recount_defender(p, 2);
+            }
+        }
+        report("dtc-init", t_phase);
+
+        t_phase = now();
+        while (nxt_any) {
+            ++gen; // the frontier being drained settled at DTC == gen
+            nxt_any = false;
+            cur.swap(nxt);
+            cur.drain([&](std::uint64_t p) {
+                bcast.set(p);
+                int p_dwarf = 0;
+                const Side stm = idx.unrank_pieces(p, p_dwarf, p_trolls.data());
+                const Board  b   = board_from_pieces(p_dwarf, p_trolls.data(), k);
+                const Square dsq = nth_square(p_dwarf);
+                for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
+                const Side mover = other(stm);
+                const int  vp    = vget(p);
+                const int  tc    = k;
+                const int nu = quiet_unmoves_1d(b, mover, dsq, p_tsq.data(), tc, unmoves.data());
+                for (int u = 0; u < nu; ++u) {
+                    int nq;
+                    if (mover == Side::Dwarf) { // only the dwarf differs from p
+                        nq = idx.rank_all(square_index(unmoves[u].from),
+                                          p_trolls.data(), tc, Side::Dwarf, twin);
+                    } else {
+                        const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
+                        for (int j = 0; j < tc; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
+                        nq = idx.rank_all(p_dwarf, p_trolls.data(), tc, Side::Troll, twin);
+                        for (int j = 0; j < tc; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
+                    }
+                    for (int i = 0; i < nq; ++i) {
+                        const std::uint64_t q = twin[i];
+                        if (vget(q) != vp) continue; // edge not value-preserving
+                        if (is_converter(q, vp)) {   // first heard == min == final
+                            if (ndsup[q] != 0) settle(q, gen + 1);
+                        } else {
+                            const std::uint8_t c = ndsup[q];
+                            if (c == 0) continue;    // already settled
+                            if (c > 1) { ndsup[q] = c - 1; ++c_dtc_decr; continue; }
+                            recount_defender(q, gen + 1); // depleted: confirm, then settle
+                        }
+                    }
+                }
+            });
+        }
+        report("dtc-prop", t_phase);
+    } // DTC scratch (bcast + ndsup) freed here
     if (timing)
         std::fprintf(stderr,
-                     "  [retro k=%d] dtc ops: rescan=%llu min_upd=%llu decr=%llu\n",
-                     k, (unsigned long long)c_dtc_rescan, (unsigned long long)c_dtc_min,
-                     (unsigned long long)c_dtc_decr);
+                     "  [retro k=%d] dtc ops: settles=%llu recounts=%llu decr=%llu layers=%u\n",
+                     k, (unsigned long long)c_dtc_settle, (unsigned long long)c_dtc_recount,
+                     (unsigned long long)c_dtc_decr, gen);
 
     // Decode the packed working values into the output table. The DTC scratch
     // is released first so the unpack never sets the peak.
-    lastd.clear(); lastd.shrink_to_fit();
-    ndsup.clear(); ndsup.shrink_to_fit();
     res.free();
     out.value.resize(S);
     for (std::uint64_t p = 0; p < S; ++p)
