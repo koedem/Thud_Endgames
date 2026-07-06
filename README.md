@@ -154,7 +154,7 @@ Environment variables:
 | `index.h/.cpp` | compile-time geometry and binomial tables; `EndgameIndex` — plain combinatorial rank/unrank of (dwarf square, troll set, side to move), no symmetry |
 | `sym_index.h/.cpp` | `SymIndex` — the D4-folded index the solver runs on (~6.3× smaller), including `rank_all` for twin slots and `sym_transform` |
 | `solver.h` | both solvers: `solve_endgame` (reference: cached CSR successor graph + value iteration) and `solve_endgame_retro` (production: graph-free retrograde, described below) |
-| `tablebase.h/.cpp` | binary table format (v4: header, packed 2-bit value codes, `uint8 dtc[]`; v3/v2 files still readable), the `TableFileWriter` mapped-output writer the solver fills in place, the `TableValueMap` read-only mapping that feeds a finished table to the next solve, and the `Tablebase` probe API for arbitrary boards |
+| `tablebase.h/.cpp` | binary table format (v4: header, packed 2-bit value codes, `uint8 dtc[]`), the `TableFileWriter` mapped-output writer the solver fills in place, the `TableValueMap` read-only mapping that feeds a finished table to the next solve, and the `Tablebase` probe API for arbitrary boards |
 | `main.cpp` | test suite, CLI commands, and the independent verifier |
 
 ## How the solver works
