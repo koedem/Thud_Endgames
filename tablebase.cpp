@@ -17,8 +17,15 @@ namespace thud {
 namespace {
 
 constexpr char     MAGIC[4] = {'T', 'H', 'U', 'D'};
-constexpr uint32_t VERSION  = 3; // v3: int8 value[] then uint8 dtc[]
-                                 // (v2 -- int16/uint16 -- still readable)
+constexpr uint32_t VERSION  = 4; // v4: packed 2-bit value codes ((size+31)/32
+                                 // uint64 words, code c = M + {-1,0,3,4}[c],
+                                 // pad codes = 1) then uint8 dtc[]. v3 (int8
+                                 // values) and v2 (int16/uint16) still
+                                 // readable.
+
+// Packed value words for one table (the v4 on-disk layout; identical to the
+// solver's working Pack2 representation, including the pad-code fill).
+std::uint64_t value_words(std::uint64_t size) { return (size + 31) / 32; }
 
 struct Header {
     char          magic[4];
@@ -39,8 +46,20 @@ void save_table(const Table& t, const std::string& path) {
     h.k       = t.k;
     h.size    = t.value.size();
     f.write(reinterpret_cast<const char*>(&h), sizeof(h));
-    f.write(reinterpret_cast<const char*>(t.value.data()),
-            static_cast<std::streamsize>(t.value.size() * sizeof(Value)));
+
+    // Pack the values to the 2-bit code layout (value_code throws on any
+    // value outside the four-value set, so a bad table cannot be saved).
+    const int M = 1 - 4 * t.k;
+    std::vector<std::uint64_t> words(value_words(h.size),
+                                     0x5555555555555555ULL); // pad codes = 1
+    for (std::uint64_t i = 0; i < h.size; ++i) {
+        const unsigned sh = unsigned(i & 31) << 1;
+        std::uint64_t& w  = words[i >> 5];
+        w = (w & ~(3ULL << sh)) |
+            (std::uint64_t(value_code(t.value[i], M)) << sh);
+    }
+    f.write(reinterpret_cast<const char*>(words.data()),
+            static_cast<std::streamsize>(words.size() * sizeof(std::uint64_t)));
     f.write(reinterpret_cast<const char*>(t.dtc.data()),
             static_cast<std::streamsize>(t.dtc.size() * sizeof(Dtc)));
     if (!f) throw std::runtime_error("write failed: " + path);
@@ -54,7 +73,7 @@ Table load_table(const std::string& path) {
     f.read(reinterpret_cast<char*>(&h), sizeof(h));
     if (!f || std::memcmp(h.magic, MAGIC, 4) != 0)
         throw std::runtime_error("not a Thud tablebase: " + path);
-    if (h.version != VERSION && h.version != 2)
+    if (h.version < 2 || h.version > VERSION)
         throw std::runtime_error("unsupported tablebase version: " + path);
 
     const std::uint64_t expected = SymIndex(h.k).size();
@@ -66,7 +85,26 @@ Table load_table(const std::string& path) {
     t.k = h.k;
     t.value.resize(h.size);
     t.dtc.resize(h.size);
-    if (h.version == VERSION) {
+    if (h.version == 4) { // packed 2-bit codes, decoded on read
+        const int M = 1 - 4 * h.k;
+        constexpr std::uint64_t CHUNKW = 1u << 17; // words per read (4M codes)
+        std::vector<std::uint64_t> wbuf(std::min(value_words(h.size), CHUNKW));
+        std::uint64_t at = 0;
+        for (std::uint64_t w0 = 0; w0 < value_words(h.size); w0 += CHUNKW) {
+            const std::uint64_t n = std::min(CHUNKW, value_words(h.size) - w0);
+            f.read(reinterpret_cast<char*>(wbuf.data()),
+                   static_cast<std::streamsize>(n * sizeof(std::uint64_t)));
+            for (std::uint64_t i = 0; i < n; ++i)
+                for (unsigned sh = 0; sh < 64 && at < h.size; sh += 2)
+                    t.value[at++] =
+                        static_cast<Value>(M + VAL_DEC[(wbuf[i] >> sh) & 3u]);
+        }
+        f.read(reinterpret_cast<char*>(t.dtc.data()),
+               static_cast<std::streamsize>(h.size * sizeof(Dtc)));
+        if (!f) throw std::runtime_error("truncated tablebase: " + path);
+        return t;
+    }
+    if (h.version == 3) { // flat int8 values / uint8 dtc
         f.read(reinterpret_cast<char*>(t.value.data()),
                static_cast<std::streamsize>(h.size * sizeof(Value)));
         f.read(reinterpret_cast<char*>(t.dtc.data()),
@@ -107,7 +145,8 @@ Table load_table(const std::string& path) {
 
 TableFileWriter::TableFileWriter(const std::string& path, int k, std::uint64_t size)
     : size_(size), k_(k) {
-    bytes_ = sizeof(Header) + size_ * (sizeof(Value) + sizeof(Dtc));
+    bytes_ = sizeof(Header) + value_words(size_) * sizeof(std::uint64_t) +
+             size_ * sizeof(Dtc);
     fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd_ < 0) throw std::runtime_error("cannot create: " + path);
     if (::ftruncate(fd_, static_cast<off_t>(bytes_)) != 0) {
@@ -121,13 +160,14 @@ TableFileWriter::TableFileWriter(const std::string& path, int k, std::uint64_t s
         fd_ = -1;
         throw std::runtime_error("cannot mmap: " + path);
     }
-    map_ = static_cast<char*>(m);
-    dtc_ = reinterpret_cast<Dtc*>(map_ + sizeof(Header) + size_ * sizeof(Value));
+    map_    = static_cast<char*>(m);
+    values_ = reinterpret_cast<std::uint64_t*>(map_ + sizeof(Header));
+    dtc_    = reinterpret_cast<Dtc*>(map_ + sizeof(Header) +
+                                     value_words(size_) * sizeof(std::uint64_t));
     std::memset(dtc_, DTC_INF, size_); // undecided slots keep this
 }
 
-void TableFileWriter::finish(const Value* values) {
-    std::memcpy(map_ + sizeof(Header), values, size_ * sizeof(Value));
+void TableFileWriter::finish() {
     Header h{};
     std::memcpy(h.magic, MAGIC, 4);
     h.version = VERSION;
@@ -140,6 +180,28 @@ void TableFileWriter::finish(const Value* values) {
 TableFileWriter::~TableFileWriter() {
     if (map_) ::munmap(map_, bytes_);
     if (fd_ >= 0) ::close(fd_);
+}
+
+TableValueMap::TableValueMap(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("cannot open for read: " + path);
+    Header h{};
+    if (::read(fd, &h, sizeof h) != static_cast<ssize_t>(sizeof h) ||
+        std::memcmp(h.magic, MAGIC, 4) != 0 || h.version != VERSION) {
+        ::close(fd);
+        throw std::runtime_error("not a v4 Thud tablebase: " + path);
+    }
+    k_     = h.k;
+    bytes_ = sizeof(Header) + value_words(h.size) * sizeof(std::uint64_t);
+    void* m = ::mmap(nullptr, bytes_, PROT_READ, MAP_SHARED, fd, 0);
+    ::close(fd); // the mapping keeps the file alive
+    if (m == MAP_FAILED) throw std::runtime_error("cannot mmap: " + path);
+    map_   = static_cast<char*>(m);
+    words_ = reinterpret_cast<const std::uint64_t*>(map_ + sizeof(Header));
+}
+
+TableValueMap::~TableValueMap() {
+    if (map_) ::munmap(map_, bytes_);
 }
 
 std::string table_path(const std::string& dir, int k) {

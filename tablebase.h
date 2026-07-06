@@ -15,12 +15,13 @@ void  save_table(const Table& t, const std::string& path);
 Table load_table(const std::string& path);
 
 // Creates a table file at its final size up front and maps it writable, so
-// the retrograde solver can fill the dtc region in place (write-once,
-// read-never): the dirty pages are evictable page cache instead of anonymous
-// RAM. dtc() is prefilled with DTC_INF, as solve_endgame_retro's dtc_ext
-// contract requires. finish() copies the value array in and stamps the header
-// LAST, so an interrupted solve leaves a file without a valid magic that
-// load_table refuses. The bytes written are identical to save_table's.
+// the retrograde solver can fill both regions in place (values: one packed
+// word copy at the end; dtc: write-once, read-never during the BFS): the
+// dirty pages are evictable page cache instead of anonymous RAM. dtc() is
+// prefilled with DTC_INF, as solve_endgame_retro's dtc_ext contract requires;
+// values() is the packed 2-bit region for its value_ext. finish() stamps the
+// header LAST, so an interrupted solve leaves a file without a valid magic
+// that load_table refuses. The bytes written are identical to save_table's.
 class TableFileWriter {
 public:
     TableFileWriter(const std::string& path, int k, std::uint64_t size);
@@ -28,16 +29,39 @@ public:
     TableFileWriter(const TableFileWriter&)            = delete;
     TableFileWriter& operator=(const TableFileWriter&) = delete;
 
-    Dtc* dtc() { return dtc_; }
-    void finish(const Value* values);
+    std::uint64_t* values() { return values_; }
+    Dtc*           dtc()    { return dtc_; }
+    void finish();
 
 private:
-    std::uint64_t size_  = 0; // positions
-    std::uint64_t bytes_ = 0; // total file size
-    int           k_     = 0;
-    int           fd_    = -1;
-    char*         map_   = nullptr;
-    Dtc*          dtc_   = nullptr;
+    std::uint64_t  size_   = 0; // positions
+    std::uint64_t  bytes_  = 0; // total file size
+    int            k_      = 0;
+    int            fd_     = -1;
+    char*          map_    = nullptr;
+    std::uint64_t* values_ = nullptr;
+    Dtc*           dtc_    = nullptr;
+};
+
+// Read-only mapping of a finished v4 table file's packed value region. This
+// is how class k-1's values are fed to the class-k solve without holding
+// them in anonymous RAM: the pages are demand-paged and evictable, and the
+// packed layout is read directly through a PrevValues view.
+class TableValueMap {
+public:
+    explicit TableValueMap(const std::string& path);
+    ~TableValueMap();
+    TableValueMap(const TableValueMap&)            = delete;
+    TableValueMap& operator=(const TableValueMap&) = delete;
+
+    const std::uint64_t* words() const { return words_; }
+    int                  k()     const { return k_; }
+
+private:
+    std::uint64_t        bytes_ = 0; // mapped length (header + value region)
+    int                  k_     = 0;
+    char*                map_   = nullptr;
+    const std::uint64_t* words_ = nullptr;
 };
 
 // Conventional path for the k-troll table inside a directory.

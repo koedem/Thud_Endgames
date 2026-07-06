@@ -8,6 +8,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <random>
 #include <set>
 #include <string>
@@ -578,14 +579,14 @@ static int run_tests() {
 
     // ---- Graph-free retrograde driver: must reproduce the reference solver ----
     {
-        Table r0 = solve_endgame_retro<SymIndex>(0, nullptr);
-        Table r1 = solve_endgame_retro<SymIndex>(1, &r0);
+        Table r0 = solve_endgame_retro<SymIndex>(0, PrevValues{});
+        Table r1 = solve_endgame_retro<SymIndex>(1, PrevValues(r0));
         check(r1.value == s1.value && r1.dtc == s1.dtc,
               "k=1: retrograde driver matches reference (value+DTC)");
 
         // Exhaustive on the full (unfolded) index for k=1.
-        Table f0  = solve_endgame_retro<EndgameIndex>(0, nullptr);
-        Table f1r = solve_endgame_retro<EndgameIndex>(1, &f0);
+        Table f0  = solve_endgame_retro<EndgameIndex>(0, PrevValues{});
+        Table f1r = solve_endgame_retro<EndgameIndex>(1, PrevValues(f0));
         check(f1r.value == t1.value && f1r.dtc == t1.dtc,
               "k=1: retrograde matches full-index reference (all positions)");
 
@@ -593,7 +594,7 @@ static int run_tests() {
         // gate it (like the full-index solve) to keep the default suite fast.
         if (std::getenv("THUD_FULL")) {
             const auto start = clock::now();
-            Table r2 = solve_endgame_retro<SymIndex>(2, &r1);
+            Table r2 = solve_endgame_retro<SymIndex>(2, PrevValues(r1));
             std::cout << "  k=2 (sym, retrograde) solved in "
                       << std::chrono::duration_cast<std::chrono::milliseconds>(
                              clock::now() - start).count() << " ms\n";
@@ -602,8 +603,9 @@ static int run_tests() {
         }
     }
 
-    // ---- File-backed DTC output: the writer path (solve straight into a
-    // mapped table file) must produce byte-for-byte what save_table writes. ----
+    // ---- File-backed output: the writer path (solve straight into a mapped
+    // v4 table file, chaining prev through the previous file's packed value
+    // region) must produce byte-for-byte what save_table writes. ----
     {
         const std::string dir = "/tmp/thud_tb_selftest";
         std::filesystem::create_directories(dir);
@@ -614,23 +616,29 @@ static int run_tests() {
         Table w0, w1;
         {
             TableFileWriter w(table_path(dir, 0) + ".mmap", 0, SymIndex(0).size());
-            w0 = solve_endgame_retro<SymIndex>(0, nullptr, w.dtc());
-            w.finish(w0.value.data());
+            w0 = solve_endgame_retro<SymIndex>(0, PrevValues{}, w.dtc(), w.values());
+            w.finish();
         }
         {
+            TableValueMap   pm(table_path(dir, 0) + ".mmap");
             TableFileWriter w(table_path(dir, 1) + ".mmap", 1, SymIndex(1).size());
-            w1 = solve_endgame_retro<SymIndex>(1, &w0, w.dtc());
-            w.finish(w1.value.data());
+            w1 = solve_endgame_retro<SymIndex>(1, PrevValues(pm.words(), pm.k()),
+                                               w.dtc(), w.values());
+            w.finish();
         }
-        check(w0.dtc.empty() && w1.dtc.empty(),
-              "file-backed solve leaves Table.dtc external");
+        check(w0.value.empty() && w0.dtc.empty() &&
+              w1.value.empty() && w1.dtc.empty(),
+              "file-backed solve keeps Table storage external");
         save_table(s0, table_path(dir, 0));
         save_table(s1, table_path(dir, 1));
         const std::string ref0 = file_bytes(table_path(dir, 0));
         check(!ref0.empty() &&
               ref0 == file_bytes(table_path(dir, 0) + ".mmap") &&
               file_bytes(table_path(dir, 1)) == file_bytes(table_path(dir, 1) + ".mmap"),
-              "file-backed solve writes byte-identical tables (k=0,1)");
+              "file-backed solve writes byte-identical v4 tables (k=0,1)");
+        Table l1 = load_table(table_path(dir, 1) + ".mmap");
+        check(l1.value == s1.value && l1.dtc == s1.dtc,
+              "v4 pack/unpack round-trips through load_table (k=1)");
     }
 
     // Optional: the full (unfolded) k=2 solve + cross-check. Slow (~45s), so it
@@ -710,26 +718,37 @@ static int run_tests() {
 // cross-check spec); the default is the graph-free retrograde driver.
 static int cmd_solve(int max_k, const std::string& dir, bool csr) {
     std::filesystem::create_directories(dir);
-    Table prev;
-    for (int k = 0; k <= max_k; ++k) {
-        const auto start = sclock::now();
-        Table t;
-        if (csr) {
-            t = solve_endgame<SymIndex>(k, k == 0 ? nullptr : &prev);
+    if (csr) {
+        Table prev;
+        for (int k = 0; k <= max_k; ++k) {
+            const auto start = sclock::now();
+            Table t = solve_endgame<SymIndex>(k, k == 0 ? nullptr : &prev);
             save_table(t, table_path(dir, k));
-        } else {
-            // The retro solver writes each DTC straight into the mapped
-            // output file (write-once, read-never), so the DTC pass keeps no
-            // anonymous dtc array at all; only value[] is decoded into RAM,
-            // where the next class needs it as `prev`.
-            TableFileWriter w(table_path(dir, k), k, SymIndex(k).size());
-            t = solve_endgame_retro<SymIndex>(k, k == 0 ? nullptr : &prev, w.dtc());
-            w.finish(t.value.data());
+            std::cout << "k=" << k << ": " << t.value.size() << " entries, "
+                      << ms_since(start) << " ms -> " << table_path(dir, k) << '\n';
+            prev = std::move(t);
         }
-        const long ms = ms_since(start);
-        std::cout << "k=" << k << ": " << t.value.size() << " entries, " << ms
+        return 0;
+    }
+    // Retro path: the solver fills the mapped output file in place -- values
+    // as one packed word copy at the end, DTCs write-once during the BFS --
+    // so neither array is ever materialized in anonymous RAM. The previous
+    // class's values are read back through a read-only mapping of its
+    // finished file (demand-paged, evictable), so they stay off the heap too.
+    std::unique_ptr<TableValueMap> prev_map;
+    for (int k = 0; k <= max_k; ++k) {
+        const auto          start = sclock::now();
+        const std::uint64_t S     = SymIndex(k).size();
+        {
+            TableFileWriter w(table_path(dir, k), k, S);
+            solve_endgame_retro<SymIndex>(
+                k, k == 0 ? PrevValues{} : PrevValues(prev_map->words(), k - 1),
+                w.dtc(), w.values());
+            w.finish();
+        }
+        prev_map = std::make_unique<TableValueMap>(table_path(dir, k));
+        std::cout << "k=" << k << ": " << S << " entries, " << ms_since(start)
                   << " ms -> " << table_path(dir, k) << '\n';
-        prev = std::move(t);
     }
     return 0;
 }

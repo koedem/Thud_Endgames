@@ -56,11 +56,11 @@ Folded class sizes and single-threaded solve cost (24-thread desktop,
 
 | k | folded positions | solve time | peak RSS | table on disk |
 |--:|-----------------:|-----------:|---------:|--------------:|
-| 0 | 52 | — | — | 128 B |
-| 1 | 8,476 | 6 ms | — | 17 KB |
-| 2 | 686,556 | 0.37 s | ~7 MB | 1.4 MB |
-| 3 | 36,845,172 | 24 s | 0.12 GB | 74 MB |
-| 4 | 1,473,806,880 | 23 min | 4.1 GB | 2.9 GB |
+| 0 | 52 | — | — | 92 B |
+| 1 | 8,476 | 6 ms | — | 11 KB |
+| 2 | 686,556 | 0.34 s | ~7 MB | 0.9 MB |
+| 3 | 36,845,172 | 25 s | 0.12 GB | 46 MB |
+| 4 | 1,473,806,880 | 23 min | 4.0 GB | 1.85 GB |
 
 (Peak RSS includes the resident pages of the memory-mapped output file, which
 are evictable page cache rather than anonymous RAM — the hard anonymous
@@ -154,7 +154,7 @@ Environment variables:
 | `index.h/.cpp` | compile-time geometry and binomial tables; `EndgameIndex` — plain combinatorial rank/unrank of (dwarf square, troll set, side to move), no symmetry |
 | `sym_index.h/.cpp` | `SymIndex` — the D4-folded index the solver runs on (~6.3× smaller), including `rank_all` for twin slots and `sym_transform` |
 | `solver.h` | both solvers: `solve_endgame` (reference: cached CSR successor graph + value iteration) and `solve_endgame_retro` (production: graph-free retrograde, described below) |
-| `tablebase.h/.cpp` | binary table format (v3: header, `int8 value[]`, `uint8 dtc[]`; v2 files still readable), the `TableFileWriter` mapped-output writer the solver fills in place, and the `Tablebase` probe API for arbitrary boards |
+| `tablebase.h/.cpp` | binary table format (v4: header, packed 2-bit value codes, `uint8 dtc[]`; v3/v2 files still readable), the `TableFileWriter` mapped-output writer the solver fills in place, the `TableValueMap` read-only mapping that feeds a finished table to the next solve, and the `Tablebase` probe API for arbitrary boards |
 | `main.cpp` | test suite, CLI commands, and the independent verifier |
 
 ## How the solver works
@@ -214,6 +214,11 @@ Two mechanisms make this fast and correct:
 Storage is sized by the four-value theorem: the working value array,
 `resolve[]`, and the published-value shadows all hold 2-bit codes (with
 "no capture" reusing the code for M, which no capture can be worth).
+The v4 file format stores values in exactly the same packed layout, so
+"decoding the output" is a single sequential word copy into the mapped file,
+and the next class reads its predecessor table back *packed* through a
+read-only mapping (`TableValueMap`) — the values of both the class being
+solved and the class below it never exist byte-wide in RAM.
 Propagation runs on a pair of frontier bitmaps swept in alternating
 generations instead of an explicit worklist — the passes are monotone
 fixpoints, so processing order cannot change the result — which caps the
@@ -236,7 +241,9 @@ is what motivated the retrograde rewrite (~4 GB peak instead).
 
 ## Verification
 
-Tables for k ≤ 3 were verified **byte-exact** against the reference solver.
+Tables for k ≤ 3 were verified **byte-exact** against the reference solver
+(each format migration is additionally checked content-identical against the
+previously verified tables through an independent decoder).
 For k = 4 no reference solve fits in memory, so `verify` is the trust anchor.
 It deliberately uses only the spec paths (`generate_moves`, board-based
 canonical ranking) — none of the solver's fast paths can validate themselves —
@@ -257,12 +264,13 @@ checks. The full 1.47-billion-position k = 4 sweep passed in ~22 minutes on
 
 ## Status / roadmap
 
-- k = 0..4 solved and verified; tables total ~3 GB on disk.
-- k = 5 (≈ 47 billion folded positions) now projects to ~90 GB of anonymous
-  peak (~1.9 B/position through the DTC phase, with `dtc[]` itself living in
-  the mapped output file) — i.e. k = 5 fits a 128 GB machine. The uint8 DTC
-  format caps at 254 plies; `dtc_succ` throws rather than alias into ∞, and
-  a uint16 file format would be the (mechanical) escape hatch.
+- k = 0..4 solved and verified; tables total ~1.9 GB on disk (v4).
+- k = 5 (≈ 47 billion folded positions) now projects to ~88 GB of anonymous
+  peak (~1.9 B/position through the DTC phase; `dtc[]` and both value tables
+  live in file mappings) and a 59 GB table — i.e. k = 5 fits a 128 GB
+  machine. The uint8 DTC format caps at 254 plies; `dtc_succ` throws rather
+  than alias into ∞, and a uint16 dtc region would be the (mechanical)
+  escape hatch.
 - Also ahead: parallelize the solver (pass 2 is ~85% of the k = 4 runtime),
   then the harder class **1 troll vs k dwarfs**, where the dwarfs can force
   captures and values are no longer near-binary.

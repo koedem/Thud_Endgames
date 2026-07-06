@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -58,18 +59,36 @@ inline RssMb rss_mb() {
 //  - value[code]: optimal score margin (dwarf POV)
 //  - dtc[code]:   plies to the next capture under optimal, value-preserving
 //                 play (the side it favours minimizes, the other maximizes);
-//                 DTC_INF when value == the no-progress margin M. Empty when
-//                 the solve wrote its DTCs to external storage instead (the
-//                 dtc_ext mode of solve_endgame_retro).
+//                 DTC_INF when value == the no-progress margin M.
+// Either array is empty when the solve wrote it to external storage instead
+// (the dtc_ext / value_ext modes of solve_endgame_retro).
 struct Table {
     int                       k = 0;
     std::vector<Value>      value;
     std::vector<Dtc> dtc;
 };
 
+// The four-value theorem: every (1 dwarf, k trolls) position is worth
+// M + one of these offsets, where M = 1-4k is the no-progress margin. The
+// 2-bit codes used throughout (working arrays and the v4 file format) index
+// this table; value_code() is the inverse and THROWS -- rather than
+// mis-encode -- on any value outside the set, which would disprove the
+// theorem.
+inline constexpr int VAL_DEC[4] = {-1, 0, 3, 4};
+inline unsigned value_code(int v, int M) {
+    switch (v - M) {
+        case -1: return 0u;
+        case  0: return 1u;
+        case  3: return 2u;
+        case  4: return 3u;
+    }
+    throw std::runtime_error("value outside the four-value set");
+}
+
 // Fixed-size array of 2-bit codes, 32 per uint64 word. The retrograde solver
-// stores every value-like array this way: by the four-value theorem a
-// (1 dwarf, k trolls) position is always worth M + {-1, 0, +3, +4}.
+// stores every value-like array this way. The trailing pad codes of the last
+// word keep their fill value, so equal contents give equal words (the v4 file
+// format relies on that for reproducible files).
 class Pack2 {
 public:
     Pack2() = default;
@@ -83,9 +102,32 @@ public:
         const unsigned  sh = unsigned(i & 31) << 1;
         w = (w & ~(3ULL << sh)) | (std::uint64_t(code) << sh);
     }
+    const std::uint64_t* words() const { return w_.data(); }
+    std::uint64_t word_count() const { return w_.size(); }
     void free() { w_.clear(); w_.shrink_to_fit(); }
 private:
     std::vector<std::uint64_t> w_;
+};
+
+// Read-only view of the previous class's solved values: either borrowed from
+// an in-RAM Table (int8) or from the packed 2-bit value region of a mapped
+// v4 table file (see TableValueMap). Decoding is a shift-mask-add; a
+// default-constructed (empty) view is only legal for k == 0, which never
+// looks anything up.
+class PrevValues {
+public:
+    PrevValues() = default;
+    explicit PrevValues(const Table& t) : v8_(t.value.data()) {}
+    PrevValues(const std::uint64_t* words, int prev_k)
+        : pw_(words), m_(1 - 4 * prev_k) {}
+    int operator[](std::uint64_t i) const {
+        if (v8_) return v8_[i];
+        return m_ + VAL_DEC[(pw_[i >> 5] >> ((i & 31) << 1)) & 3u];
+    }
+private:
+    const Value*         v8_ = nullptr;
+    const std::uint64_t* pw_ = nullptr;
+    int                  m_  = 0;
 };
 
 // Fixed-size bit set (the propagation frontiers).
@@ -256,10 +298,15 @@ Table solve_endgame(int k, const Table* prev) {
 // TableFileWriter). The DTC pass writes each decided slot exactly once and
 // never reads any of them back, so the backing can be a file-backed mapping
 // whose dirty pages are evictable page cache instead of anonymous RAM;
-// out.dtc then stays empty. With dtc_ext == nullptr the DTCs land in out.dtc
-// as before.
+// out.dtc then stays empty. `value_ext`, when given, must point to
+// (idx.size()+31)/32 uint64 words -- the packed value region of the same
+// mapped file: the working 2-bit array is copied there verbatim at the end
+// instead of being decoded into out.value, which then also stays empty (the
+// next class reads these values back through a PrevValues view over the
+// mapping).
 template <class Index>
-Table solve_endgame_retro(int k, const Table* prev, Dtc* dtc_ext = nullptr) {
+Table solve_endgame_retro(int k, PrevValues prev, Dtc* dtc_ext = nullptr,
+                          std::uint64_t* value_ext = nullptr) {
     Index               idx(k);
     const std::uint64_t S    = idx.size();
     const std::uint64_t half = idx.per_side();
@@ -267,8 +314,10 @@ Table solve_endgame_retro(int k, const Table* prev, Dtc* dtc_ext = nullptr) {
 
     Table out;
     out.k = k;
-    if (k == 0) {
-        out.value.assign(S, static_cast<Value>(1));
+    if (k == 0) { // lone dwarf: +1 everywhere = M + 0 = code 1
+        if (value_ext) std::fill(value_ext, value_ext + (S + 31) / 32,
+                                 0x5555555555555555ULL);
+        else out.value.assign(S, static_cast<Value>(1));
         if (!dtc_ext) out.dtc.assign(S, DTC_INF); // external storage is prefilled
         return out;
     }
@@ -277,20 +326,9 @@ Table solve_endgame_retro(int k, const Table* prev, Dtc* dtc_ext = nullptr) {
     constexpr int NEG_INF = std::numeric_limits<int>::min();
     constexpr int POS_INF = std::numeric_limits<int>::max();
 
-    // 2-bit code <-> value mapping (four-value theorem): codes 0..3 stand for
-    // M + {-1, 0, +3, +4}. venc throws -- rather than mis-encode -- on any
-    // value outside that set, which would disprove the theorem.
-    static constexpr int VDEC[4] = {-1, 0, 3, 4};
-    auto vdec = [M](unsigned code) -> int { return M + VDEC[code]; };
-    auto venc = [M](int v) -> unsigned {
-        switch (v - M) {
-            case -1: return 0u;
-            case  0: return 1u;
-            case  3: return 2u;
-            case  4: return 3u;
-        }
-        throw std::runtime_error("value outside the four-value set");
-    };
+    // 2-bit code <-> value mapping (four-value theorem, see VAL_DEC above).
+    auto vdec = [M](unsigned code) -> int { return M + VAL_DEC[code]; };
+    auto venc = [M](int v) -> unsigned { return value_code(v, M); };
 
     // Working value array; decoded into out.value only at the very end.
     Pack2 val(S, venc(M));
@@ -365,8 +403,8 @@ Table solve_endgame_retro(int k, const Table* prev, Dtc* dtc_ext = nullptr) {
                     int n = 0;
                     for (int j = 0; j < k; ++j)
                         if (p1_trolls[j] != cap) rest[n++] = p1_trolls[j];
-                    best = std::max(best, int(prev->value[
-                        prev_idx.rank_pieces(cap, rest.data(), k - 1, Side::Troll)]));
+                    best = std::max(best, prev[
+                        prev_idx.rank_pieces(cap, rest.data(), k - 1, Side::Troll)]);
                 }
                 if (best != NEG_INF) {
                     rset(p, best); // throws if a hurl child ever beat M+4
@@ -836,12 +874,18 @@ Table solve_endgame_retro(int k, const Table* prev, Dtc* dtc_ext = nullptr) {
                      k, (unsigned long long)c_dtc_settle, (unsigned long long)c_dtc_recount,
                      (unsigned long long)c_dtc_decr, gen);
 
-    // Decode the packed working values into the output table. The DTC scratch
-    // is released first so the unpack never sets the peak.
+    // Hand the values over. With external (mapped v4) storage the working
+    // array IS the output representation: one sequential word copy, no
+    // decode, no staging buffer. Otherwise decode into out.value; the DTC
+    // scratch is already released, so the unpack never sets the peak.
     res.free();
-    out.value.resize(S);
-    for (std::uint64_t p = 0; p < S; ++p)
-        out.value[p] = static_cast<Value>(vget(p));
+    if (value_ext) {
+        std::memcpy(value_ext, val.words(), val.word_count() * sizeof(std::uint64_t));
+    } else {
+        out.value.resize(S);
+        for (std::uint64_t p = 0; p < S; ++p)
+            out.value[p] = static_cast<Value>(vget(p));
+    }
     return out;
 }
 
