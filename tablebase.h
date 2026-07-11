@@ -1,6 +1,7 @@
 #ifndef THUD_TABLEBASE_H
 #define THUD_TABLEBASE_H
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -43,38 +44,43 @@ private:
     Dtc*           dtc_    = nullptr;
 };
 
-// Read-only mapping of a finished v4 table file's packed value region. This
-// is how class k-1's values are fed to the class-k solve without holding
-// them in anonymous RAM: the pages are demand-paged and evictable, and the
-// packed layout is read directly through a PrevValues view.
-class TableValueMap {
+// Read-only mapping of a finished v4 table file. Nothing is decoded into
+// RAM: `value[i]` reads the packed 2-bit region through a ValueView and
+// `dtc[i]` reads the uint8 region in place, so the resident footprint is
+// demand-paged, evictable page cache — tables far larger than RAM stay
+// probe-able. This is also how class k-1's values are fed to the class-k
+// solve without holding them in anonymous RAM.
+class TableMap {
 public:
-    explicit TableValueMap(const std::string& path);
-    ~TableValueMap();
-    TableValueMap(const TableValueMap&)            = delete;
-    TableValueMap& operator=(const TableValueMap&) = delete;
+    explicit TableMap(const std::string& path);
+    ~TableMap();
+    TableMap(const TableMap&)            = delete;
+    TableMap& operator=(const TableMap&) = delete;
 
-    const std::uint64_t* words() const { return words_; }
-    int                  k()     const { return k_; }
+    ValueView  value; // value[i]: decoded optimal margin
+    const Dtc* dtc = nullptr;
+
+    int           k()    const { return k_; }
+    std::uint64_t size() const { return size_; }
 
 private:
-    std::uint64_t        bytes_ = 0; // mapped length (header + value region)
-    int                  k_     = 0;
-    char*                map_   = nullptr;
-    const std::uint64_t* words_ = nullptr;
+    std::uint64_t bytes_ = 0; // mapped length (whole file)
+    std::uint64_t size_  = 0; // positions
+    int           k_     = 0;
+    char*         map_   = nullptr;
 };
 
 // Conventional path for the k-troll table inside a directory.
 std::string table_path(const std::string& dir, int k);
 
-// A loaded family of "1 dwarf vs t trolls" tables, queryable by position.
+// A mapped family of "1 dwarf vs t trolls" tables, queryable by position.
 class Tablebase {
 public:
     void load(const std::string& dir, int max_k);
 
-    int          max_k() const { return static_cast<int>(tables_.size()) - 1; }
-    bool         has(int troll_count) const;
-    const Table& table(int troll_count) const { return tables_[troll_count]; }
+    int             max_k() const { return static_cast<int>(tables_.size()) - 1; }
+    bool            has(int troll_count) const;
+    const TableMap& table(int troll_count) const { return *tables_[troll_count]; }
 
     // Optimal score margin (dwarf POV) for a position with one dwarf and any
     // number of trolls, including the terminal cases (0 dwarfs, 0 trolls).
@@ -85,7 +91,7 @@ public:
     int probe_dtc(const Board& b, Side stm) const;
 
 private:
-    std::vector<Table> tables_; // indexed by troll count
+    std::vector<std::unique_ptr<TableMap>> tables_; // indexed by troll count
 };
 
 } // namespace thud

@@ -154,7 +154,7 @@ Environment variables:
 | `index.h/.cpp` | compile-time geometry and binomial tables; `EndgameIndex` — plain combinatorial rank/unrank of (dwarf square, troll set, side to move), no symmetry |
 | `sym_index.h/.cpp` | `SymIndex` — the D4-folded index the solver runs on (~6.3× smaller), including `rank_all` for twin slots and `sym_transform` |
 | `solver.h` | both solvers: `solve_endgame` (reference: cached CSR successor graph + value iteration) and `solve_endgame_retro` (production: graph-free retrograde, described below) |
-| `tablebase.h/.cpp` | binary table format (v4: header, packed 2-bit value codes, `uint8 dtc[]`), the `TableFileWriter` mapped-output writer the solver fills in place, the `TableValueMap` read-only mapping that feeds a finished table to the next solve, and the `Tablebase` probe API for arbitrary boards |
+| `tablebase.h/.cpp` | binary table format (v4: header, packed 2-bit value codes, `uint8 dtc[]`), the `TableFileWriter` mapped-output writer the solver fills in place, the `TableMap` read-only mapping every consumer probes tables through, and the `Tablebase` probe API for arbitrary boards |
 | `main.cpp` | test suite, CLI commands, and the independent verifier |
 
 ## How the solver works
@@ -217,7 +217,7 @@ Storage is sized by the four-value theorem: the working value array,
 The v4 file format stores values in exactly the same packed layout, so
 "decoding the output" is a single sequential word copy into the mapped file,
 and the next class reads its predecessor table back *packed* through a
-read-only mapping (`TableValueMap`) — the values of both the class being
+read-only mapping (`TableMap`) — the values of both the class being
 solved and the class below it never exist byte-wide in RAM.
 Propagation runs on a pair of frontier bitmaps swept in alternating
 generations instead of an explicit worklist — the passes are monotone
@@ -262,6 +262,12 @@ A deliberately corrupted table (one value flipped) fails four independent
 checks. The full 1.47-billion-position k = 4 sweep passed in ~22 minutes on
 24 threads.
 
+`verify` (like `probe`, `demo`, and `show`) reads the tables through a
+read-only mapping (`TableMap`) and never decodes them into RAM: values are
+unpacked per access from the mapped 2-bit words, DTCs are read in place. Its
+resident footprint is evictable page cache, so tables far larger than memory
+— the 59 GB k = 5 table, say — remain verifiable on a 32 GB machine.
+
 ## Status / roadmap
 
 - k = 0..4 solved and verified; tables total ~1.9 GB on disk (v4).
@@ -271,6 +277,8 @@ checks. The full 1.47-billion-position k = 4 sweep passed in ~22 minutes on
   machine. The uint8 DTC format caps at 254 plies; `dtc_succ` throws rather
   than alias into ∞, and a uint16 dtc region would be the (mechanical)
   escape hatch.
-- Also ahead: parallelize the solver (pass 2 is ~85% of the k = 4 runtime),
-  then the harder class **1 troll vs k dwarfs**, where the dwarfs can force
-  captures and values are no longer near-binary.
+- All table consumers (`verify`/`probe`/`demo`/`show`) read through mapped
+  files, so verifying a k = 5 result needs no more RAM than the verifier's
+  working set.
+- Also ahead: parallelize the solver (pass 2 is ~85% of the k = 4 runtime) —
+  the main lever for k = 5 (~12 h single-threaded) and beyond.

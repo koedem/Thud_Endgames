@@ -31,6 +31,12 @@ using namespace thud;
 
 static int failures = 0;
 
+// Where the selftests may write table files ($TMPDIR overrides /tmp).
+static std::string scratch_dir() {
+    const char* t = std::getenv("TMPDIR");
+    return t && *t ? t : "/tmp";
+}
+
 static void check(bool ok, const std::string& what) {
     std::cout << (ok ? "[ OK ] " : "[FAIL] ") << what << '\n';
     if (!ok) ++failures;
@@ -48,9 +54,10 @@ static bool side_can_capture(const Board& b, Side s) {
 }
 
 // One-ply scored minimax recomputation (Bellman) used for consistency checks.
-template <class Index>
+// Tab is anything with value[p]/dtc[p] access: an in-RAM Table or a TableMap.
+template <class Index, class Tab>
 static int bellman(const Index& idx, const Index& prev_idx,
-                   const Table& prev, const Table& tab, int k, std::uint64_t p) {
+                   const Tab& prev, const Tab& tab, int k, std::uint64_t p) {
     auto [b, stm] = idx.unrank(p);
     const int M = 1 - 4 * k;
     const auto moves = generate_moves(b, stm);
@@ -75,19 +82,20 @@ static int bellman(const Index& idx, const Index& prev_idx,
     return best;
 }
 
-static void histogram(const Table& t, const std::string& label) {
+template <class Tab>
+static void histogram(const Tab& t, std::uint64_t n, const std::string& label) {
     std::map<int, std::uint64_t> h;
-    for (Value v : t.value) ++h[v];
+    for (std::uint64_t p = 0; p < n; ++p) ++h[t.value[p]];
     std::cout << "  " << label << " value histogram:";
     for (auto [v, n] : h) std::cout << "  " << v << ":" << n;
     std::cout << '\n';
 }
 
 // Recompute DTC at p from neighbours (independent of how it was stored).
-template <class Index>
+template <class Index, class Tab>
 static Dtc dtc_recompute(const Index& idx, const Index& prev_idx,
-                                   const Table& prev, const Table& tab, int k,
-                                   std::uint64_t p) {
+                         const Tab& prev, const Tab& tab, int k,
+                         std::uint64_t p) {
     const int v = tab.value[p];
     const int M = 1 - 4 * k;
     if (v == M) return DTC_INF;
@@ -129,9 +137,9 @@ static Dtc dtc_recompute(const Index& idx, const Index& prev_idx,
 
 // Follow one optimal value-preserving line and confirm a capture lands at
 // exactly DTC plies (behavioural check, independent of the DTC retrograde).
-template <class Index>
+template <class Index, class Tab>
 static bool dtc_simulate(const Index& idx, const Index& prev_idx,
-                         const Table& prev, const Table& tab, int k,
+                         const Tab& prev, const Tab& tab, int k,
                          std::uint64_t p) {
     const int M = 1 - 4 * k;
     const int v = tab.value[p];
@@ -217,7 +225,7 @@ static void verify_sym_class(const Table& tab, const Table& prev, int k,
     }
     check(bellman_ok, tag + ": Bellman fixed-point consistent (sym, 300k sample)");
 
-    histogram(tab, tag + " (sym)");
+    histogram(tab, tab.value.size(), tag + " (sym)");
 
     // A caught position is worth -4k. If the dwarf is caught while the troll
     // cannot capture THIS move, the capture was forced over several moves.
@@ -543,7 +551,7 @@ static int run_tests() {
             if (t1.value[p] != expected) ok = false;
         }
         check(ok, "k=1: matches closed form over all 53,464 positions");
-        histogram(t1, "k=1");
+        histogram(t1, t1.value.size(), "k=1");
     }
 
     // Symmetry-folded solves -- these are the tables we keep and scale.
@@ -579,14 +587,14 @@ static int run_tests() {
 
     // ---- Graph-free retrograde driver: must reproduce the reference solver ----
     {
-        Table r0 = solve_endgame_retro<SymIndex>(0, PrevValues{});
-        Table r1 = solve_endgame_retro<SymIndex>(1, PrevValues(r0));
+        Table r0 = solve_endgame_retro<SymIndex>(0, ValueView{});
+        Table r1 = solve_endgame_retro<SymIndex>(1, ValueView(r0));
         check(r1.value == s1.value && r1.dtc == s1.dtc,
               "k=1: retrograde driver matches reference (value+DTC)");
 
         // Exhaustive on the full (unfolded) index for k=1.
-        Table f0  = solve_endgame_retro<EndgameIndex>(0, PrevValues{});
-        Table f1r = solve_endgame_retro<EndgameIndex>(1, PrevValues(f0));
+        Table f0  = solve_endgame_retro<EndgameIndex>(0, ValueView{});
+        Table f1r = solve_endgame_retro<EndgameIndex>(1, ValueView(f0));
         check(f1r.value == t1.value && f1r.dtc == t1.dtc,
               "k=1: retrograde matches full-index reference (all positions)");
 
@@ -594,7 +602,7 @@ static int run_tests() {
         // gate it (like the full-index solve) to keep the default suite fast.
         if (std::getenv("THUD_FULL")) {
             const auto start = clock::now();
-            Table r2 = solve_endgame_retro<SymIndex>(2, PrevValues(r1));
+            Table r2 = solve_endgame_retro<SymIndex>(2, ValueView(r1));
             std::cout << "  k=2 (sym, retrograde) solved in "
                       << std::chrono::duration_cast<std::chrono::milliseconds>(
                              clock::now() - start).count() << " ms\n";
@@ -607,7 +615,7 @@ static int run_tests() {
     // v4 table file, chaining prev through the previous file's packed value
     // region) must produce byte-for-byte what save_table writes. ----
     {
-        const std::string dir = "/tmp/thud_tb_selftest";
+        const std::string dir = scratch_dir() + "/thud_tb_selftest";
         std::filesystem::create_directories(dir);
         auto file_bytes = [](const std::string& p) {
             std::ifstream f(p, std::ios::binary);
@@ -616,14 +624,13 @@ static int run_tests() {
         Table w0, w1;
         {
             TableFileWriter w(table_path(dir, 0) + ".mmap", 0, SymIndex(0).size());
-            w0 = solve_endgame_retro<SymIndex>(0, PrevValues{}, w.dtc(), w.values());
+            w0 = solve_endgame_retro<SymIndex>(0, ValueView{}, w.dtc(), w.values());
             w.finish();
         }
         {
-            TableValueMap   pm(table_path(dir, 0) + ".mmap");
+            TableMap        pm(table_path(dir, 0) + ".mmap");
             TableFileWriter w(table_path(dir, 1) + ".mmap", 1, SymIndex(1).size());
-            w1 = solve_endgame_retro<SymIndex>(1, PrevValues(pm.words(), pm.k()),
-                                               w.dtc(), w.values());
+            w1 = solve_endgame_retro<SymIndex>(1, pm.value, w.dtc(), w.values());
             w.finish();
         }
         check(w0.value.empty() && w0.dtc.empty() &&
@@ -665,7 +672,7 @@ static int run_tests() {
 
     // Persistence + probe round-trip.
     {
-        const std::string dir = "/tmp/thud_tb_selftest";
+        const std::string dir = scratch_dir() + "/thud_tb_selftest";
         std::filesystem::create_directories(dir);
         save_table(s0, table_path(dir, 0));
         save_table(s1, table_path(dir, 1));
@@ -673,8 +680,11 @@ static int run_tests() {
 
         Tablebase tb;
         tb.load(dir, 2);
-        check(tb.table(2).value == s2.value,
-              "persistence: saved/loaded k=2 table is identical");
+        bool map_ok = tb.table(2).size() == s2.value.size();
+        for (std::uint64_t p = 0; map_ok && p < s2.value.size(); ++p)
+            if (tb.table(2).value[p] != s2.value[p] ||
+                tb.table(2).dtc[p] != s2.dtc[p]) map_ok = false;
+        check(map_ok, "persistence: mapped k=2 table is identical (value+DTC)");
 
         SymIndex idx(2);
         std::mt19937_64 rng(5);
@@ -735,18 +745,17 @@ static int cmd_solve(int max_k, const std::string& dir, bool csr) {
     // so neither array is ever materialized in anonymous RAM. The previous
     // class's values are read back through a read-only mapping of its
     // finished file (demand-paged, evictable), so they stay off the heap too.
-    std::unique_ptr<TableValueMap> prev_map;
+    std::unique_ptr<TableMap> prev_map;
     for (int k = 0; k <= max_k; ++k) {
         const auto          start = sclock::now();
         const std::uint64_t S     = SymIndex(k).size();
         {
             TableFileWriter w(table_path(dir, k), k, S);
             solve_endgame_retro<SymIndex>(
-                k, k == 0 ? PrevValues{} : PrevValues(prev_map->words(), k - 1),
-                w.dtc(), w.values());
+                k, k == 0 ? ValueView{} : prev_map->value, w.dtc(), w.values());
             w.finish();
         }
-        prev_map = std::make_unique<TableValueMap>(table_path(dir, k));
+        prev_map = std::make_unique<TableMap>(table_path(dir, k));
         std::cout << "k=" << k << ": " << S << " entries, " << ms_since(start)
                   << " ms -> " << table_path(dir, k) << '\n';
     }
@@ -762,11 +771,15 @@ static int cmd_solve(int max_k, const std::string& dir, bool csr) {
 // solver's piece-list fast paths.
 static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     if (k < 1) { std::cerr << "verify: need k >= 1\n"; return 2; }
-    const Table prev = load_table(table_path(dir, k - 1));
-    const Table tab  = load_table(table_path(dir, k));
+    // Mapped, not loaded: nothing is decoded into RAM, so tables far larger
+    // than memory verify fine (the working set is evictable page cache).
+    const TableMap prev(table_path(dir, k - 1));
+    const TableMap tab(table_path(dir, k));
     SymIndex idx(k), prev_idx(k - 1);
     const std::uint64_t S = idx.size();
     const int M = 1 - 4 * k;
+    if (tab.k() != k || prev.k() != k - 1)
+        throw std::runtime_error("table k does not match its file name");
     std::cout << "verifying " << table_path(dir, k) << " (" << S << " positions)\n";
 
     int bad = 0;
@@ -786,12 +799,12 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     require(range_ok, "values in [-4k, +1]");
     require(below_ok, "every value below M is exactly -4k");
     require(fin_ok, "DTC finite iff value != M");
-    histogram(tab, "k=" + std::to_string(k));
+    histogram(tab, S, "k=" + std::to_string(k));
     {
         std::map<int, std::uint64_t> h;
         int mx = 0;
-        for (Dtc d : tab.dtc)
-            if (d != DTC_INF) { ++h[d]; mx = std::max(mx, int(d)); }
+        for (std::uint64_t p = 0; p < S; ++p)
+            if (const Dtc d = tab.dtc[p]; d != DTC_INF) { ++h[d]; mx = std::max(mx, int(d)); }
         std::cout << "  DTC (finite) histogram:";
         for (auto [d, cnt] : h) std::cout << " " << d << ":" << cnt;
         std::cout << "\n  max DTC = " << mx << '\n';
@@ -923,7 +936,7 @@ static int cmd_probe(const std::string& dir, int max_k) {
 
     const int k = max_k;
     SymIndex idx(k);
-    const Table& t = tb.table(k);
+    const TableMap& t = tb.table(k);
 
     std::map<int, std::uint64_t> vh, dh;
     for (std::uint64_t p = 0; p < idx.size(); ++p) {
@@ -1090,7 +1103,7 @@ static int cmd_demo(const std::string& dir, int max_k) {
     tb.load(dir, max_k);
     const int k = max_k;
     SymIndex idx(k);
-    const Table& t = tb.table(k);
+    const TableMap& t = tb.table(k);
 
     std::uint64_t p = idx.size();
     for (std::uint64_t i = 0; i < idx.size(); ++i)

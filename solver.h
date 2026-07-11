@@ -109,17 +109,18 @@ private:
     std::vector<std::uint64_t> w_;
 };
 
-// Read-only view of the previous class's solved values: either borrowed from
-// an in-RAM Table (int8) or from the packed 2-bit value region of a mapped
-// v4 table file (see TableValueMap). Decoding is a shift-mask-add; a
+// Read-only view of a solved class's values: either borrowed from an in-RAM
+// Table (int8) or from the packed 2-bit value region of a mapped v4 table
+// file (see TableMap). Feeds the previous class's values into a solve and
+// backs all probing of mapped tables. Decoding is a shift-mask-add; a
 // default-constructed (empty) view is only legal for k == 0, which never
 // looks anything up.
-class PrevValues {
+class ValueView {
 public:
-    PrevValues() = default;
-    explicit PrevValues(const Table& t) : v8_(t.value.data()) {}
-    PrevValues(const std::uint64_t* words, int prev_k)
-        : pw_(words), m_(1 - 4 * prev_k) {}
+    ValueView() = default;
+    explicit ValueView(const Table& t) : v8_(t.value.data()) {}
+    ValueView(const std::uint64_t* words, int k)
+        : pw_(words), m_(1 - 4 * k) {}
     int operator[](std::uint64_t i) const {
         if (v8_) return v8_[i];
         return m_ + VAL_DEC[(pw_[i >> 5] >> ((i & 31) << 1)) & 3u];
@@ -302,10 +303,9 @@ Table solve_endgame(int k, const Table* prev) {
 // (idx.size()+31)/32 uint64 words -- the packed value region of the same
 // mapped file: the working 2-bit array is copied there verbatim at the end
 // instead of being decoded into out.value, which then also stays empty (the
-// next class reads these values back through a PrevValues view over the
-// mapping).
+// next class reads these values back through a ValueView over the mapping).
 template <class Index>
-Table solve_endgame_retro(int k, PrevValues prev, Dtc* dtc_ext = nullptr,
+Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                           std::uint64_t* value_ext = nullptr) {
     Index               idx(k);
     const std::uint64_t S    = idx.size();

@@ -144,7 +144,7 @@ TableFileWriter::~TableFileWriter() {
     if (fd_ >= 0) ::close(fd_);
 }
 
-TableValueMap::TableValueMap(const std::string& path) {
+TableMap::TableMap(const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("cannot open for read: " + path);
     Header h{};
@@ -153,16 +153,26 @@ TableValueMap::TableValueMap(const std::string& path) {
         ::close(fd);
         throw std::runtime_error("not a v4 Thud tablebase: " + path);
     }
+    if (h.size != SymIndex(h.k).size()) {
+        ::close(fd);
+        throw std::runtime_error("size mismatch for k=" + std::to_string(h.k) +
+                                 " in " + path);
+    }
     k_     = h.k;
-    bytes_ = sizeof(Header) + value_words(h.size) * sizeof(std::uint64_t);
+    size_  = h.size;
+    bytes_ = sizeof(Header) + value_words(size_) * sizeof(std::uint64_t) +
+             size_ * sizeof(Dtc);
     void* m = ::mmap(nullptr, bytes_, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd); // the mapping keeps the file alive
     if (m == MAP_FAILED) throw std::runtime_error("cannot mmap: " + path);
-    map_   = static_cast<char*>(m);
-    words_ = reinterpret_cast<const std::uint64_t*>(map_ + sizeof(Header));
+    map_ = static_cast<char*>(m);
+    const auto* words = reinterpret_cast<const std::uint64_t*>(map_ + sizeof(Header));
+    value = ValueView(words, k_);
+    dtc   = reinterpret_cast<const Dtc*>(map_ + sizeof(Header) +
+                                         value_words(size_) * sizeof(std::uint64_t));
 }
 
-TableValueMap::~TableValueMap() {
+TableMap::~TableMap() {
     if (map_) ::munmap(map_, bytes_);
 }
 
@@ -171,13 +181,15 @@ std::string table_path(const std::string& dir, int k) {
 }
 
 void Tablebase::load(const std::string& dir, int max_k) {
-    tables_.assign(max_k + 1, Table{});
-    for (int k = 0; k <= max_k; ++k) tables_[k] = load_table(table_path(dir, k));
+    tables_.clear();
+    tables_.reserve(max_k + 1);
+    for (int k = 0; k <= max_k; ++k)
+        tables_.push_back(std::make_unique<TableMap>(table_path(dir, k)));
 }
 
 bool Tablebase::has(int troll_count) const {
     return troll_count >= 0 && troll_count < static_cast<int>(tables_.size()) &&
-           !tables_[troll_count].value.empty();
+           tables_[troll_count] != nullptr;
 }
 
 int Tablebase::probe(const Board& b, Side stm) const {
@@ -188,7 +200,7 @@ int Tablebase::probe(const Board& b, Side stm) const {
     if (!has(t))
         throw std::runtime_error("no table loaded for t=" + std::to_string(t));
     SymIndex idx(t);
-    return tables_[t].value[idx.rank(b, stm)];
+    return tables_[t]->value[idx.rank(b, stm)];
 }
 
 int Tablebase::probe_dtc(const Board& b, Side stm) const {
@@ -198,7 +210,7 @@ int Tablebase::probe_dtc(const Board& b, Side stm) const {
     if (!has(t))
         throw std::runtime_error("no table loaded for t=" + std::to_string(t));
     SymIndex idx(t);
-    return tables_[t].dtc[idx.rank(b, stm)];
+    return tables_[t]->dtc[idx.rank(b, stm)];
 }
 
 } // namespace thud
