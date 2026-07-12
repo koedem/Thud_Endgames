@@ -59,12 +59,12 @@ Folded class sizes and single-threaded solve cost (24-thread desktop,
 | 0 | 52 | — | — | 92 B |
 | 1 | 8,476 | 6 ms | — | 11 KB |
 | 2 | 686,556 | 0.34 s | ~7 MB | 0.9 MB |
-| 3 | 36,845,172 | 18 s | 0.07 GB | 46 MB |
-| 4 | 1,473,806,880 | 18.5 min | 2.8 GB | 1.85 GB |
+| 3 | 36,845,172 | 19 s | 0.07 GB | 46 MB |
+| 4 | 1,473,806,880 | 18.7 min | 2.5 GB | 1.85 GB |
 
 (Peak RSS includes the resident pages of the memory-mapped output file, which
 are evictable page cache rather than anonymous RAM — the hard anonymous
-footprint at k = 4 is ~1.5 GB, the DTC phase's 8 bits/position.)
+footprint at k = 4 is ~1.1 GB, the DTC phase's 6 bits/position.)
 
 Findings so far:
 
@@ -163,17 +163,20 @@ Environment variables:
 while solving class (1, k), **capturing moves never change value**: a troll
 capture ends the game (`−4k`) and a dwarf hurl converts into the already-solved
 (1, k−1) table. Only *quiet* moves stay inside the class, so backward
-propagation only needs the quiet un-move generator, and all capture information
-is condensed once into a `resolve[]` array (best capture available at each
-node, or "none").
+propagation only needs the quiet un-move generator, and no capture array is
+stored at all: captures are grounded into the value array once at the start,
+and the one late consumer recomputes them on demand.
 
 The solve then runs in phases:
 
-1. **Pass 1** — compute `resolve[]` from local piece-list tests (no move
-   generation): can a troll step/shove next to the dwarf, can the dwarf hurl
-   onto an adjacent troll (child value looked up in the k−1 table).
+1. **Pass 1** — ground every immediate capture directly in `val`, from local
+   piece-list tests (no move generation): can a troll step/shove next to the
+   dwarf (→ −4k), can the dwarf hurl onto an adjacent troll (→ best child
+   value from the k−1 table; every dwarf capture beats M, so the write also
+   marks the node). Afterwards each pass finds its seeds by scanning `val`
+   for entries off M.
 2. **Upward pass** — monotone-increasing propagation of the region *above* M
-   (dwarf converts). Seeds are `resolve > M` nodes; dwarf (max) predecessors
+   (dwarf converts). Seeds are `val > M` dwarf nodes; dwarf (max) predecessors
    take an O(1) max-rule, troll (min) predecessors rise only when *all* quiet
    children rose — detected by dirty-bit rescans against the published-value
    shadow, not by counting (see below). Empty for k ≤ 3; real from k = 4
@@ -196,7 +199,11 @@ The solve then runs in phases:
    unpublished one (harmless — that child's own settlement re-marks the
    defender dirty). Settlements publish into the "broadcast" bitmap only at
    generation end: a defender must not see a same-generation settle, or it
-   would land one layer short. DTC-1 nodes are globally minimal, so they are
+   would land one layer short. The init sweep re-derives each decided
+   converter's best immediate capture on demand — the same local tests and
+   k−1-table lookups as pass 1 — because by now `val` is ambiguous (pass 2
+   spread −4k to capture-less nodes, the up-pass may have raised a node above
+   its capture). DTC-1 nodes are globally minimal, so they are
    published as final at init without ever entering a frontier. Every slot
    is written exactly once and never read back — which is why `dtc[]` does
    not live in RAM at all: the solver writes it straight into the
@@ -230,9 +237,8 @@ Two mechanisms make this fast and correct:
   under-delivery starves a twin and wedges the fixpoint (a bug class the
   k=3 cross-check caught); over-delivery is self-healing.
 
-Storage is sized by the four-value theorem: the working value array,
-`resolve[]`, and the published-value shadows all hold 2-bit codes (with
-"no capture" reusing the code for M, which no capture can be worth).
+Storage is sized by the four-value theorem: the working value array and the
+published-value shadows all hold 2-bit codes.
 The v4 file format stores values in exactly the same packed layout, so
 "decoding the output" is a single sequential word copy into the mapped file,
 and the next class reads its predecessor table back *packed* through a
@@ -290,10 +296,12 @@ resident footprint is evictable page cache, so tables far larger than memory
 ## Status / roadmap
 
 - k = 0..4 solved and verified; tables total ~1.9 GB on disk (v4).
-- k = 5 (≈ 47 billion folded positions) now projects to ~47 GB of anonymous
-  peak (1 B/position, set by the DTC phase; `dtc[]` and both value tables
-  live in file mappings) and a 59 GB table — i.e. k = 5 fits a 64 GB machine,
-  comfortably a 96 GB one. The uint8 DTC format caps at 254 plies; `dtc_succ` throws rather
+- k = 5 (≈ 47 billion folded positions) now projects to ~35 GB of anonymous
+  peak (6 bits/position, set by the DTC phase; `dtc[]` and both value tables
+  live in file mappings) and a 59 GB table — i.e. k = 5 fits a 64 GB machine
+  with room to spare. A k = 6 solve (~1.24 T positions) projects to ~0.93 TB
+  anonymous peak (middle phases ~0.78 TB, pass 1 ~0.62 TB) — within reach of
+  a 1 TB machine, with runtime (weeks single-threaded) as the real blocker. The uint8 DTC format caps at 254 plies; `dtc_succ` throws rather
   than alias into ∞, and a uint16 dtc region would be the (mechanical)
   escape hatch.
 - All table consumers (`verify`/`probe`/`demo`/`show`) read through mapped

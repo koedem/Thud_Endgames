@@ -342,14 +342,12 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     auto vget = [&](std::uint64_t p) -> int { return vdec(val.get(p)); };
     auto vset = [&](std::uint64_t p, int v) { val.set(p, venc(v)); };
 
-    // Per-position value of the best immediate capture. No capture is ever
-    // worth exactly M (a troll capture is M-1, a hurl beats M), so code 1
-    // doubles as the "no capture" state.
-    constexpr unsigned R_NO_CAP = 1;
-    Pack2 res(S, R_NO_CAP);
-    auto has_cap = [&](std::uint64_t p) -> bool { return res.get(p) != R_NO_CAP; };
-    auto rget = [&](std::uint64_t p) -> int { return vdec(res.get(p)); };
-    auto rset = [&](std::uint64_t p, int v) { res.set(p, venc(v)); };
+    // No resolve[] array: capture information lives in val itself. Pass 1
+    // grounds every capture directly (a dwarf capture always beats M, a troll
+    // capture is -4k = M-1), so at each pass's start the seeds are exactly
+    // the val entries off M -- and the one consumer that needs captures
+    // *after* values have propagated (the DTC init) recomputes them on
+    // demand from the piece list.
 
     // Frontier bitmaps instead of an explicit worklist: cur is the generation
     // being swept, nxt collects the positions it changes; sweep alternates
@@ -385,13 +383,14 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     };
     auto t_phase = now();
 
-    // Pass 1: resolve[] + capture-grounded initial values. Both capture tests
-    // are local to the dwarf: a lone dwarf's hurl line has length 1, so it can
-    // only hurl onto an adjacent troll; and the trolls can capture iff one of
+    // Pass 1: capture-grounded initial values. Both capture tests are local
+    // to the dwarf: a lone dwarf's hurl line has length 1, so it can only
+    // hurl onto an adjacent troll; and the trolls can capture iff one of
     // them can step or shove onto a square adjacent to the dwarf. No move
     // lists are built. (The propagation passes below seed their worklists by
-    // scanning resolve[], so nothing is pushed here.) Note every dwarf capture
-    // beats M: the worst case after a hurl is -4(k-1) = M+3.
+    // scanning val for entries off M, so nothing is pushed here.) Every dwarf
+    // capture beats M -- the worst case after a hurl is -4(k-1) = M+3 -- so
+    // writing the best capture into val loses nothing and marks the node.
     {
         std::array<int, MAX_K>    p1_trolls{}, rest{};
         std::array<Square, MAX_K> p1_tsq{};
@@ -413,16 +412,12 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                     best = std::max(best, prev[
                         prev_idx.rank_pieces(cap, rest.data(), k - 1, Side::Troll)]);
                 }
-                if (best != NEG_INF) {
-                    rset(p, best); // throws if a hurl child ever beat M+4
-                    if (best > M) vset(p, best);
-                }
+                if (best != NEG_INF)
+                    vset(p, best); // > M always; throws if a hurl child ever beat M+4
             } else {
                 for (int j = 0; j < k; ++j) p1_tsq[j] = nth_square(p1_trolls[j]);
-                if (troll_can_capture_1d(b, dsq, p1_tsq.data(), k)) {
-                    rset(p, -4 * k);
+                if (troll_can_capture_1d(b, dsq, p1_tsq.data(), k))
                     vset(p, -4 * k); // -4k = M - 1
-                }
             }
         }
     }
@@ -467,9 +462,10 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         // (old == vget(q), "p sat on q's min") exact, never lossy.
         Pack2 lastv_up(half, venc(M)); // dwarf node c: [c]
 
-        // Seeds: every dwarf node with a capture (its resolve always beats M).
+        // Seeds: every dwarf node with a capture -- pass 1 grounded those
+        // directly in val, and val > M identifies them exactly.
         for (std::uint64_t p = 0; p < half; ++p)
-            if (has_cap(p) && rget(p) > M) push(p);
+            if (vget(p) > M) push(p);
 
         sweep([&](std::uint64_t p) {
             ++c_up_pops;
@@ -491,7 +487,8 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                     for (int j = 0; j < k; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
                     for (int i = 0; i < nq; ++i) {
                         const std::uint64_t q = twin[i];
-                        if (has_cap(q)) continue;      // pinned at -4k
+                        // (capture-pinned troll nodes sit at -4k and fail
+                        // this filter too, since old >= M)
                         if (vget(q) != old) continue;  // p was not on q's min
                         push(q);                       // dirty: rescan next generation
                         ++c_up_mark;
@@ -566,7 +563,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // downward events carry old <= M which cannot match them.
     t_phase = now();
     for (std::uint64_t p = half; p < S; ++p) // seeds: troll capture nodes (-4k)
-        if (has_cap(p)) push(p);
+        if (vget(p) < M) push(p);            // pass 1 is the only writer below M so far
     sweep([&](std::uint64_t p) {
         ++c_pops;
         int p_dwarf = 0;
@@ -677,8 +674,39 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         auto is_converter = [&](std::uint64_t q, int v) {
             return (q < half) ? !(v < M) : (v < M);
         };
+        // Value of q's best immediate capture, recomputed from the piece
+        // list (no resolve[] is stored; by now val is ambiguous -- pass 2
+        // spread -4k to capture-less troll nodes and the up-pass may have
+        // raised a dwarf node above its capture). NEG_INF when no capture.
+        // Only init sweep 1 asks, once per decided converter; the same
+        // local tests and prev lookups pass 1 already does.
+        auto imm_cap = [&](std::uint64_t q) -> int {
+            int dwarf_si = 0;
+            const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
+            const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
+            const Square dsq = nth_square(dwarf_si);
+            if (stm == Side::Troll) {
+                for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
+                return troll_can_capture_1d(b, dsq, tsq_buf.data(), k) ? -4 * k
+                                                                       : NEG_INF;
+            }
+            int best = NEG_INF;
+            const int r = row(dsq), c = col(dsq);
+            std::array<int, MAX_K> rest;
+            for (const Dir& d : DIRS) { // hurl targets: the adjacent trolls
+                const int tr = r + d.dr, tcc = c + d.dc;
+                if (!on_board(tr, tcc) || b.at(tr, tcc) != Cell::Troll) continue;
+                const int cap = square_index(sq(tr, tcc));
+                int n = 0;
+                for (int j = 0; j < k; ++j)
+                    if (trolls_buf[j] != cap) rest[n++] = trolls_buf[j];
+                best = std::max(best, prev[
+                    prev_idx.rank_pieces(cap, rest.data(), k - 1, Side::Troll)]);
+            }
+            return best;
+        };
         auto cap_optimal = [&](std::uint64_t q, int v) {
-            return has_cap(q) && rget(q) == v;
+            return imm_cap(q) == v;
         };
         // Settle q at layer d and mark its value-preserving quiet-unmove
         // predecessors dirty (every twin slot -- under-delivery starves a
@@ -815,7 +843,9 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
             const int v = vget(p);
             if (v == M) continue;
             if (is_converter(p, v)) {
-                if (!cap_optimal(p, v)) scan_converter(p);
+                // Sweep 1 published exactly the cap-optimal converters, so
+                // seed-ness is read back from bcast -- no second recompute.
+                if (!bcast.get(p)) scan_converter(p);
             } else {
                 rescan_defender(p, 2);
             }
@@ -854,7 +884,6 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // array IS the output representation: one sequential word copy, no
     // decode, no staging buffer. Otherwise decode into out.value; the DTC
     // scratch is already released, so the unpack never sets the peak.
-    res.free();
     if (value_ext) {
         std::memcpy(value_ext, val.words(), val.word_count() * sizeof(std::uint64_t));
     } else {
