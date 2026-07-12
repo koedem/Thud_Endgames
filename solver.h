@@ -163,143 +163,15 @@ private:
     std::vector<std::uint64_t> w_;
 };
 
-// Solve class (1 dwarf, k trolls) over the given Index type (EndgameIndex or
-// SymIndex). `prev` must be the solved (k-1) table for the same Index, or
-// nullptr when k == 0.
-//
-// Value iteration from the no-progress margin M = 1-4k, applying scored
-// minimax (dwarf maximizes, troll minimizes) over quiet moves plus resolving
-// captures (troll-takes-dwarf -> -4k; dwarf-hurls-troll -> table k-1).
-template <class Index>
-Table solve_endgame(int k, const Table* prev) {
-    Index               idx(k);
-    const std::uint64_t S    = idx.size();
-    const std::uint64_t half = idx.per_side();
-    const int           M    = 1 - 4 * k;
-
-    Table out{k, std::vector<Value>(S, static_cast<Value>(M))};
-    if (k == 0) { // lone dwarf: value +1 everywhere, no captures ever
-        std::fill(out.value.begin(), out.value.end(), static_cast<Value>(1));
-        out.dtc.assign(S, DTC_INF);
-        return out;
-    }
-
-    Index     prev_idx(k - 1);
-    constexpr int NEG_INF = std::numeric_limits<int>::min();
-    constexpr int POS_INF = std::numeric_limits<int>::max();
-
-    // CSR adjacency over quiet (in-class) moves + per-position resolving value.
-    std::vector<std::uint64_t> off(S + 1, 0);
-    std::vector<std::uint32_t> succ;
-    std::vector<int>           resolve(S, NEG_INF);
-    succ.reserve(S * 6);
-
-    for (std::uint64_t p = 0; p < S; ++p) {
-        auto [b, stm] = idx.unrank(p);
-        off[p] = succ.size();
-        const std::vector<Move> moves = generate_moves(b, stm);
-
-        if (stm == Side::Dwarf) {
-            int best = NEG_INF;
-            for (const Move& m : moves) {
-                const Board nb = apply_move(b, m, Side::Dwarf);
-                if (m.n_captures > 0)
-                    best = std::max(best, int(prev->value[prev_idx.rank(nb, Side::Troll)]));
-                else
-                    succ.push_back(static_cast<std::uint32_t>(idx.rank(nb, Side::Troll)));
-            }
-            resolve[p] = best;
-        } else {
-            bool can_capture = false;
-            for (const Move& m : moves) {
-                if (m.n_captures > 0)
-                    can_capture = true;
-                else
-                    succ.push_back(static_cast<std::uint32_t>(
-                        idx.rank(apply_move(b, m, Side::Troll), Side::Dwarf)));
-            }
-            resolve[p] = can_capture ? -4 * k : NEG_INF;
-        }
-    }
-    off[S] = succ.size();
-
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (std::uint64_t p = 0; p < S; ++p) {
-            int best;
-            if (p < half) { // dwarf to move: maximize
-                best = resolve[p];
-                for (std::uint64_t e = off[p]; e < off[p + 1]; ++e)
-                    best = std::max(best, int(out.value[succ[e]]));
-                if (best == NEG_INF) best = M;
-            } else {        // troll to move: minimize
-                best = (resolve[p] == NEG_INF) ? POS_INF : resolve[p];
-                for (std::uint64_t e = off[p]; e < off[p + 1]; ++e)
-                    best = std::min(best, int(out.value[succ[e]]));
-                if (best == POS_INF) best = M;
-            }
-            if (best != out.value[p]) {
-                out.value[p] = static_cast<Value>(best);
-                changed = true;
-            }
-        }
-    }
-
-    // Second retrograde: distance to the next capture along optimal lines.
-    // Converter (the side the capture favours) minimizes; defender maximizes;
-    // both only over value-preserving moves. Iterate from DTC_INF downward.
-    out.dtc.assign(S, DTC_INF);
-    bool d_changed = true;
-    while (d_changed) {
-        d_changed = false;
-        for (std::uint64_t p = 0; p < S; ++p) {
-            const int v = out.value[p];
-            if (v == M) continue; // drawn shuffle -> DTC_INF
-
-            const bool dwarf_to_move = (p < half);
-            const bool troll_converts = (v < M);
-            const bool converter =
-                dwarf_to_move ? !troll_converts : troll_converts;
-
-            std::uint32_t best;
-            if (converter) {
-                best = (resolve[p] == v) ? 1u : DTC_INF; // capture this move
-                for (std::uint64_t e = off[p]; e < off[p + 1]; ++e)
-                    if (out.value[succ[e]] == v) {
-                        const Dtc cq = out.dtc[succ[e]];
-                        if (cq != DTC_INF) best = std::min(best, dtc_succ(cq));
-                    }
-            } else { // defender: maximize delay over value-preserving moves
-                std::uint32_t mx = (resolve[p] == v) ? 1u : 0u;
-                bool all_known = true;
-                for (std::uint64_t e = off[p]; e < off[p + 1]; ++e)
-                    if (out.value[succ[e]] == v) {
-                        const Dtc cq = out.dtc[succ[e]];
-                        if (cq == DTC_INF) { all_known = false; break; }
-                        mx = std::max(mx, dtc_succ(cq));
-                    }
-                best = (all_known && mx > 0) ? mx : DTC_INF;
-            }
-            if (best >= DTC_INF) best = DTC_INF;
-            if (static_cast<Dtc>(best) < out.dtc[p]) {
-                out.dtc[p] = static_cast<Dtc>(best);
-                d_changed = true;
-            }
-        }
-    }
-    return out;
-}
-
-// Graph-free retrograde solver: identical result to solve_endgame, but never
-// materializes the forward successor graph. Instead it regenerates a position's
-// forward moves on demand and propagates changes backwards through quiet
-// predecessors (generate_unmoves). This removes the CSR memory ceiling that
-// makes k>=4 infeasible for solve_endgame.
-//
-// Captures are handled exactly as before: a per-position `resolve` value (best
-// immediate capture) folded into the minimax. Only quiet, in-class edges are
-// followed backwards, which is why the quiet-only un-move generator suffices.
+// Graph-free retrograde solver for class (1 dwarf, k trolls) over the given
+// Index type (EndgameIndex or SymIndex). `prev` must view the solved (k-1)
+// table for the same Index (default-constructed only for k == 0). It never
+// materializes the forward successor graph: forward moves are regenerated on
+// demand and changes propagate backwards through quiet predecessors
+// (generate_unmoves) -- captures leave the class, so quiet un-moves suffice.
+// Correctness is anchored externally: the test suite runs the full-sweep
+// verify trio (Bellman + DTC recurrence + playout, over spec code paths)
+// on the small classes, and `verify` covers the big ones.
 //
 // `dtc_ext`, when given, must point to idx.size() bytes prefilled with
 // DTC_INF -- typically the dtc region of a mapped output file (see

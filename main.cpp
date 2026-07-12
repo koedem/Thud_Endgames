@@ -184,17 +184,17 @@ static void verify_dtc(const Table& tab, const Table& prev, int k) {
         if ((tab.dtc[p] != DTC_INF) != (tab.value[p] != M)) fin_ok = false;
     check(fin_ok, tag + ": DTC finite iff value != M");
 
-    std::mt19937_64 rng(77 + k);
-    std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
+    // Full sweep: together with the full-sweep Bellman check this is the
+    // correctness certificate for the solver (a Bellman-consistent table can
+    // still be wrong -- draw cycles admit phantom fixpoints -- but not with a
+    // capture-grounded DTC layering and behavioural playouts on top).
     bool rec_ok = true, sim_ok = true;
-    for (int i = 0; i < 200000; ++i) {
-        std::uint64_t p = pick(rng);
+    for (std::uint64_t p = 0; p < idx.size() && (rec_ok || sim_ok); ++p) {
         if (rec_ok && dtc_recompute(idx, prev_idx, prev, tab, k, p) != tab.dtc[p]) rec_ok = false;
         if (sim_ok && !dtc_simulate(idx, prev_idx, prev, tab, k, p)) sim_ok = false;
-        if (!rec_ok && !sim_ok) break;
     }
-    check(rec_ok, tag + ": DTC recurrence consistent (sym, 200k sample)");
-    check(sim_ok, tag + ": DTC reaches a capture in exactly DTC plies (sym, 200k sample)");
+    check(rec_ok, tag + ": DTC recurrence consistent (sym, full sweep)");
+    check(sim_ok, tag + ": DTC reaches a capture in exactly DTC plies (sym, full sweep)");
 
     std::map<int, std::uint64_t> h;
     int mx = 0;
@@ -205,7 +205,8 @@ static void verify_dtc(const Table& tab, const Table& prev, int k) {
 }
 
 // Self-consistency checks on a solved SymIndex table: value range, Bellman
-// fixed-point (sample), histogram, and whether the trolls can FORCE a capture.
+// fixed-point (full sweep), histogram, and whether the trolls can FORCE a
+// capture. Uses only spec code paths (generate_moves + board ranking).
 static void verify_sym_class(const Table& tab, const Table& prev, int k,
                              const std::vector<int>& allowed) {
     SymIndex idx(k), prev_idx(k - 1);
@@ -216,14 +217,10 @@ static void verify_sym_class(const Table& tab, const Table& prev, int k,
         if (std::find(allowed.begin(), allowed.end(), v) == allowed.end()) range_ok = false;
     check(range_ok, tag + ": all values in expected set");
 
-    std::mt19937_64 rng(4242 + k);
-    std::uniform_int_distribution<std::uint64_t> pick(0, idx.size() - 1);
     bool bellman_ok = true;
-    for (int t = 0; t < 300000 && bellman_ok; ++t) {
-        std::uint64_t p = pick(rng);
+    for (std::uint64_t p = 0; p < idx.size() && bellman_ok; ++p)
         if (bellman(idx, prev_idx, prev, tab, k, p) != tab.value[p]) bellman_ok = false;
-    }
-    check(bellman_ok, tag + ": Bellman fixed-point consistent (sym, 300k sample)");
+    check(bellman_ok, tag + ": Bellman fixed-point consistent (sym, full sweep)");
 
     histogram(tab, tab.value.size(), tag + " (sym)");
 
@@ -528,10 +525,14 @@ static int run_tests() {
     }
 
     // ---- Retrograde solver: 1 dwarf vs k trolls ----
+    // Correctness is anchored without a second solver: the k=1 closed form
+    // (independent), the k=1 full-vs-sym fold comparison, and the full-sweep
+    // verify trio (Bellman + DTC recurrence + behavioural playout) at k<=2,
+    // all through spec code paths only.
     using clock = std::chrono::steady_clock;
 
     // k = 0: a lone dwarf is worth +1 everywhere.
-    Table t0 = solve_endgame<EndgameIndex>(0, nullptr);
+    Table t0 = solve_endgame_retro<EndgameIndex>(0, ValueView{});
     {
         bool all_one = true;
         for (Value v : t0.value) if (v != 1) all_one = false;
@@ -539,7 +540,7 @@ static int run_tests() {
     }
 
     // k = 1: verify against the fully independent closed form over ALL positions.
-    Table t1 = solve_endgame<EndgameIndex>(1, &t0);
+    Table t1 = solve_endgame_retro<EndgameIndex>(1, ValueView(t0));
     {
         EndgameIndex idx(1);
         bool ok = true;
@@ -555,17 +556,17 @@ static int run_tests() {
     }
 
     // Symmetry-folded solves -- these are the tables we keep and scale.
-    auto timed_solve = [&](int k, const Table* prev) {
+    auto timed_solve = [&](int k, const Table& prev) {
         const auto start = clock::now();
-        Table tab = solve_endgame<SymIndex>(k, prev);
+        Table tab = solve_endgame_retro<SymIndex>(k, ValueView(prev));
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             clock::now() - start).count();
         std::cout << "  k=" << k << " (sym) solved in " << ms << " ms\n";
         return tab;
     };
 
-    Table s0 = solve_endgame<SymIndex>(0, nullptr);
-    Table s1 = solve_endgame<SymIndex>(1, &s0);
+    Table s0 = solve_endgame_retro<SymIndex>(0, ValueView{});
+    Table s1 = solve_endgame_retro<SymIndex>(1, ValueView(s0));
 
     // k=1 sym vs full over ALL positions (definitive correctness for the fold).
     {
@@ -579,37 +580,11 @@ static int run_tests() {
         check(m1, "k=1: sym solver matches full solver (all positions)");
     }
 
-    Table s2 = timed_solve(2, &s1);
+    Table s2 = timed_solve(2, s1);
     verify_sym_class(s2, s1, 2, {-8, -7, -4, -3, 1});
 
     verify_dtc(s1, s0, 1);
     verify_dtc(s2, s1, 2);
-
-    // ---- Graph-free retrograde driver: must reproduce the reference solver ----
-    {
-        Table r0 = solve_endgame_retro<SymIndex>(0, ValueView{});
-        Table r1 = solve_endgame_retro<SymIndex>(1, ValueView(r0));
-        check(r1.value == s1.value && r1.dtc == s1.dtc,
-              "k=1: retrograde driver matches reference (value+DTC)");
-
-        // Exhaustive on the full (unfolded) index for k=1.
-        Table f0  = solve_endgame_retro<EndgameIndex>(0, ValueView{});
-        Table f1r = solve_endgame_retro<EndgameIndex>(1, ValueView(f0));
-        check(f1r.value == t1.value && f1r.dtc == t1.dtc,
-              "k=1: retrograde matches full-index reference (all positions)");
-
-        // k=2 sym cross-check is the meaningful one but slower graph-free, so
-        // gate it (like the full-index solve) to keep the default suite fast.
-        if (std::getenv("THUD_FULL")) {
-            const auto start = clock::now();
-            Table r2 = solve_endgame_retro<SymIndex>(2, ValueView(r1));
-            std::cout << "  k=2 (sym, retrograde) solved in "
-                      << std::chrono::duration_cast<std::chrono::milliseconds>(
-                             clock::now() - start).count() << " ms\n";
-            check(r2.value == s2.value && r2.dtc == s2.dtc,
-                  "k=2: retrograde driver matches reference (value+DTC)");
-        }
-    }
 
     // ---- File-backed output: the writer path (solve straight into a mapped
     // v4 table file, chaining prev through the previous file's packed value
@@ -648,11 +623,11 @@ static int run_tests() {
               "v4 pack/unpack round-trips through load_table (k=1)");
     }
 
-    // Optional: the full (unfolded) k=2 solve + cross-check. Slow (~45s), so it
-    // is gated behind THUD_FULL=1; the fold is already proven at k=1 above.
+    // Optional: the full (unfolded) k=2 solve + fold cross-check at k=2.
+    // Gated behind THUD_FULL=1; the fold is already proven at k=1 above.
     if (std::getenv("THUD_FULL")) {
         const auto start = clock::now();
-        Table t2 = solve_endgame<EndgameIndex>(2, &t1);
+        Table t2 = solve_endgame_retro<EndgameIndex>(2, ValueView(t1));
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             clock::now() - start).count();
         std::cout << "  k=2 (full index) solved in " << ms << " ms\n";
@@ -724,23 +699,9 @@ static int run_tests() {
 }
 
 // Solve classes k = 0..max_k on the folded index and write them to `dir`.
-// `csr` selects the graph-caching reference solver (memory-hungry; kept as the
-// cross-check spec); the default is the graph-free retrograde driver.
-static int cmd_solve(int max_k, const std::string& dir, bool csr) {
+static int cmd_solve(int max_k, const std::string& dir) {
     std::filesystem::create_directories(dir);
-    if (csr) {
-        Table prev;
-        for (int k = 0; k <= max_k; ++k) {
-            const auto start = sclock::now();
-            Table t = solve_endgame<SymIndex>(k, k == 0 ? nullptr : &prev);
-            save_table(t, table_path(dir, k));
-            std::cout << "k=" << k << ": " << t.value.size() << " entries, "
-                      << ms_since(start) << " ms -> " << table_path(dir, k) << '\n';
-            prev = std::move(t);
-        }
-        return 0;
-    }
-    // Retro path: the solver fills the mapped output file in place -- values
+    // The solver fills the mapped output file in place -- values
     // as one packed word copy at the end, DTCs write-once during the BFS --
     // so neither array is ever materialized in anonymous RAM. The previous
     // class's values are read back through a read-only mapping of its
@@ -1120,8 +1081,7 @@ int main(int argc, char** argv) {
     const std::string cmd = (argc >= 2) ? argv[1] : "test";
     try {
         if (cmd == "solve" && argc >= 4)
-            return cmd_solve(std::stoi(argv[2]), argv[3],
-                             argc >= 5 && std::string(argv[4]) == "csr");
+            return cmd_solve(std::stoi(argv[2]), argv[3]);
         if (cmd == "verify" && argc >= 4)
             return cmd_verify(argv[2], std::stoi(argv[3]),
                               argc >= 5 ? std::stoull(argv[4]) : 5000000ULL);
@@ -1136,7 +1096,7 @@ int main(int argc, char** argv) {
     }
     std::cerr << "usage:\n"
                  "  " << argv[0] << " test\n"
-                 "  " << argv[0] << " solve <max_k> <dir> [csr]\n"
+                 "  " << argv[0] << " solve <max_k> <dir>\n"
                  "  " << argv[0] << " verify <dir> <k> [samples]     (samples 0 = full sweep; default 5M)\n"
                  "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"

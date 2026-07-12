@@ -112,7 +112,7 @@ resulting `build/Thud_Endgames` binary.
 
 ```
 Thud_Endgames test
-Thud_Endgames solve  <max_k> <dir> [csr]
+Thud_Endgames solve  <max_k> <dir>
 Thud_Endgames verify <dir> <k> [samples]
 Thud_Endgames probe  <dir> <max_k>
 Thud_Endgames demo   <dir> <max_k>
@@ -120,12 +120,13 @@ Thud_Endgames show   <dir> <side> <piece...>
 ```
 
 - **`test`** (default) — self-checks: perft, index round-trips, un-move
-  soundness/completeness, fast-path vs spec-generator equivalence, and small
-  solver cross-checks. `THUD_FULL=1` adds the slow k=2 cross-checks.
+  soundness/completeness, fast-path vs spec-generator equivalence, then
+  solver anchoring: the k=1 closed form over all positions, the k=1
+  full-vs-folded index comparison, and the **full-sweep verify trio**
+  (Bellman + DTC recurrence + behavioural playout) at k ≤ 2.
+  `THUD_FULL=1` adds a full-index k=2 solve and fold cross-check.
 - **`solve <max_k> <dir>`** — solves k = 0..max_k in order (each table feeds
-  the next) and writes `<dir>/thud_1vK_<k>.tb`. The optional `csr` argument
-  selects the memory-hungry reference solver instead of the retrograde one
-  (only feasible for k ≤ 3; kept as the executable spec).
+  the next) and writes `<dir>/thud_1vK_<k>.tb`.
 - **`verify <dir> <k> [samples]`** — independent verification of a solved
   table; `samples = 0` sweeps every position, default is 5,000,000 random
   ones. Exit code 0/1. See *Verification* below.
@@ -153,7 +154,7 @@ Environment variables:
 | `moves.h/.cpp` | the **spec** move generator (`generate_moves`), quiet un-move generator (`generate_unmoves`), and validated 1-dwarf fast paths used by the solver (`troll_can_capture_1d`, `quiet_moves_1d`, `quiet_unmoves_1d`); perft |
 | `index.h/.cpp` | compile-time geometry and binomial tables; `EndgameIndex` — plain combinatorial rank/unrank of (dwarf square, troll set, side to move), no symmetry |
 | `sym_index.h/.cpp` | `SymIndex` — the D4-folded index the solver runs on (~6.3× smaller), including `rank_all` for twin slots and `sym_transform` |
-| `solver.h` | both solvers: `solve_endgame` (reference: cached CSR successor graph + value iteration) and `solve_endgame_retro` (production: graph-free retrograde, described below) |
+| `solver.h` | `solve_endgame_retro` — the graph-free retrograde solver described below — plus its packed-storage primitives (`Pack2`, `Bit1`, `ValueView`) |
 | `tablebase.h/.cpp` | binary table format (v4: header, packed 2-bit value codes, `uint8 dtc[]`), the `TableFileWriter` mapped-output writer the solver fills in place, the `TableMap` read-only mapping every consumer probes tables through, and the `Tablebase` probe API for arbitrary boards |
 | `main.cpp` | test suite, CLI commands, and the independent verifier |
 
@@ -259,18 +260,24 @@ column), move/un-move enumeration, and adjacency tests are a handful of
 coordinate compares. Geometry and binomial tables are `constexpr`, so the
 accessors compile to inline array loads.
 
-The older `solve_endgame` (build the full CSR successor graph once, then value
-iteration) is kept as the executable specification: it is independent, simple,
-and byte-exact-comparable — but its graph for k = 4 would need ~150 GB, which
-is what motivated the retrograde rewrite (~2.5 GB peak instead).
+(Historical note: an independent reference solver — full CSR successor graph
+plus value iteration — anchored the k ≤ 3 tables byte-exact and has since
+been retired; its graph for k = 4 would have needed ~150 GB, which is what
+motivated the retrograde design at ~2.5 GB peak. Its correctness role is now
+carried by the full-sweep verify trio in the test suite and by `verify`.)
 
 ## Verification
 
-Tables for k ≤ 3 were verified **byte-exact** against the reference solver
-(each format migration is additionally checked content-identical against the
-previously verified tables through an independent decoder).
-For k = 4 no reference solve fits in memory, so `verify` is the trust anchor.
-It deliberately uses only the spec paths (`generate_moves`, board-based
+Tables for k ≤ 3 were originally verified **byte-exact** against an
+independent reference solver (since retired), and each format migration is
+checked content-identical against the previously verified tables through an
+independent decoder — every solver change since is gated on reproducing
+`~/thud_tb` byte-for-byte. The live correctness anchor is the verify trio:
+**Bellman consistency alone cannot certify a table** (draw cycles admit
+consistent phantom fixpoints), but combined with the DTC recurrence and the
+behavioural playout it is grounded in real captures. The test suite runs the
+trio full-sweep at k ≤ 2 on every `test` invocation; `verify` runs it at any
+k. It deliberately uses only the spec paths (`generate_moves`, board-based
 canonical ranking) — none of the solver's fast paths can validate themselves —
 and checks:
 
