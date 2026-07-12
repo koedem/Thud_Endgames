@@ -194,18 +194,6 @@ public:
             w_[i] = 0;
         }
     }
-    // Call f on every set bit in ascending order, clearing as it goes.
-    template <class F> void drain(F&& f) {
-        for (std::uint64_t wi = 0; wi < w_.size(); ++wi) {
-            std::uint64_t w = w_[wi];
-            if (!w) continue;
-            w_[wi] = 0;
-            do {
-                f((wi << 6) + std::uint64_t(std::countr_zero(w)));
-                w &= w - 1;
-            } while (w);
-        }
-    }
 private:
     std::vector<std::uint64_t> w_;
 };
@@ -222,12 +210,17 @@ inline int solver_threads() {
 // Per-thread scratch for the parallel drains: the piece/move buffers the
 // handlers scribble on, plus operation counters (reduced after the join).
 // Cache-line aligned so neighboring threads' buffers don't share lines.
+// Two full buffer sets (trolls/tsq and trolls2/tsq2): the DTC rescan lambdas
+// scan successors in one set and then call settle, which unranks afresh into
+// the other.
 struct alignas(64) SweepScratch {
     std::uint64_t                   twin[2];
     std::array<UnMove, MAX_UNMOVES> unmoves{}, moves_buf{};
     std::array<int, MAX_K>          trolls{}, trolls2{};
-    std::array<Square, MAX_K>       tsq{};
+    std::array<Square, MAX_K>       tsq{}, tsq2{};
     std::uint64_t pops = 0, rescan = 0, rank = 0, upd = 0, mark = 0, raised = 0;
+    std::uint32_t max_layer = 0;
+    bool          any = false; // pushed into nxt (for scans; drains use the local flag)
 };
 
 // Graph-free retrograde solver for class (1 dwarf, k trolls) over the given
@@ -307,10 +300,14 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // order-independent -- but process(scratch, p, any) may touch shared
     // state ONLY through the atomic Pack2/Bit1 ops: 32 codes / 64 bits share
     // a word, so even "owned" writes race with neighbors. `any` must be set
-    // when the handler pushed into nxt. Returns the per-thread scratch for
-    // counter reduction and reports the generation count via gens_out.
+    // when the handler pushed into nxt. gen_end() runs single-threaded at
+    // every generation boundary (including after the last one) -- the DTC
+    // pass publishes its layer merges there. Returns the per-thread scratch
+    // for counter reduction and reports the generation count via gens_out.
+    // (A theorem-guard throw inside a worker terminates the process: louder
+    // than the sequential exception, but still impossible to miss.)
     const int n_threads = solver_threads();
-    auto par_sweep = [&](auto&& process, std::uint64_t& gens_out) {
+    auto par_sweep = [&](auto&& process, std::uint64_t& gens_out, auto&& gen_end) {
         std::vector<SweepScratch> scratch(n_threads);
         if (!nxt_any) return scratch;
         nxt_any = false;
@@ -320,6 +317,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         std::uint64_t              gens = 1;
         bool                       done = false;
         std::barrier bar(n_threads, [&]() noexcept {
+            gen_end();
             if (!more.load(std::memory_order_relaxed)) { done = true; return; }
             more.store(false, std::memory_order_relaxed);
             cur.swap(nxt);
@@ -433,17 +431,13 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     });
     report("pass1", t_phase);
 
-    // Scratch shared by the propagation passes below. Every event goes to
+    // Twin rule for every propagation handler below: every event goes to
     // EVERY slot of a predecessor's class (rank_all): a class whose dwarf sits
     // on a mirror axis occupies two slots, and reverse edges from a child's
     // canonical board can land on either twin -- delivering to just one would
     // starve the other of its supporters' events. Predecessors and successors
-    // are ranked from piece deltas (a quiet move shifts a single piece). The
-    // pop loops own p_trolls/p_tsq; the rescan lambdas own trolls_buf/tsq_buf.
-    std::uint64_t                   twin[2];
-    std::array<UnMove, MAX_UNMOVES> unmoves{}, moves_buf{};
-    std::array<int, MAX_K>          p_trolls{}, trolls_buf{};
-    std::array<Square, MAX_K>       p_tsq{}, tsq_buf{};
+    // are ranked from piece deltas (a quiet move shifts a single piece); all
+    // piece/move buffers live in the per-thread SweepScratch.
 
     // ---- Upward pass: the dwarf-converts region (values ABOVE M) ----
     // Values > M are grounded in dwarf captures (resolve > M) and propagate
@@ -542,7 +536,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                     }
                 }
             }
-        }, up_gens);
+        }, up_gens, []() noexcept {});
         for (const SweepScratch& s : sc) {
             c_up_pops += s.pops; c_up_rescan += s.rescan; c_up_rank += s.rank;
             c_up_max += s.upd; c_up_mark += s.mark; c_up_raised += s.raised;
@@ -659,7 +653,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                     }
                 }
             }
-        }, p2_gens);
+        }, p2_gens, []() noexcept {});
         for (const SweepScratch& s : sc) {
             c_pops += s.pops; c_recompute += s.rescan; c_succ_rank += s.rank;
             c_min_update += s.upd; c_mark += s.mark;
@@ -719,72 +713,74 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         // spread -4k to capture-less troll nodes and the up-pass may have
         // raised a dwarf node above its capture). NEG_INF when no capture.
         // Only init sweep 1 asks, once per decided converter; the same
-        // local tests and prev lookups pass 1 already does.
-        auto imm_cap = [&](std::uint64_t q) -> int {
+        // local tests and prev lookups pass 1 already does. val is FINAL
+        // from here on (no writers), so all its reads below are plain.
+        auto imm_cap = [&](SweepScratch& s, std::uint64_t q) -> int {
             int dwarf_si = 0;
-            const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
-            const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
+            const Side stm = idx.unrank_pieces(q, dwarf_si, s.trolls2.data());
+            const Board  b   = board_from_pieces(dwarf_si, s.trolls2.data(), k);
             const Square dsq = nth_square(dwarf_si);
             if (stm == Side::Troll) {
-                for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
-                return troll_can_capture_1d(b, dsq, tsq_buf.data(), k) ? -4 * k
-                                                                       : NEG_INF;
+                for (int j = 0; j < k; ++j) s.tsq2[j] = nth_square(s.trolls2[j]);
+                return troll_can_capture_1d(b, dsq, s.tsq2.data(), k) ? -4 * k
+                                                                      : NEG_INF;
             }
             int best = NEG_INF;
             const int r = row(dsq), c = col(dsq);
-            std::array<int, MAX_K> rest;
             for (const Dir& d : DIRS) { // hurl targets: the adjacent trolls
                 const int tr = r + d.dr, tcc = c + d.dc;
                 if (!on_board(tr, tcc) || b.at(tr, tcc) != Cell::Troll) continue;
                 const int cap = square_index(sq(tr, tcc));
                 int n = 0;
                 for (int j = 0; j < k; ++j)
-                    if (trolls_buf[j] != cap) rest[n++] = trolls_buf[j];
+                    if (s.trolls2[j] != cap) s.trolls[n++] = s.trolls2[j];
                 best = std::max(best, prev[
-                    prev_idx.rank_pieces(cap, rest.data(), k - 1, Side::Troll)]);
+                    prev_idx.rank_pieces(cap, s.trolls.data(), k - 1, Side::Troll)]);
             }
             return best;
         };
-        auto cap_optimal = [&](std::uint64_t q, int v) {
-            return imm_cap(q) == v;
+        auto cap_optimal = [&](SweepScratch& s, std::uint64_t q, int v) {
+            return imm_cap(s, q) == v;
         };
         // Settle q at layer d and mark its value-preserving quiet-unmove
         // predecessors dirty (every twin slot -- under-delivery starves a
         // slot; a redundant mark is a no-op). The vp filter here is what
         // makes converter settling O(1) at drain time: dirty already implies
-        // a settled vp successor. settle owns p_trolls/p_tsq/unmoves; the
-        // rescan lambdas below own trolls_buf/tsq_buf and have restored them
-        // by the time they call settle.
-        auto settle = [&](std::uint64_t q, std::uint32_t d) {
+        // a settled vp successor. settle unranks into s.trolls/s.tsq; the
+        // rescan lambdas below own s.trolls2/s.tsq2, so nothing is clobbered
+        // when they call settle. dtc[q] and newly_settled stay plain writes:
+        // q's frontier word (and its 64-position block in the init scans)
+        // has exactly one owner, and dtc bytes are distinct locations.
+        auto settle = [&](SweepScratch& s, std::uint64_t q, std::uint32_t d, bool& any) {
             if (d >= std::uint32_t(DTC_INF))
                 throw std::runtime_error("DTC overflow: uint8 storage saturated");
             dtc[q] = static_cast<Dtc>(d);
             newly_settled.set(q);
-            if (d > max_layer) max_layer = d;
-            ++c_dtc_settle;
+            if (d > s.max_layer) s.max_layer = d;
+            ++s.raised; // settles
             const int vq = vget(q);
             int q_dwarf = 0;
-            const Side stm = idx.unrank_pieces(q, q_dwarf, p_trolls.data());
-            const Board  b   = board_from_pieces(q_dwarf, p_trolls.data(), k);
+            const Side stm = idx.unrank_pieces(q, q_dwarf, s.trolls.data());
+            const Board  b   = board_from_pieces(q_dwarf, s.trolls.data(), k);
             const Square dsq = nth_square(q_dwarf);
-            for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
+            for (int j = 0; j < k; ++j) s.tsq[j] = nth_square(s.trolls[j]);
             const Side mover = other(stm);
-            const int nu = quiet_unmoves_1d(b, mover, dsq, p_tsq.data(), k, unmoves.data());
+            const int nu = quiet_unmoves_1d(b, mover, dsq, s.tsq.data(), k, s.unmoves.data());
             for (int u = 0; u < nu; ++u) {
                 int nq;
                 if (mover == Side::Dwarf) { // only the dwarf differs from q
-                    nq = idx.rank_all(square_index(unmoves[u].from),
-                                      p_trolls.data(), k, Side::Dwarf, twin);
+                    nq = idx.rank_all(square_index(s.unmoves[u].from),
+                                      s.trolls.data(), k, Side::Dwarf, s.twin);
                 } else {
-                    const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
-                    for (int j = 0; j < k; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
-                    nq = idx.rank_all(q_dwarf, p_trolls.data(), k, Side::Troll, twin);
-                    for (int j = 0; j < k; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
+                    const int fr = square_index(s.unmoves[u].from), to = square_index(s.unmoves[u].to);
+                    for (int j = 0; j < k; ++j) if (s.trolls[j] == to) { s.trolls[j] = fr; break; }
+                    nq = idx.rank_all(q_dwarf, s.trolls.data(), k, Side::Troll, s.twin);
+                    for (int j = 0; j < k; ++j) if (s.trolls[j] == fr) { s.trolls[j] = to; break; }
                 }
                 for (int i = 0; i < nq; ++i) {
-                    const std::uint64_t r = twin[i];
-                    if (vget(r) != vq) continue; // edge not value-preserving
-                    push(r);
+                    const std::uint64_t r = s.twin[i];
+                    if (vget(r) != vq) continue;    // edge not value-preserving
+                    if (nxt.set_atomic(r)) any = true;
                 }
             }
         };
@@ -800,25 +796,25 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         // while a troll defender sits above M), so that case is a theorem
         // guard, like venc -- and the settle path always completes the scan,
         // where any_vp is exact.
-        auto rescan_defender = [&](std::uint64_t q, std::uint32_t d) {
-            ++c_dtc_rescan;
+        auto rescan_defender = [&](SweepScratch& s, std::uint64_t q, std::uint32_t d, bool& any) {
+            ++s.rescan;
             const int v = vget(q);
             int dwarf_si = 0;
-            const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
-            const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
+            const Side stm = idx.unrank_pieces(q, dwarf_si, s.trolls2.data());
+            const Board  b   = board_from_pieces(dwarf_si, s.trolls2.data(), k);
             const Square dsq = nth_square(dwarf_si);
-            for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
+            for (int j = 0; j < k; ++j) s.tsq2[j] = nth_square(s.trolls2[j]);
             bool any_vp = false;
-            const int nm = quiet_moves_1d(b, stm, dsq, tsq_buf.data(), k, moves_buf.data());
+            const int nm = quiet_moves_1d(b, stm, dsq, s.tsq2.data(), k, s.moves_buf.data());
             for (int u = 0; u < nm; ++u) {
                 std::uint64_t c;
                 if (stm == Side::Dwarf)
-                    c = idx.rank_pieces(square_index(moves_buf[u].to), trolls_buf.data(), k, Side::Troll);
+                    c = idx.rank_pieces(square_index(s.moves_buf[u].to), s.trolls2.data(), k, Side::Troll);
                 else {
-                    const int fr = square_index(moves_buf[u].from), to = square_index(moves_buf[u].to);
-                    for (int j = 0; j < k; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
-                    c = idx.rank_pieces(dwarf_si, trolls_buf.data(), k, Side::Dwarf);
-                    for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
+                    const int fr = square_index(s.moves_buf[u].from), to = square_index(s.moves_buf[u].to);
+                    for (int j = 0; j < k; ++j) if (s.trolls2[j] == fr) { s.trolls2[j] = to; break; }
+                    c = idx.rank_pieces(dwarf_si, s.trolls2.data(), k, Side::Dwarf);
+                    for (int j = 0; j < k; ++j) if (s.trolls2[j] == to) { s.trolls2[j] = fr; break; }
                 }
                 if (vget(c) != v) continue; // not value-preserving
                 any_vp = true;
@@ -826,32 +822,32 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
             }
             if (!any_vp)
                 throw std::runtime_error("defender with no value-preserving successor");
-            settle(q, d);
+            settle(s, q, d, any);
         };
 
         // Init scan for a converter without an immediate capture: it settles
         // at layer 2 iff some value-preserving successor is a seed (seeds are
         // the global minimum, so the first one found is the min).
-        auto scan_converter = [&](std::uint64_t q) {
+        auto scan_converter = [&](SweepScratch& s, std::uint64_t q, bool& any) {
             const int v = vget(q);
             int dwarf_si = 0;
-            const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
-            const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
+            const Side stm = idx.unrank_pieces(q, dwarf_si, s.trolls2.data());
+            const Board  b   = board_from_pieces(dwarf_si, s.trolls2.data(), k);
             const Square dsq = nth_square(dwarf_si);
-            for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
-            const int nm = quiet_moves_1d(b, stm, dsq, tsq_buf.data(), k, moves_buf.data());
+            for (int j = 0; j < k; ++j) s.tsq2[j] = nth_square(s.trolls2[j]);
+            const int nm = quiet_moves_1d(b, stm, dsq, s.tsq2.data(), k, s.moves_buf.data());
             for (int u = 0; u < nm; ++u) {
                 std::uint64_t c;
                 if (stm == Side::Dwarf)
-                    c = idx.rank_pieces(square_index(moves_buf[u].to), trolls_buf.data(), k, Side::Troll);
+                    c = idx.rank_pieces(square_index(s.moves_buf[u].to), s.trolls2.data(), k, Side::Troll);
                 else {
-                    const int fr = square_index(moves_buf[u].from), to = square_index(moves_buf[u].to);
-                    for (int j = 0; j < k; ++j) if (trolls_buf[j] == fr) { trolls_buf[j] = to; break; }
-                    c = idx.rank_pieces(dwarf_si, trolls_buf.data(), k, Side::Dwarf);
-                    for (int j = 0; j < k; ++j) if (trolls_buf[j] == to) { trolls_buf[j] = fr; break; }
+                    const int fr = square_index(s.moves_buf[u].from), to = square_index(s.moves_buf[u].to);
+                    for (int j = 0; j < k; ++j) if (s.trolls2[j] == fr) { s.trolls2[j] = to; break; }
+                    c = idx.rank_pieces(dwarf_si, s.trolls2.data(), k, Side::Dwarf);
+                    for (int j = 0; j < k; ++j) if (s.trolls2[j] == to) { s.trolls2[j] = fr; break; }
                 }
                 if (vget(c) != v) continue; // not value-preserving
-                if (bcast.get(c)) { settle(q, 2); return; }
+                if (bcast.get(c)) { settle(s, q, 2, any); return; }
             }
         };
 
@@ -859,35 +855,44 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         // by definition (1 is the global minimum). Published WITHOUT
         // queueing: broadcasting millions of seeds would rank every
         // predecessor only for the init scans below to re-derive the same
-        // information from the published bits.
+        // information from the published bits. PARALLEL scan: dtc[p] and
+        // bcast bits are own-position writes in aligned blocks.
         t_phase = now();
         // The frontiers are empty here: a finished sweep drains every generation.
-        for (std::uint64_t p = 0; p < S; ++p) {
+        par_scan(S, [&](SweepScratch& s, std::uint64_t p) {
             const int v = vget(p);
-            if (v == M) continue; // drawn shuffle: stays DTC_INF
-            if (is_converter(p, v) && cap_optimal(p, v)) {
+            if (v == M) return; // drawn shuffle: stays DTC_INF
+            if (is_converter(p, v) && cap_optimal(s, p, v)) {
                 dtc[p] = 1;
                 bcast.set(p);
             }
-        }
+        });
         // dtc-init, sweep 2: one consistent scan of the rest of the decided
         // region against the published seeds. Converters settle at layer 2
         // when a seed supports them; a defender settles at layer 2 when
         // EVERY vp successor is a seed, and otherwise stores nothing -- its
         // next look happens when a further successor settles and marks it
         // dirty. The rescans here correctly see only seeds as published:
-        // sweep-2 settles sit in newly_settled until the merge below. The
-        // layer-2 settles mark their predecessors dirty, so the BFS below
-        // starts with the layer-3 candidates.
-        for (std::uint64_t p = 0; p < S; ++p) {
-            const int v = vget(p);
-            if (v == M) continue;
-            if (is_converter(p, v)) {
-                // Sweep 1 published exactly the cap-optimal converters, so
-                // seed-ness is read back from bcast -- no second recompute.
-                if (!bcast.get(p)) scan_converter(p);
-            } else {
-                rescan_defender(p, 2);
+        // sweep-2 settles sit in newly_settled until the merge below (bcast
+        // is read-only during the scan, so the parallel blocks stay
+        // consistent). The layer-2 settles mark their predecessors dirty, so
+        // the BFS below starts with the layer-3 candidates.
+        {
+            auto sc = par_scan(S, [&](SweepScratch& s, std::uint64_t p) {
+                const int v = vget(p);
+                if (v == M) return;
+                if (is_converter(p, v)) {
+                    // Sweep 1 published exactly the cap-optimal converters, so
+                    // seed-ness is read back from bcast -- no second recompute.
+                    if (!bcast.get(p)) scan_converter(s, p, s.any);
+                } else {
+                    rescan_defender(s, p, 2, s.any);
+                }
+            });
+            for (const SweepScratch& s : sc) {
+                c_dtc_settle += s.raised; c_dtc_rescan += s.rescan;
+                max_layer = std::max(max_layer, s.max_layer);
+                if (s.any) nxt_any = true;
             }
         }
         newly_settled.merge_into(bcast); // publish layer 2
@@ -897,20 +902,27 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         // holds the candidates for layer g (preds of layer g-1 settles), so
         // gen counts up from 2 and the loop runs one trailing iteration past
         // the max layer (its settles mark preds that all turn out settled).
+        // PARALLEL drain; the layer merge is the gen_end hook, so rescans
+        // within a generation see exactly the previous layers -- the BFS
+        // layering (and therefore every settle) stays exact.
         t_phase = now();
-        std::uint32_t gen = 2; // layers 1 and 2 are published by the init sweeps
-        while (nxt_any) {
-            ++gen;
-            nxt_any = false;
-            cur.swap(nxt);
-            cur.drain([&](std::uint64_t q) {
+        std::uint32_t gen = 3; // first drained generation holds layer-3 candidates
+        std::uint64_t dtc_gens = 0;
+        {
+            auto sc = par_sweep([&](SweepScratch& s, std::uint64_t q, bool& any) {
                 if (bcast.get(q)) return; // settled and published: stale mark
                 if (is_converter(q, vget(q)))
-                    settle(q, gen); // first dirty generation == min + 1 == final
+                    settle(s, q, gen, any); // first dirty generation == min + 1 == final
                 else
-                    rescan_defender(q, gen);
+                    rescan_defender(s, q, gen, any);
+            }, dtc_gens, [&]() noexcept {
+                newly_settled.merge_into(bcast); // publish this layer's settles
+                ++gen;
             });
-            newly_settled.merge_into(bcast); // publish this layer's settles
+            for (const SweepScratch& s : sc) {
+                c_dtc_settle += s.raised; c_dtc_rescan += s.rescan;
+                max_layer = std::max(max_layer, s.max_layer);
+            }
         }
         report("dtc-prop", t_phase);
     } // DTC scratch (bcast + newly_settled) freed here
