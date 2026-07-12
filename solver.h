@@ -439,8 +439,6 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     std::array<UnMove, MAX_UNMOVES> unmoves{}, moves_buf{};
     std::array<int, MAX_K>          p_trolls{}, trolls_buf{};
     std::array<Square, MAX_K>       p_tsq{}, tsq_buf{};
-    std::array<std::uint64_t, 64>   at_max{};   // >= max quiet mobility per side
-    constexpr std::uint8_t NSUP_UNKNOWN = 0xFF; // counts are created lazily
 
     // ---- Upward pass: the dwarf-converts region (values ABOVE M) ----
     // Values > M are grounded in dwarf captures (resolve > M) and propagate
@@ -545,65 +543,27 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
 
     // Operation counters (gated by THUD_TIMING) to locate the hotspot.
     std::uint64_t c_pops = 0, c_recompute = 0, c_succ_rank = 0, c_min_update = 0,
-                  c_decr = 0;
-
-    // Counting method: for each dwarf (maximizing) node q, nsupport[q] holds the
-    // number of DISTINCT quiet-successor codes currently at value[q]. When a
-    // successor drops off the max that costs O(1) (a decrement) instead of a
-    // rescan; only when the count reaches 0 -- and resolve[] does not hold the
-    // value -- must q actually be rescanned. Counts are created lazily, on the
-    // first supporter drop (NSUP_UNKNOWN until then). Distinct codes, not moves:
-    // symmetry folding can map several children of one canonical board to one
-    // code, which pops (and thus decrements) only once.
-    std::vector<std::uint8_t> nsupport(half, NSUP_UNKNOWN);
+                  c_mark = 0;
 
     // lastv[c - half]: the value of troll-to-move node c as of its last pop,
-    // i.e. the value its predecessors have last been told about. Dwarf rescans
-    // read lastv (not value[]) so counts stay consistent with the pop-time
-    // decrements: every lastv drop is broadcast with its old value in hand.
-    // Pending queue entries close any lastv/value gap when they pop.
+    // i.e. the value its predecessors have last been told about. Dirty
+    // rescans read lastv (not value[]), so a dwarf node's value never falls
+    // below any child's published value -- which makes the mark filter
+    // (old == vget(q), "p sat on q's max") exact, never lossy.
     Pack2 lastv(half, venc(M));
-
-    // Rescan a dwarf (maximizing) node: value = max(resolve, quiet successors),
-    // counting the distinct successor codes at that max.
-    auto rescan_dwarf = [&](std::uint64_t q) {
-        ++c_recompute;
-        int dwarf_si = 0;
-        idx.unrank_pieces(q, dwarf_si, trolls_buf.data()); // q < half: dwarf to move
-        const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
-        const Square dsq = nth_square(dwarf_si);
-        int best = NEG_INF, n_at = 0;
-        const int r = row(dsq), cl = col(dsq);
-        for (const Dir& d : DIRS) { // quiet children: the dwarf's slides
-            int rr = r + d.dr, cc = cl + d.dc;
-            while (on_board(rr, cc) && b.at(rr, cc) == Cell::Empty) {
-                ++c_succ_rank;
-                const std::uint64_t c = idx.rank_pieces(
-                    square_index(sq(rr, cc)), trolls_buf.data(), k, Side::Troll);
-                const int v = vdec(lastv.get(c - half));
-                if (v > best) { best = v; n_at = 1; at_max[0] = c; }
-                else if (v == best) {
-                    bool seen = false;
-                    for (int j = 0; j < n_at; ++j) if (at_max[j] == c) { seen = true; break; }
-                    if (!seen) at_max[n_at++] = c;
-                }
-                rr += d.dr;
-                cc += d.dc;
-            }
-        }
-        if (has_cap(q) && rget(q) > best) { best = rget(q); n_at = 0; }
-        if (best == NEG_INF) best = M; // no moves at all
-        nsupport[q] = static_cast<std::uint8_t>(n_at);
-        if (best != vget(q)) { vset(q, best); push(q); }
-    };
 
     // Pass 2 (downward): values here are monotonically non-increasing from M.
     // A troll (minimizing) predecessor needs no recompute: its new value is
     // min(old, value[p]). A dwarf (maximizing) predecessor is only affected
-    // when the successor drops off its max (old == value[q]), and even then a
-    // decrement usually suffices; rescans happen only on support depletion.
-    // Upward-final nodes (value > M) are naturally inert here: their children
-    // never drop, and downward events carry old <= M which cannot match them.
+    // when the successor drops off its max (old == value[q]); it is then
+    // marked DIRTY in the next frontier and re-derives its max from the
+    // published values when drained (EXPERIMENT: this replaces the counting
+    // method -- unlike the up-pass/DTC cascades, the changing region here is
+    // ~the whole decided table, so the rescan volume is the open question
+    // this branch measures). Dwarf nodes enter the frontier only as dirty
+    // candidates; troll nodes only when their value dropped. Upward-final
+    // nodes (value > M) are naturally inert: their children never drop, and
+    // downward events carry old <= M which cannot match them.
     t_phase = now();
     for (std::uint64_t p = half; p < S; ++p) // seeds: troll capture nodes (-4k)
         if (has_cap(p)) push(p);
@@ -615,8 +575,26 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         const Square dsq = nth_square(p_dwarf);
         for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
         const int tc = k;
-        if (stm == Side::Dwarf) { // troll moved: predecessors are troll (min) nodes
-            const int vp = vget(p);
+        if (stm == Side::Dwarf) { // dwarf node marked dirty: rescan its max
+            ++c_recompute;
+            int best = NEG_INF;
+            const int r = row(dsq), cl = col(dsq);
+            for (const Dir& d : DIRS) { // quiet children: the dwarf's slides
+                int rr = r + d.dr, cc = cl + d.dc;
+                while (on_board(rr, cc) && b.at(rr, cc) == Cell::Empty) {
+                    ++c_succ_rank;
+                    const std::uint64_t c = idx.rank_pieces(
+                        square_index(sq(rr, cc)), p_trolls.data(), tc, Side::Troll);
+                    best = std::max(best, vdec(lastv.get(c - half)));
+                    rr += d.dr;
+                    cc += d.dc;
+                }
+            }
+            if (has_cap(p)) best = std::max(best, rget(p));
+            if (best == NEG_INF) best = M; // no moves at all
+            if (best == vget(p)) return;   // max unchanged (spurious mark)
+            vset(p, best);
+            // Broadcast the drop to troll (min) preds: O(1) min-rule.
             const int nu = quiet_unmoves_1d(b, Side::Troll, dsq, p_tsq.data(), tc, unmoves.data());
             for (int u = 0; u < nu; ++u) {
                 const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
@@ -626,10 +604,10 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                 for (int i = 0; i < nq; ++i) {
                     const std::uint64_t q = twin[i];
                     ++c_min_update;
-                    if (vp < vget(q)) { vset(q, vp); push(q); }
+                    if (best < vget(q)) { vset(q, best); push(q); }
                 }
             }
-        } else { // dwarf moved: publish to lastv, notify dwarf (max) preds
+        } else { // troll node dropped: publish to lastv, mark dwarf (max) preds
             const int old = vdec(lastv.get(p - half));
             if (old == vget(p)) return; // re-swept: already broadcast
             lastv.set(p - half, val.get(p));
@@ -640,15 +618,8 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                 for (int i = 0; i < nq; ++i) {
                     const std::uint64_t q = twin[i];
                     if (vget(q) != old) continue; // p was not a top supporter
-                    const std::uint8_t c = nsupport[q];
-                    if (c == NSUP_UNKNOWN) { rescan_dwarf(q); continue; } // lazy init
-                    if (c == 0) continue; // depleted before; resolve[] holds the value
-                    nsupport[q] = c - 1;
-                    ++c_decr;
-                    if (c == 1) { // support depleted: value drops, unless resolve holds it
-                        if (has_cap(q) && rget(q) == vget(q)) continue;
-                        rescan_dwarf(q);
-                    }
+                    push(q);                      // dirty: rescan next generation
+                    ++c_mark;
                 }
             }
         }
@@ -657,10 +628,10 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     report("pass2", t_phase);
     if (timing)
         std::fprintf(stderr,
-                     "  [retro k=%d] pass2 ops: pops=%llu recompute=%llu succ_rank=%llu min_upd=%llu decr=%llu\n",
+                     "  [retro k=%d] pass2 ops: pops=%llu recompute=%llu succ_rank=%llu min_upd=%llu mark=%llu\n",
                      k, (unsigned long long)c_pops, (unsigned long long)c_recompute,
                      (unsigned long long)c_succ_rank, (unsigned long long)c_min_update,
-                     (unsigned long long)c_decr);
+                     (unsigned long long)c_mark);
 
     // ---- DTC: distance to the next capture along optimal lines ----
     // Under generation order this pass is exact BFS layering: every finite
@@ -686,7 +657,6 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
 
     // Free the value-pass scratch before allocating the DTC-pass scratch.
     lastv.free();
-    nsupport.clear(); nsupport.shrink_to_fit();
 
     std::uint64_t c_dtc_settle = 0, c_dtc_rescan = 0;
     std::uint32_t max_layer = 1; // seeds are layer 1
