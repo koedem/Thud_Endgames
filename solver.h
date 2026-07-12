@@ -140,6 +140,13 @@ public:
     void set(std::uint64_t i)       { w_[i >> 6] |=  (1ULL << (i & 63)); }
     void reset_all() { std::fill(w_.begin(), w_.end(), 0); }
     void swap(Bit1& o) { w_.swap(o.w_); }
+    // OR every set bit into dst and clear this set (publish-and-reset).
+    void merge_into(Bit1& dst) {
+        for (std::uint64_t i = 0; i < w_.size(); ++i) {
+            dst.w_[i] |= w_[i];
+            w_[i] = 0;
+        }
+    }
     // Call f on every set bit in ascending order, clearing as it goes.
     template <class F> void drain(F&& f) {
         for (std::uint64_t wi = 0; wi < w_.size(); ++wi) {
@@ -673,13 +680,19 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // ---- DTC: distance to the next capture along optimal lines ----
     // Under generation order this pass is exact BFS layering: every finite
     // DTC derives from the immediate-capture seeds (layer 1) by +1 steps, so
-    // the frontier drained on iteration g holds exactly the nodes of DTC g.
-    // A converter (minimizing) is settled by the FIRST broadcast it hears --
-    // events arrive in layer order, so first heard == min == final. A
-    // defender (maximizing) settles one layer after the LAST of its
-    // value-preserving successors, tracked by a countdown of the ones still
-    // unsettled. Every slot is therefore written EXACTLY ONCE and never read
-    // back, which is what lets dtc[] leave the heap entirely (see dtc_ext).
+    // a node settles in the generation matching its DTC. When a node settles
+    // it marks its value-preserving predecessors DIRTY in the next frontier;
+    // a drained dirty node re-derives its state from ground truth instead of
+    // from per-node counters. A converter (minimizing) settles immediately --
+    // dirty means "some vp successor settled last layer", and the first time
+    // that happens is the min. A defender (maximizing) settles one layer
+    // after the LAST of its vp successors: its rescan walks the children and
+    // early-exits on the first unpublished one (it will be re-marked dirty
+    // when that child settles). No countdown state survives between
+    // generations, which drops the 1-byte-per-position ndsup array; twin
+    // over-delivery is harmless by construction (a redundant dirty bit is a
+    // no-op). Every slot is still written EXACTLY ONCE and never read back,
+    // which is what lets dtc[] leave the heap entirely (see dtc_ext).
     Dtc* dtc = dtc_ext;
     if (!dtc) {
         out.dtc.assign(S, DTC_INF);
@@ -690,23 +703,17 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     lastv.free();
     nsupport.clear(); nsupport.shrink_to_fit();
 
-    std::uint64_t c_dtc_settle = 0, c_dtc_recount = 0, c_dtc_decr = 0;
-    std::uint32_t gen = 1; // layer already published; seeds are layer 1
+    std::uint64_t c_dtc_settle = 0, c_dtc_rescan = 0;
+    std::uint32_t max_layer = 1; // seeds are layer 1
     {
-        // bcast: the node's settlement is visible to recounts. Set when the
-        // node is DRAINED (its events are on the wire), not when it settles:
-        // a node settled earlier in the same generation has not broadcast
-        // yet, and counting it settled would cut a defender one layer short.
-        // Seeds are the exception -- they never queue (their events are the
-        // init scans below), so they are published here directly.
-        Bit1 bcast(S);
-        // ndsup[q]: for defenders, the countdown of UNSETTLED distinct
-        // value-preserving successor codes (exact at init; twin over-delivery
-        // and duplicate reverse edges can over-decrement, so depletion
-        // triggers a recount instead of being trusted). 0 doubles as the
-        // "settled" mark for both roles; converters start at the 0xFF
-        // placeholder and never count.
-        std::vector<std::uint8_t> ndsup(S, 0xFF);
+        // bcast: the node's settlement is visible to rescans. Settles land in
+        // newly_settled first and merge into bcast only at GENERATION END: a
+        // node settled earlier in the same generation has not broadcast yet,
+        // and counting it settled would cut a defender one layer short. bcast
+        // also doubles as the "already settled" guard on dirty nodes. Seeds
+        // are the exception -- they never queue (their events are the init
+        // scans below), so they are published into bcast directly.
+        Bit1 bcast(S), newly_settled(S);
 
         auto is_converter = [&](std::uint64_t q, int v) {
             return (q < half) ? !(v < M) : (v < M);
@@ -714,34 +721,67 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         auto cap_optimal = [&](std::uint64_t q, int v) {
             return has_cap(q) && rget(q) == v;
         };
+        // Settle q at layer d and mark its value-preserving quiet-unmove
+        // predecessors dirty (every twin slot -- under-delivery starves a
+        // slot; a redundant mark is a no-op). The vp filter here is what
+        // makes converter settling O(1) at drain time: dirty already implies
+        // a settled vp successor. settle owns p_trolls/p_tsq/unmoves; the
+        // rescan lambdas below own trolls_buf/tsq_buf and have restored them
+        // by the time they call settle.
         auto settle = [&](std::uint64_t q, std::uint32_t d) {
             if (d >= std::uint32_t(DTC_INF))
                 throw std::runtime_error("DTC overflow: uint8 storage saturated");
-            dtc[q]   = static_cast<Dtc>(d);
-            ndsup[q] = 0;
-            push(q);
+            dtc[q] = static_cast<Dtc>(d);
+            newly_settled.set(q);
+            if (d > max_layer) max_layer = d;
             ++c_dtc_settle;
+            const int vq = vget(q);
+            int q_dwarf = 0;
+            const Side stm = idx.unrank_pieces(q, q_dwarf, p_trolls.data());
+            const Board  b   = board_from_pieces(q_dwarf, p_trolls.data(), k);
+            const Square dsq = nth_square(q_dwarf);
+            for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
+            const Side mover = other(stm);
+            const int nu = quiet_unmoves_1d(b, mover, dsq, p_tsq.data(), k, unmoves.data());
+            for (int u = 0; u < nu; ++u) {
+                int nq;
+                if (mover == Side::Dwarf) { // only the dwarf differs from q
+                    nq = idx.rank_all(square_index(unmoves[u].from),
+                                      p_trolls.data(), k, Side::Dwarf, twin);
+                } else {
+                    const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
+                    for (int j = 0; j < k; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
+                    nq = idx.rank_all(q_dwarf, p_trolls.data(), k, Side::Troll, twin);
+                    for (int j = 0; j < k; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
+                }
+                for (int i = 0; i < nq; ++i) {
+                    const std::uint64_t r = twin[i];
+                    if (vget(r) != vq) continue; // edge not value-preserving
+                    push(r);
+                }
+            }
         };
 
-        // (Re)count q's unsettled value-preserving successors -- distinct
-        // codes, because symmetry folding can map several moves to one code,
-        // which settles (and so decrements) only once. Depletion means the
-        // last one settled in the layer being broadcast: q settles one layer
-        // above it. A decided defender with NO value-preserving successor
-        // cannot exist in this family (a defender's captures never yield its
-        // own value: dwarf hurls beat M while a dwarf defender sits at -4k,
-        // and a troll capture is -4k while a troll defender sits above M), so
-        // that case is a theorem guard, like venc.
-        auto recount_defender = [&](std::uint64_t q, std::uint32_t d_settle) {
-            ++c_dtc_recount;
+        // Ground-truth rescan of a dirty defender: settle at layer d iff
+        // EVERY value-preserving successor has published its settlement.
+        // Boolean, so no distinct-code dedup (that existed only because
+        // counting needs exact arithmetic). The early exit skips the guard
+        // legitimately: it doesn't settle. A decided defender with NO
+        // value-preserving successor cannot exist in this family (a
+        // defender's captures never yield its own value: dwarf hurls beat M
+        // while a dwarf defender sits at -4k, and a troll capture is -4k
+        // while a troll defender sits above M), so that case is a theorem
+        // guard, like venc -- and the settle path always completes the scan,
+        // where any_vp is exact.
+        auto rescan_defender = [&](std::uint64_t q, std::uint32_t d) {
+            ++c_dtc_rescan;
             const int v = vget(q);
             int dwarf_si = 0;
             const Side stm = idx.unrank_pieces(q, dwarf_si, trolls_buf.data());
             const Board  b   = board_from_pieces(dwarf_si, trolls_buf.data(), k);
             const Square dsq = nth_square(dwarf_si);
             for (int j = 0; j < k; ++j) tsq_buf[j] = nth_square(trolls_buf[j]);
-            int  n_unset = 0;
-            bool any_vp  = false;
+            bool any_vp = false;
             const int nm = quiet_moves_1d(b, stm, dsq, tsq_buf.data(), k, moves_buf.data());
             for (int u = 0; u < nm; ++u) {
                 std::uint64_t c;
@@ -755,15 +795,11 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                 }
                 if (vget(c) != v) continue; // not value-preserving
                 any_vp = true;
-                if (bcast.get(c)) continue; // settled and published
-                bool seen = false;
-                for (int j = 0; j < n_unset; ++j) if (at_max[j] == c) { seen = true; break; }
-                if (!seen) at_max[n_unset++] = c;
+                if (!bcast.get(c)) return;  // re-marked dirty when c settles
             }
             if (!any_vp)
                 throw std::runtime_error("defender with no value-preserving successor");
-            if (n_unset == 0) settle(q, d_settle);
-            else              ndsup[q] = static_cast<std::uint8_t>(n_unset);
+            settle(q, d);
         };
 
         // Init scan for a converter without an immediate capture: it settles
@@ -803,76 +839,57 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
             const int v = vget(p);
             if (v == M) continue; // drawn shuffle: stays DTC_INF
             if (is_converter(p, v) && cap_optimal(p, v)) {
-                dtc[p]   = 1;
-                ndsup[p] = 0;
+                dtc[p] = 1;
                 bcast.set(p);
             }
         }
         // dtc-init, sweep 2: one consistent scan of the rest of the decided
         // region against the published seeds. Converters settle at layer 2
-        // when a seed supports them; defenders initialize their countdown
-        // (and settle at layer 2 when every successor is a seed). Only
-        // layer-2 settles are queued, so the BFS below starts at generation 2.
+        // when a seed supports them; a defender settles at layer 2 when
+        // EVERY vp successor is a seed, and otherwise stores nothing -- its
+        // next look happens when a further successor settles and marks it
+        // dirty. The rescans here correctly see only seeds as published:
+        // sweep-2 settles sit in newly_settled until the merge below. The
+        // layer-2 settles mark their predecessors dirty, so the BFS below
+        // starts with the layer-3 candidates.
         for (std::uint64_t p = 0; p < S; ++p) {
             const int v = vget(p);
             if (v == M) continue;
             if (is_converter(p, v)) {
                 if (!cap_optimal(p, v)) scan_converter(p);
             } else {
-                recount_defender(p, 2);
+                rescan_defender(p, 2);
             }
         }
+        newly_settled.merge_into(bcast); // publish layer 2
         report("dtc-init", t_phase);
 
+        // BFS over dirty candidates: the frontier drained on iteration g
+        // holds the candidates for layer g (preds of layer g-1 settles), so
+        // gen counts up from 2 and the loop runs one trailing iteration past
+        // the max layer (its settles mark preds that all turn out settled).
         t_phase = now();
+        std::uint32_t gen = 2; // layers 1 and 2 are published by the init sweeps
         while (nxt_any) {
-            ++gen; // the frontier being drained settled at DTC == gen
+            ++gen;
             nxt_any = false;
             cur.swap(nxt);
-            cur.drain([&](std::uint64_t p) {
-                bcast.set(p);
-                int p_dwarf = 0;
-                const Side stm = idx.unrank_pieces(p, p_dwarf, p_trolls.data());
-                const Board  b   = board_from_pieces(p_dwarf, p_trolls.data(), k);
-                const Square dsq = nth_square(p_dwarf);
-                for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
-                const Side mover = other(stm);
-                const int  vp    = vget(p);
-                const int  tc    = k;
-                const int nu = quiet_unmoves_1d(b, mover, dsq, p_tsq.data(), tc, unmoves.data());
-                for (int u = 0; u < nu; ++u) {
-                    int nq;
-                    if (mover == Side::Dwarf) { // only the dwarf differs from p
-                        nq = idx.rank_all(square_index(unmoves[u].from),
-                                          p_trolls.data(), tc, Side::Dwarf, twin);
-                    } else {
-                        const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
-                        for (int j = 0; j < tc; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
-                        nq = idx.rank_all(p_dwarf, p_trolls.data(), tc, Side::Troll, twin);
-                        for (int j = 0; j < tc; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
-                    }
-                    for (int i = 0; i < nq; ++i) {
-                        const std::uint64_t q = twin[i];
-                        if (vget(q) != vp) continue; // edge not value-preserving
-                        if (is_converter(q, vp)) {   // first heard == min == final
-                            if (ndsup[q] != 0) settle(q, gen + 1);
-                        } else {
-                            const std::uint8_t c = ndsup[q];
-                            if (c == 0) continue;    // already settled
-                            if (c > 1) { ndsup[q] = c - 1; ++c_dtc_decr; continue; }
-                            recount_defender(q, gen + 1); // depleted: confirm, then settle
-                        }
-                    }
-                }
+            cur.drain([&](std::uint64_t q) {
+                if (bcast.get(q)) return; // settled and published: stale mark
+                if (is_converter(q, vget(q)))
+                    settle(q, gen); // first dirty generation == min + 1 == final
+                else
+                    rescan_defender(q, gen);
             });
+            newly_settled.merge_into(bcast); // publish this layer's settles
         }
         report("dtc-prop", t_phase);
-    } // DTC scratch (bcast + ndsup) freed here
+    } // DTC scratch (bcast + newly_settled) freed here
     if (timing)
         std::fprintf(stderr,
-                     "  [retro k=%d] dtc ops: settles=%llu recounts=%llu decr=%llu layers=%u\n",
-                     k, (unsigned long long)c_dtc_settle, (unsigned long long)c_dtc_recount,
-                     (unsigned long long)c_dtc_decr, gen);
+                     "  [retro k=%d] dtc ops: settles=%llu rescans=%llu layers=%u\n",
+                     k, (unsigned long long)c_dtc_settle, (unsigned long long)c_dtc_rescan,
+                     max_layer);
 
     // Hand the values over. With external (mapped v4) storage the working
     // array IS the output representation: one sequential word copy, no

@@ -59,12 +59,12 @@ Folded class sizes and single-threaded solve cost (24-thread desktop,
 | 0 | 52 | — | — | 92 B |
 | 1 | 8,476 | 6 ms | — | 11 KB |
 | 2 | 686,556 | 0.34 s | ~7 MB | 0.9 MB |
-| 3 | 36,845,172 | 25 s | 0.12 GB | 46 MB |
-| 4 | 1,473,806,880 | 23 min | 4.0 GB | 1.85 GB |
+| 3 | 36,845,172 | 24 s | 0.09 GB | 46 MB |
+| 4 | 1,473,806,880 | 24 min | 3.4 GB | 1.85 GB |
 
 (Peak RSS includes the resident pages of the memory-mapped output file, which
 are evictable page cache rather than anonymous RAM — the hard anonymous
-footprint at k = 4 is ~2.8 GB.)
+footprint at k = 4 is ~2.0 GB, the pass-2 plateau of 11 bits/position.)
 
 Findings so far:
 
@@ -182,28 +182,37 @@ The solve then runs in phases:
    below-M values are binary (−4k or not), every node changes value at most
    once.
 4. **DTC pass** — a second retrograde over value-preserving edges only, and
-   under generation order it is an exact **BFS layering**: the frontier
-   drained on iteration g holds precisely the nodes of DTC g, so the
-   generation counter *is* the DTC. Converters (who minimize) are settled by
-   the first broadcast they hear — events arrive in layer order, so first
-   heard = min = final. Defenders (who maximize) settle one layer after the
-   last of their value-preserving successors, tracked by a countdown of the
-   ones still unsettled (twin over-delivery can over-decrement, so depletion
-   triggers a recount against a "published" bitmap rather than being
-   trusted). DTC-1 nodes are globally minimal, so they are published as final
-   at init without ever entering a frontier. Every slot is written exactly
-   once and never read back — which is why `dtc[]` does not live in RAM at
-   all: the solver writes it straight into the memory-mapped output file,
-   whose dirty pages are evictable page cache.
+   under generation order it is an exact **BFS layering**: a node settles in
+   the generation matching its DTC. A settling node marks its
+   value-preserving predecessors *dirty* in the next frontier; a drained
+   dirty node re-derives its state by rescanning ground truth, so no
+   per-node counters survive between generations. Converters (who minimize)
+   settle immediately — "dirty" means some successor settled in the previous
+   layer, and the first time that happens is the min. Defenders (who
+   maximize) settle one layer after the last of their value-preserving
+   successors: their rescan walks the children and early-exits on the first
+   unpublished one (harmless — that child's own settlement re-marks the
+   defender dirty). Settlements publish into the "broadcast" bitmap only at
+   generation end: a defender must not see a same-generation settle, or it
+   would land one layer short. DTC-1 nodes are globally minimal, so they are
+   published as final at init without ever entering a frontier. Every slot
+   is written exactly once and never read back — which is why `dtc[]` does
+   not live in RAM at all: the solver writes it straight into the
+   memory-mapped output file, whose dirty pages are evictable page cache.
 
 Two mechanisms make this fast and correct:
 
-- **The counting method**: for each max-style node, keep the number of
-  *distinct* quiet-successor codes currently supporting its value. A successor
-  dropping off is an O(1) decrement; only depletion triggers a rescan. A
-  shadow of "published" state (the `lastv` value arrays in the value passes,
-  the broadcast bitmap in the DTC pass) keeps rescans exactly consistent with
-  pop-time decrements. Counts are initialized lazily on first touch.
+- **The counting method** (value passes): for each max-style node, keep the
+  number of *distinct* quiet-successor codes currently supporting its value. A
+  successor dropping off is an O(1) decrement; only depletion triggers a
+  rescan. A shadow of "published" state (the `lastv` value arrays) keeps
+  rescans exactly consistent with pop-time decrements. Counts are initialized
+  lazily on first touch. The DTC pass used the same scheme until the
+  dirty-bit rescan replaced it — its cascade region is tiny (43 k of 1.5 G
+  positions at k = 4), so stateless rescans cost nothing there and drop the
+  byte-per-position countdown array. Pass 2 keeps counting: its changing
+  region is essentially the whole table, and a rescan per generation per node
+  would be a real slowdown.
 - **The twin-slot rule**: `SymIndex` deliberately does not dedup the residual
   axis reflection, so a class whose dwarf sits on a mirror axis occupies *two*
   slot codes. Every retro event must be delivered to **every** slot of the
@@ -225,8 +234,9 @@ fixpoints, so processing order cannot change the result — which caps the
 scratch at a fixed 2 bits per position (a worklist's spikes grow with the
 event burst; at k = 4 they added ~4 GB) and turns out to be faster, since
 index-ordered sweeps are kinder to the cache than LIFO popping. The only
-byte-wide array left anywhere is the DTC defender countdown (`ndsup`); the
-DTC values themselves go straight to the mapped file.
+byte-wide scratch left anywhere is pass 2's support count over the dwarf
+half; the DTC pass runs on bitmaps alone, and the DTC values themselves go
+straight to the mapped file.
 
 Everything on the hot path works on piece lists (dwarf square + sorted troll
 squares) rather than boards: ranking, unranking (binary search over a binomial
@@ -237,7 +247,7 @@ accessors compile to inline array loads.
 The older `solve_endgame` (build the full CSR successor graph once, then value
 iteration) is kept as the executable specification: it is independent, simple,
 and byte-exact-comparable — but its graph for k = 4 would need ~150 GB, which
-is what motivated the retrograde rewrite (~4 GB peak instead).
+is what motivated the retrograde rewrite (~3.4 GB peak instead).
 
 ## Verification
 
@@ -271,10 +281,10 @@ resident footprint is evictable page cache, so tables far larger than memory
 ## Status / roadmap
 
 - k = 0..4 solved and verified; tables total ~1.9 GB on disk (v4).
-- k = 5 (≈ 47 billion folded positions) now projects to ~88 GB of anonymous
-  peak (~1.9 B/position through the DTC phase; `dtc[]` and both value tables
-  live in file mappings) and a 59 GB table — i.e. k = 5 fits a 128 GB
-  machine. The uint8 DTC format caps at 254 plies; `dtc_succ` throws rather
+- k = 5 (≈ 47 billion folded positions) now projects to ~64 GB of anonymous
+  peak (~1.4 B/position at the pass-2 plateau; the DTC pass runs below it,
+  and `dtc[]` and both value tables live in file mappings) and a 59 GB
+  table — i.e. k = 5 fits a 96–128 GB machine. The uint8 DTC format caps at 254 plies; `dtc_succ` throws rather
   than alias into ∞, and a uint16 dtc region would be the (mechanical)
   escape hatch.
 - All table consumers (`verify`/`probe`/`demo`/`show`) read through mapped
