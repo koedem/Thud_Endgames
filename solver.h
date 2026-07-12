@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -81,6 +82,35 @@ inline unsigned value_code(int v, int M) {
     throw std::runtime_error("value outside the four-value set");
 }
 
+// Solver thread count: THUD_THREADS override, else physical cores (the
+// propagation passes are memory-bandwidth-bound; hyperthreads don't pay).
+inline int solver_threads() {
+    if (const char* e = std::getenv("THUD_THREADS"))
+        return std::max(1, std::atoi(e));
+    const unsigned hw = std::thread::hardware_concurrency();
+    return hw >= 2 ? int(hw / 2) : 1;
+}
+
+// Run fn(lo, hi) over contiguous stripes of [0, n) on the solver gang; each
+// index belongs to exactly one stripe, so fn needs no atomics. Used for the
+// big fills, merges, and copies. Small jobs run inline: below ~8 MB of words
+// the spawn overhead beats the parallelism. This is also the NUMA story: the
+// arrays are first-touched striped across the gang instead of by one thread,
+// so on multi-socket machines their pages spread over the memory nodes
+// rather than all landing on the constructing thread's.
+template <class Fn>
+inline void par_stripes(std::uint64_t n, Fn&& fn) {
+    const int T = n >= (1ULL << 20) ? solver_threads() : 1;
+    if (T <= 1) { fn(std::uint64_t(0), n); return; }
+    std::vector<std::jthread> pool;
+    pool.reserve(std::size_t(T));
+    for (int t = 0; t < T; ++t) {
+        const std::uint64_t lo = n * std::uint64_t(t) / std::uint64_t(T);
+        const std::uint64_t hi = n * std::uint64_t(t + 1) / std::uint64_t(T);
+        if (lo < hi) pool.emplace_back([&fn, lo, hi] { fn(lo, hi); });
+    }
+}
+
 // Fixed-size array of 2-bit codes, 32 per uint64 word. The retrograde solver
 // stores every value-like array this way. The trailing pad codes of the last
 // word keep their fill value, so equal contents give equal words (the v4 file
@@ -88,8 +118,15 @@ inline unsigned value_code(int v, int M) {
 class Pack2 {
 public:
     Pack2() = default;
+    // new[] leaves the words uninitialized, so the pages are first touched
+    // by the striped parallel fill (see par_stripes for why that matters).
     Pack2(std::uint64_t n, unsigned code)
-        : w_((n + 31) / 32, 0x5555555555555555ULL * code) {}
+        : w_(new std::uint64_t[(n + 31) / 32]), nw_((n + 31) / 32) {
+        const std::uint64_t v = 0x5555555555555555ULL * code;
+        par_stripes(nw_, [&](std::uint64_t lo, std::uint64_t hi) {
+            std::fill(w_.get() + lo, w_.get() + hi, v);
+        });
+    }
     unsigned get(std::uint64_t i) const {
         return unsigned(w_[i >> 5] >> ((i & 31) << 1)) & 3u;
     }
@@ -98,9 +135,9 @@ public:
         const unsigned  sh = unsigned(i & 31) << 1;
         w = (w & ~(3ULL << sh)) | (std::uint64_t(code) << sh);
     }
-    const std::uint64_t* words() const { return w_.data(); }
-    std::uint64_t word_count() const { return w_.size(); }
-    void free() { w_.clear(); w_.shrink_to_fit(); }
+    const std::uint64_t* words() const { return w_.get(); }
+    std::uint64_t word_count() const { return nw_; }
+    void free() { w_.reset(); nw_ = 0; }
 
     // Atomic variants for the parallel passes: 32 codes share a word, so even
     // a write to an "owned" position races with neighbors. All shared-word
@@ -146,7 +183,8 @@ public:
         }
     }
 private:
-    std::vector<std::uint64_t> w_;
+    std::unique_ptr<std::uint64_t[]> w_;
+    std::uint64_t                    nw_ = 0;
 };
 
 // Read-only view of a solved class's values: either borrowed from an in-RAM
@@ -171,11 +209,17 @@ private:
     int                  m_  = 0;
 };
 
-// Fixed-size bit set (the propagation frontiers).
+// Fixed-size bit set (the propagation frontiers). Like Pack2, construction
+// first-touches the pages via the striped parallel fill.
 class Bit1 {
 public:
     Bit1() = default;
-    explicit Bit1(std::uint64_t n) : w_((n + 63) / 64, 0) {}
+    explicit Bit1(std::uint64_t n)
+        : w_(new std::uint64_t[(n + 63) / 64]), nw_((n + 63) / 64) {
+        par_stripes(nw_, [&](std::uint64_t lo, std::uint64_t hi) {
+            std::fill(w_.get() + lo, w_.get() + hi, 0);
+        });
+    }
     bool get(std::uint64_t i) const { return (w_[i >> 6] >> (i & 63)) & 1u; }
     void set(std::uint64_t i)       { w_[i >> 6] |=  (1ULL << (i & 63)); }
     // Atomic set for scatter marks from parallel drains; true iff newly set.
@@ -184,28 +228,22 @@ public:
         const std::uint64_t m = 1ULL << (i & 63);
         return !(w.fetch_or(m, std::memory_order_relaxed) & m);
     }
-    std::uint64_t* raw() { return w_.data(); }
-    std::uint64_t  word_count() const { return w_.size(); }
-    void swap(Bit1& o) { w_.swap(o.w_); }
-    // OR every set bit into dst and clear this set (publish-and-reset).
-    void merge_into(Bit1& dst) {
-        for (std::uint64_t i = 0; i < w_.size(); ++i) {
+    std::uint64_t* raw() { return w_.get(); }
+    std::uint64_t  word_count() const { return nw_; }
+    void swap(Bit1& o) { w_.swap(o.w_); std::swap(nw_, o.nw_); }
+    // OR the set bits of words [lo, hi) into dst and clear them here
+    // (publish-and-reset). Range-based so the gang can stripe it: each word
+    // is read-modify-written by exactly one stripe.
+    void merge_into(Bit1& dst, std::uint64_t lo, std::uint64_t hi) {
+        for (std::uint64_t i = lo; i < hi; ++i) {
             dst.w_[i] |= w_[i];
             w_[i] = 0;
         }
     }
 private:
-    std::vector<std::uint64_t> w_;
+    std::unique_ptr<std::uint64_t[]> w_;
+    std::uint64_t                    nw_ = 0;
 };
-
-// Solver thread count: THUD_THREADS override, else physical cores (the
-// propagation passes are memory-bandwidth-bound; hyperthreads don't pay).
-inline int solver_threads() {
-    if (const char* e = std::getenv("THUD_THREADS"))
-        return std::max(1, std::atoi(e));
-    const unsigned hw = std::thread::hardware_concurrency();
-    return hw >= 2 ? int(hw / 2) : 1;
-}
 
 // Per-thread scratch for the parallel drains: the piece/move buffers the
 // handlers scribble on, plus operation counters (reduced after the join).
@@ -291,7 +329,6 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // published-shadow guards at the top of each handler make that a no-op.
     Bit1 cur(S), nxt(S);
     bool nxt_any = false;
-    auto push = [&](std::uint64_t q) { if (!nxt.get(q)) { nxt.set(q); nxt_any = true; } };
 
     // Parallel generation sweep: a gang of threads drains word-ranges of cur
     // claimed off an atomic cursor (the verifier's dispenser pattern); the
@@ -300,10 +337,12 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // order-independent -- but process(scratch, p, any) may touch shared
     // state ONLY through the atomic Pack2/Bit1 ops: 32 codes / 64 bits share
     // a word, so even "owned" writes race with neighbors. `any` must be set
-    // when the handler pushed into nxt. gen_end() runs single-threaded at
-    // every generation boundary (including after the last one) -- the DTC
-    // pass publishes its layer merges there. Returns the per-thread scratch
-    // for counter reduction and reports the generation count via gens_out.
+    // when the handler pushed into nxt. gen_end(lo, hi) runs ON THE WHOLE
+    // GANG at every generation boundary (including after the last one),
+    // striped over the frontier's word range between two barriers -- the DTC
+    // pass distributes its layer merges there; drains have finished when it
+    // runs, and the swap happens after. Returns the per-thread scratch for
+    // counter reduction and reports the generation count via gens_out.
     // (A theorem-guard throw inside a worker terminates the process: louder
     // than the sequential exception, but still impossible to miss.)
     const int n_threads = solver_threads();
@@ -312,12 +351,12 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         if (!nxt_any) return scratch;
         nxt_any = false;
         cur.swap(nxt);
-        std::atomic<bool>          more{false};
-        std::atomic<std::uint64_t> cursor{0};
-        std::uint64_t              gens = 1;
-        bool                       done = false;
+        std::atomic<bool>                      more{false};
+        alignas(64) std::atomic<std::uint64_t> cursor{0};
+        std::uint64_t                          gens = 1;
+        bool                                   done = false;
+        std::barrier mid(n_threads); // drain -> gen_end phase boundary
         std::barrier bar(n_threads, [&]() noexcept {
-            gen_end();
             if (!more.load(std::memory_order_relaxed)) { done = true; return; }
             more.store(false, std::memory_order_relaxed);
             cur.swap(nxt);
@@ -325,15 +364,23 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
             ++gens;
         });
         {
-            constexpr std::uint64_t CHUNK = 256; // words claimed per grab (16K positions)
+            // Chunk size targets ~64 grabs per thread per generation: enough
+            // slack for load balance, few enough that the cursor line stays
+            // quiet even when the frontier is sparse and chunks are all-zero
+            // scans (the 12-thread default was 256 words; at high thread
+            // counts a fixed small chunk turns the cursor into a hotspot).
+            const std::uint64_t W = cur.word_count();
+            const std::uint64_t CHUNK =
+                std::max<std::uint64_t>(256, W / (std::uint64_t(n_threads) * 64));
             std::vector<std::jthread> pool;
             for (int t = 0; t < n_threads; ++t)
                 pool.emplace_back([&, t] {
-                    SweepScratch& s = scratch[std::size_t(t)];
+                    SweepScratch&       s  = scratch[std::size_t(t)];
+                    const std::uint64_t lo = W * std::uint64_t(t) / std::uint64_t(n_threads);
+                    const std::uint64_t hi = W * std::uint64_t(t + 1) / std::uint64_t(n_threads);
                     while (!done) {
-                        bool any = false;
-                        std::uint64_t*      words = cur.raw();
-                        const std::uint64_t W     = cur.word_count();
+                        bool           any   = false;
+                        std::uint64_t* words = cur.raw();
                         for (std::uint64_t c0;
                              (c0 = cursor.fetch_add(CHUNK, std::memory_order_relaxed)) < W;) {
                             const std::uint64_t c1 = std::min(c0 + CHUNK, W);
@@ -348,7 +395,9 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                             }
                         }
                         if (any) more.store(true, std::memory_order_relaxed);
-                        bar.arrive_and_wait();
+                        mid.arrive_and_wait(); // all drains done; frontier words final
+                        gen_end(lo, hi);
+                        bar.arrive_and_wait(); // gen_end done; swap + cursor reset
                     }
                 });
         } // jthreads join here
@@ -356,22 +405,29 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         return scratch;
     };
 
-    // Parallel full scan over [0, n): threads claim 64K-position blocks off
-    // an atomic cursor. Blocks are 32/64-position aligned, so a body that
-    // writes only its own position's val/bitmap slot shares no words across
-    // threads and needs no atomics for those writes.
-    auto par_scan = [&](std::uint64_t n, auto&& body) {
-        constexpr std::uint64_t BLOCK = 1ULL << 16;
-        std::atomic<std::uint64_t> cursor{0};
+    // Parallel scan over [begin, end): threads claim position blocks off an
+    // atomic cursor. Blocks are 64-position aligned on ABSOLUTE indices (the
+    // cursor starts at begin rounded down; positions below begin are
+    // skipped), so a body that writes only its own position's val/bitmap
+    // slot shares no words across threads and needs no atomics for those
+    // writes. Block size targets ~64 grabs per thread, same reasoning as
+    // par_sweep's chunks.
+    auto par_scan = [&](std::uint64_t begin, std::uint64_t end, auto&& body) {
+        const std::uint64_t base = begin & ~std::uint64_t(63);
+        std::uint64_t       block =
+            std::max<std::uint64_t>(1ULL << 16,
+                                    (end - base) / (std::uint64_t(n_threads) * 64));
+        block = (block + 63) & ~std::uint64_t(63);
+        alignas(64) std::atomic<std::uint64_t> cursor{base};
         std::vector<SweepScratch>  scratch(n_threads);
         std::vector<std::jthread>  pool;
         for (int t = 0; t < n_threads; ++t)
             pool.emplace_back([&, t] {
                 SweepScratch& s = scratch[std::size_t(t)];
                 for (std::uint64_t b0;
-                     (b0 = cursor.fetch_add(BLOCK, std::memory_order_relaxed)) < n;) {
-                    const std::uint64_t b1 = std::min(b0 + BLOCK, n);
-                    for (std::uint64_t p = b0; p < b1; ++p) body(s, p);
+                     (b0 = cursor.fetch_add(block, std::memory_order_relaxed)) < end;) {
+                    const std::uint64_t b1 = std::min(b0 + block, end);
+                    for (std::uint64_t p = std::max(b0, begin); p < b1; ++p) body(s, p);
                 }
             });
         pool.clear(); // join
@@ -403,7 +459,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // writing the best capture into val loses nothing and marks the node.
     // PARALLEL scan: each position writes only its own val slot, and the
     // aligned blocks keep those writes word-exclusive per thread.
-    par_scan(S, [&](SweepScratch& s, std::uint64_t p) {
+    par_scan(0, S, [&](SweepScratch& s, std::uint64_t p) {
         int dwarf_si = 0;
         const Side stm = idx.unrank_pieces(p, dwarf_si, s.trolls.data());
         const Board b = board_from_pieces(dwarf_si, s.trolls.data(), k);
@@ -467,9 +523,14 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         Pack2 lastv_up(half, venc(M)); // dwarf node c: [c]
 
         // Seeds: every dwarf node with a capture -- pass 1 grounded those
-        // directly in val, and val > M identifies them exactly.
-        for (std::uint64_t p = 0; p < half; ++p)
-            if (vget(p) > M) push(p);
+        // directly in val, and val > M identifies them exactly. PARALLEL
+        // scan; nxt is empty and the aligned blocks own their words, so the
+        // seed sets are plain writes.
+        for (const SweepScratch& s : par_scan(0, half,
+                 [&](SweepScratch& s, std::uint64_t p) {
+                     if (vget(p) > M) { nxt.set(p); s.any = true; }
+                 }))
+            if (s.any) nxt_any = true;
 
         // PARALLEL drain, the exact mirror of pass 2's (rises instead of
         // drops, max-rule scatter instead of min-rule): same single-drainer
@@ -536,7 +597,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                     }
                 }
             }
-        }, up_gens, []() noexcept {});
+        }, up_gens, [](std::uint64_t, std::uint64_t) noexcept {});
         for (const SweepScratch& s : sc) {
             c_up_pops += s.pops; c_up_rescan += s.rescan; c_up_rank += s.rank;
             c_up_max += s.upd; c_up_mark += s.mark; c_up_raised += s.raised;
@@ -585,8 +646,13 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // The fixpoint (and the output bytes) are those of the sequential sweep;
     // only the op counters may wobble across runs (spurious-mark timing).
     t_phase = now();
-    for (std::uint64_t p = half; p < S; ++p) // seeds: troll capture nodes (-4k)
-        if (vget(p) < M) push(p);            // pass 1 is the only writer below M so far
+    // Seeds: troll capture nodes (-4k); pass 1 is the only writer below M so
+    // far. PARALLEL scan, same word-ownership argument as the up-pass seeds.
+    for (const SweepScratch& s : par_scan(half, S,
+             [&](SweepScratch& s, std::uint64_t p) {
+                 if (vget(p) < M) { nxt.set(p); s.any = true; }
+             }))
+        if (s.any) nxt_any = true;
     std::uint64_t p2_gens = 0;
     {
         auto sc = par_sweep([&](SweepScratch& s, std::uint64_t p, bool& any) {
@@ -653,7 +719,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                     }
                 }
             }
-        }, p2_gens, []() noexcept {});
+        }, p2_gens, [](std::uint64_t, std::uint64_t) noexcept {});
         for (const SweepScratch& s : sc) {
             c_pops += s.pops; c_recompute += s.rescan; c_succ_rank += s.rank;
             c_min_update += s.upd; c_mark += s.mark;
@@ -859,7 +925,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         // bcast bits are own-position writes in aligned blocks.
         t_phase = now();
         // The frontiers are empty here: a finished sweep drains every generation.
-        par_scan(S, [&](SweepScratch& s, std::uint64_t p) {
+        par_scan(0, S, [&](SweepScratch& s, std::uint64_t p) {
             const int v = vget(p);
             if (v == M) return; // drawn shuffle: stays DTC_INF
             if (is_converter(p, v) && cap_optimal(s, p, v)) {
@@ -878,7 +944,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         // consistent). The layer-2 settles mark their predecessors dirty, so
         // the BFS below starts with the layer-3 candidates.
         {
-            auto sc = par_scan(S, [&](SweepScratch& s, std::uint64_t p) {
+            auto sc = par_scan(0, S, [&](SweepScratch& s, std::uint64_t p) {
                 const int v = vget(p);
                 if (v == M) return;
                 if (is_converter(p, v)) {
@@ -895,7 +961,10 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                 if (s.any) nxt_any = true;
             }
         }
-        newly_settled.merge_into(bcast); // publish layer 2
+        par_stripes(newly_settled.word_count(), // publish layer 2
+                    [&](std::uint64_t lo, std::uint64_t hi) {
+                        newly_settled.merge_into(bcast, lo, hi);
+                    });
         report("dtc-init", t_phase);
 
         // BFS over dirty candidates: the frontier drained on iteration g
@@ -915,9 +984,9 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                     settle(s, q, gen, any); // first dirty generation == min + 1 == final
                 else
                     rescan_defender(s, q, gen, any);
-            }, dtc_gens, [&]() noexcept {
-                newly_settled.merge_into(bcast); // publish this layer's settles
-                ++gen;
+            }, dtc_gens, [&](std::uint64_t lo, std::uint64_t hi) noexcept {
+                newly_settled.merge_into(bcast, lo, hi); // publish this layer
+                if (lo == 0) ++gen; // exactly one stripe owns the layer count
             });
             for (const SweepScratch& s : sc) {
                 c_dtc_settle += s.raised; c_dtc_rescan += s.rescan;
@@ -937,7 +1006,10 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // decode, no staging buffer. Otherwise decode into out.value; the DTC
     // scratch is already released, so the unpack never sets the peak.
     if (value_ext) {
-        std::memcpy(value_ext, val.words(), val.word_count() * sizeof(std::uint64_t));
+        par_stripes(val.word_count(), [&](std::uint64_t lo, std::uint64_t hi) {
+            std::memcpy(value_ext + lo, val.words() + lo,
+                        (hi - lo) * sizeof(std::uint64_t));
+        });
     } else {
         out.value.resize(S);
         for (std::uint64_t p = 0; p < S; ++p)
