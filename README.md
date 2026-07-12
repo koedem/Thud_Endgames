@@ -262,7 +262,7 @@ accessors compile to inline array loads.
 The older `solve_endgame` (build the full CSR successor graph once, then value
 iteration) is kept as the executable specification: it is independent, simple,
 and byte-exact-comparable — but its graph for k = 4 would need ~150 GB, which
-is what motivated the retrograde rewrite (~3.4 GB peak instead).
+is what motivated the retrograde rewrite (~2.5 GB peak instead).
 
 ## Verification
 
@@ -307,5 +307,9 @@ resident footprint is evictable page cache, so tables far larger than memory
 - All table consumers (`verify`/`probe`/`demo`/`show`) read through mapped
   files, so verifying a k = 5 result needs no more RAM than the verifier's
   working set.
-- Also ahead: parallelize the solver (pass 2 is ~85% of the k = 4 runtime) —
-  the main lever for k = 5 (~12 h single-threaded) and beyond.
+- Also ahead: parallelize the solver (pass 2 is ~77% of the k = 4 runtime,
+  pass 1 another ~13%) — the main lever for k = 5 (~10 h single-threaded)
+  and the prerequisite for k = 6. The dirty-rescan design is
+  parallel-friendly: all shared writes are monotone bit-ORs or idempotent
+  min/max updates, and per-thread `nxt` frontiers can be OR-merged at
+  generation end.
