@@ -175,8 +175,9 @@ The solve then runs in phases:
 2. **Upward pass** — monotone-increasing propagation of the region *above* M
    (dwarf converts). Seeds are `resolve > M` nodes; dwarf (max) predecessors
    take an O(1) max-rule, troll (min) predecessors rise only when *all* quiet
-   children rose, tracked with the counting method below. Empty for k ≤ 3;
-   real from k = 4 (the corner enclosures).
+   children rose — detected by dirty-bit rescans against the published-value
+   shadow, not by counting (see below). Empty for k ≤ 3; real from k = 4
+   (the corner enclosures).
 3. **Pass 2** — monotone-decreasing propagation of the region *below* M
    (dwarf caught), the mirror image and the bulk of the runtime. Because
    below-M values are binary (−4k or not), every node changes value at most
@@ -202,17 +203,22 @@ The solve then runs in phases:
 
 Two mechanisms make this fast and correct:
 
-- **The counting method** (value passes): for each max-style node, keep the
-  number of *distinct* quiet-successor codes currently supporting its value. A
+- **The counting method** (pass 2): for each max-style node, keep the number
+  of *distinct* quiet-successor codes currently supporting its value. A
   successor dropping off is an O(1) decrement; only depletion triggers a
-  rescan. A shadow of "published" state (the `lastv` value arrays) keeps
+  rescan. A shadow of "published" state (the `lastv` value array) keeps
   rescans exactly consistent with pop-time decrements. Counts are initialized
-  lazily on first touch. The DTC pass used the same scheme until the
-  dirty-bit rescan replaced it — its cascade region is tiny (43 k of 1.5 G
-  positions at k = 4), so stateless rescans cost nothing there and drop the
-  byte-per-position countdown array. Pass 2 keeps counting: its changing
-  region is essentially the whole table, and a rescan per generation per node
-  would be a real slowdown.
+  lazily on first touch. The up-pass and the DTC pass used the same scheme
+  until dirty-bit rescans replaced it: their changing regions are tiny (43 k
+  settles / ~a dozen upward events in 1.5 G positions at k = 4), so stateless
+  rescans cost nothing there and drop the byte-per-position count arrays. The
+  up-pass keeps its 2-bit published-value shadow, though — the "was this
+  child on the node's min" mark filter reads it, and that filter is what
+  keeps the enormous seed broadcast (122 M nodes at k = 4) from dirtying
+  everything in reach. Pass 2 keeps counting outright: its changing region is
+  essentially the whole table (306 M dropping nodes, 9 G support events at
+  k = 4), and a rescan per generation per touched node would slow the
+  dominant phase several-fold.
 - **The twin-slot rule**: `SymIndex` deliberately does not dedup the residual
   axis reflection, so a class whose dwarf sits on a mirror axis occupies *two*
   slot codes. Every retro event must be delivered to **every** slot of the
