@@ -6,8 +6,9 @@ solves the **1 dwarf vs k trolls** family (k ≤ 4 computed so far) exactly: for
 legal position it stores the game-theoretic value and the distance to the first
 capture under optimal play.
 
-Written in C++23, no dependencies beyond the standard library. Single-threaded
-solver; multi-threaded verifier.
+Written in C++23, no dependencies beyond the standard library. Solver and
+verifier are both multi-threaded (`THUD_THREADS` overrides; the solver
+defaults to the physical core count).
 
 ## The game, briefly
 
@@ -51,16 +52,16 @@ the defender delays it. `DTC = ∞` iff the value is exactly M.
 
 ## Results
 
-Folded class sizes and single-threaded solve cost (24-thread desktop,
-32 GB RAM):
+Folded class sizes and solve cost on 12 threads (12-core / 24-thread
+desktop, 32 GB RAM); the single-threaded numbers are kept for scale:
 
-| k | folded positions | solve time | peak RSS | table on disk |
-|--:|-----------------:|-----------:|---------:|--------------:|
-| 0 | 52 | — | — | 92 B |
-| 1 | 8,476 | 6 ms | — | 11 KB |
-| 2 | 686,556 | 0.34 s | ~7 MB | 0.9 MB |
-| 3 | 36,845,172 | 19 s | 0.07 GB | 46 MB |
-| 4 | 1,473,806,880 | 18.7 min | 2.5 GB | 1.85 GB |
+| k | folded positions | solve time | 1-thread | peak RSS | table on disk |
+|--:|-----------------:|-----------:|---------:|---------:|--------------:|
+| 0 | 52 | — | — | — | 92 B |
+| 1 | 8,476 | 3 ms | 6 ms | — | 11 KB |
+| 2 | 686,556 | 40 ms | 0.34 s | ~7 MB | 0.9 MB |
+| 3 | 36,845,172 | 2.1 s | 19 s | 0.07 GB | 46 MB |
+| 4 | 1,473,806,880 | 2.0 min | 18.7 min | 2.5 GB | 1.85 GB |
 
 (Peak RSS includes the resident pages of the memory-mapped output file, which
 are evictable page cache rather than anonymous RAM — the hard anonymous
@@ -308,15 +309,21 @@ resident footprint is evictable page cache, so tables far larger than memory
   live in file mappings) and a 59 GB table — i.e. k = 5 fits a 64 GB machine
   with room to spare. A k = 6 solve (~1.24 T positions) projects to ~0.93 TB
   anonymous peak (middle phases ~0.78 TB, pass 1 ~0.62 TB) — within reach of
-  a 1 TB machine, with runtime (weeks single-threaded) as the real blocker. The uint8 DTC format caps at 254 plies; `dtc_succ` throws rather
-  than alias into ∞, and a uint16 dtc region would be the (mechanical)
+  a 1 TB machine, with runtime (weeks single-threaded, days parallel) as the
+  real blocker. The uint8 DTC format caps at 254 plies; the DTC pass throws
+  rather than alias into ∞, and a uint16 dtc region would be the (mechanical)
   escape hatch.
 - All table consumers (`verify`/`probe`/`demo`/`show`) read through mapped
   files, so verifying a k = 5 result needs no more RAM than the verifier's
   working set.
-- Also ahead: parallelize the solver (pass 2 is ~77% of the k = 4 runtime,
-  pass 1 another ~13%) — the main lever for k = 5 (~10 h single-threaded)
-  and the prerequisite for k = 6. The dirty-rescan design is
-  parallel-friendly: all shared writes are monotone bit-ORs or idempotent
-  min/max updates, and per-thread `nxt` frontiers can be OR-merged at
-  generation end.
+- The solver is parallel as of July 2026: every pass (pass 1, up-pass,
+  pass 2, DTC init + BFS) runs on a gang of threads — full scans claim
+  aligned position blocks off an atomic cursor, propagation drains claim
+  word-ranges of the frontier bitmap, and a `std::barrier` completion step
+  is the generation end. All shared writes go through atomic CAS/bit-OR ops
+  on the packed words; since every update is a monotone min/max or an
+  idempotent dirty mark, races cannot change the fixpoint and the output
+  stays byte-identical to the sequential solver (verified k = 0..4, with
+  every op counter matching exactly). Speedup at k = 4: 9.6x on 12 threads
+  (memory bandwidth caps scaling beyond the physical cores). k = 5 now
+  projects to ~1 h.
