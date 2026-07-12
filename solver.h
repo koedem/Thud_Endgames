@@ -21,21 +21,14 @@ namespace thud {
 
 // Storage types. MAX_K = 16 keeps every score margin of this family in
 // [-64, +1], so values (and the resolve/last-published scratch arrays) fit
-// int8. DTC fits uint8 with 0xFF as the infinity sentinel; every place that
-// extends a finite DTC chain goes through dtc_succ(), which aborts loudly
-// instead of silently aliasing 255 into infinity (observed max: 21 at k = 4).
+// int8. DTC fits uint8 with 0xFF as the infinity sentinel; settle() aborts
+// loudly on any layer reaching the sentinel instead of silently aliasing 255
+// into infinity (observed max: 21 at k = 4).
 using Value = std::int8_t;
 using Dtc   = std::uint8_t;
 
 // DTC sentinel: no capture occurs under optimal play (a drawn shuffle).
 constexpr Dtc DTC_INF = 0xFF;
-
-// d must be finite; returns d + 1, refusing to reach the sentinel.
-inline std::uint32_t dtc_succ(Dtc d) {
-    if (d + 1u >= std::uint32_t(DTC_INF))
-        throw std::runtime_error("DTC overflow: uint8 storage saturated");
-    return d + 1u;
-}
 
 // Current / peak resident set size in MB (Linux; zeros elsewhere).
 struct RssMb { double cur = 0, peak = 0; };
@@ -138,7 +131,6 @@ public:
     explicit Bit1(std::uint64_t n) : w_((n + 63) / 64, 0) {}
     bool get(std::uint64_t i) const { return (w_[i >> 6] >> (i & 63)) & 1u; }
     void set(std::uint64_t i)       { w_[i >> 6] |=  (1ULL << (i & 63)); }
-    void reset_all() { std::fill(w_.begin(), w_.end(), 0); }
     void swap(Bit1& o) { w_.swap(o.w_); }
     // OR every set bit into dst and clear this set (publish-and-reset).
     void merge_into(Bit1& dst) {
