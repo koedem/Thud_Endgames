@@ -590,7 +590,11 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                     cc += d.dc;
                 }
             }
-            if (has_cap(p)) best = std::max(best, rget(p));
+            // No resolve floor: every dwarf capture beats M, so pass 1 lifted
+            // any cap-holding dwarf node above M -- and dirty marks only ever
+            // reach nodes still at M (the mark filter compares against the
+            // dropping child's published pre-drop value, which is always M).
+            // A rescanned node therefore never has a capture.
             if (best == NEG_INF) best = M; // no moves at all
             if (best == vget(p)) return;   // max unchanged (spurious mark)
             vset(p, best);
