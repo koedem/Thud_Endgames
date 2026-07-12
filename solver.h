@@ -225,7 +225,7 @@ inline int solver_threads() {
 struct alignas(64) SweepScratch {
     std::uint64_t                   twin[2];
     std::array<UnMove, MAX_UNMOVES> unmoves{}, moves_buf{};
-    std::array<int, MAX_K>          trolls{};
+    std::array<int, MAX_K>          trolls{}, trolls2{};
     std::array<Square, MAX_K>       tsq{};
     std::uint64_t pops = 0, rescan = 0, rank = 0, upd = 0, mark = 0, raised = 0;
 };
@@ -298,14 +298,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // published-shadow guards at the top of each handler make that a no-op.
     Bit1 cur(S), nxt(S);
     bool nxt_any = false;
-    auto push  = [&](std::uint64_t q) { if (!nxt.get(q)) { nxt.set(q); nxt_any = true; } };
-    auto sweep = [&](auto&& process) {
-        while (nxt_any) {
-            nxt_any = false;
-            cur.swap(nxt);
-            cur.drain(process);
-        }
-    };
+    auto push = [&](std::uint64_t q) { if (!nxt.get(q)) { nxt.set(q); nxt_any = true; } };
 
     // Parallel generation sweep: a gang of threads drains word-ranges of cur
     // claimed off an atomic cursor (the verifier's dispenser pattern); the
@@ -365,6 +358,28 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         return scratch;
     };
 
+    // Parallel full scan over [0, n): threads claim 64K-position blocks off
+    // an atomic cursor. Blocks are 32/64-position aligned, so a body that
+    // writes only its own position's val/bitmap slot shares no words across
+    // threads and needs no atomics for those writes.
+    auto par_scan = [&](std::uint64_t n, auto&& body) {
+        constexpr std::uint64_t BLOCK = 1ULL << 16;
+        std::atomic<std::uint64_t> cursor{0};
+        std::vector<SweepScratch>  scratch(n_threads);
+        std::vector<std::jthread>  pool;
+        for (int t = 0; t < n_threads; ++t)
+            pool.emplace_back([&, t] {
+                SweepScratch& s = scratch[std::size_t(t)];
+                for (std::uint64_t b0;
+                     (b0 = cursor.fetch_add(BLOCK, std::memory_order_relaxed)) < n;) {
+                    const std::uint64_t b1 = std::min(b0 + BLOCK, n);
+                    for (std::uint64_t p = b0; p < b1; ++p) body(s, p);
+                }
+            });
+        pool.clear(); // join
+        return scratch;
+    };
+
     // Optional phase timing (THUD_TIMING=1) to see where the work actually is.
     const bool timing = std::getenv("THUD_TIMING") != nullptr;
     auto now = [] { return std::chrono::steady_clock::now(); };
@@ -388,36 +403,34 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // scanning val for entries off M, so nothing is pushed here.) Every dwarf
     // capture beats M -- the worst case after a hurl is -4(k-1) = M+3 -- so
     // writing the best capture into val loses nothing and marks the node.
-    {
-        std::array<int, MAX_K>    p1_trolls{}, rest{};
-        std::array<Square, MAX_K> p1_tsq{};
-        for (std::uint64_t p = 0; p < S; ++p) {
-            int dwarf_si = 0;
-            const Side stm = idx.unrank_pieces(p, dwarf_si, p1_trolls.data());
-            const Board b = board_from_pieces(dwarf_si, p1_trolls.data(), k);
-            const Square dsq = nth_square(dwarf_si);
-            if (stm == Side::Dwarf) {
-                int best = NEG_INF;
-                const int r = row(dsq), c = col(dsq);
-                for (const Dir& d : DIRS) { // hurl targets: the adjacent trolls
-                    const int tr = r + d.dr, tcc = c + d.dc;
-                    if (!on_board(tr, tcc) || b.at(tr, tcc) != Cell::Troll) continue;
-                    const int cap = square_index(sq(tr, tcc));
-                    int n = 0;
-                    for (int j = 0; j < k; ++j)
-                        if (p1_trolls[j] != cap) rest[n++] = p1_trolls[j];
-                    best = std::max(best, prev[
-                        prev_idx.rank_pieces(cap, rest.data(), k - 1, Side::Troll)]);
-                }
-                if (best != NEG_INF)
-                    vset(p, best); // > M always; throws if a hurl child ever beat M+4
-            } else {
-                for (int j = 0; j < k; ++j) p1_tsq[j] = nth_square(p1_trolls[j]);
-                if (troll_can_capture_1d(b, dsq, p1_tsq.data(), k))
-                    vset(p, -4 * k); // -4k = M - 1
+    // PARALLEL scan: each position writes only its own val slot, and the
+    // aligned blocks keep those writes word-exclusive per thread.
+    par_scan(S, [&](SweepScratch& s, std::uint64_t p) {
+        int dwarf_si = 0;
+        const Side stm = idx.unrank_pieces(p, dwarf_si, s.trolls.data());
+        const Board b = board_from_pieces(dwarf_si, s.trolls.data(), k);
+        const Square dsq = nth_square(dwarf_si);
+        if (stm == Side::Dwarf) {
+            int best = NEG_INF;
+            const int r = row(dsq), c = col(dsq);
+            for (const Dir& d : DIRS) { // hurl targets: the adjacent trolls
+                const int tr = r + d.dr, tcc = c + d.dc;
+                if (!on_board(tr, tcc) || b.at(tr, tcc) != Cell::Troll) continue;
+                const int cap = square_index(sq(tr, tcc));
+                int n = 0;
+                for (int j = 0; j < k; ++j)
+                    if (s.trolls[j] != cap) s.trolls2[n++] = s.trolls[j];
+                best = std::max(best, prev[
+                    prev_idx.rank_pieces(cap, s.trolls2.data(), k - 1, Side::Troll)]);
             }
+            if (best != NEG_INF)
+                vset(p, best); // > M always; throws if a hurl child ever beat M+4
+        } else {
+            for (int j = 0; j < k; ++j) s.tsq[j] = nth_square(s.trolls[j]);
+            if (troll_can_capture_1d(b, dsq, s.tsq.data(), k))
+                vset(p, -4 * k); // -4k = M - 1
         }
-    }
+    });
     report("pass1", t_phase);
 
     // Scratch shared by the propagation passes below. Every event goes to
@@ -450,7 +463,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // downward pass: an upward-final node's children never drop, so no
     // downward event can ever match its value.
     std::uint64_t c_up_pops = 0, c_up_rescan = 0, c_up_rank = 0, c_up_max = 0,
-                  c_up_mark = 0, c_up_raised = 0;
+                  c_up_mark = 0, c_up_raised = 0, up_gens = 0;
     t_phase = now();
     {
         // lastv_up[c]: dwarf node c's value as of its last broadcast. Dirty
@@ -464,76 +477,85 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         for (std::uint64_t p = 0; p < half; ++p)
             if (vget(p) > M) push(p);
 
-        sweep([&](std::uint64_t p) {
-            ++c_up_pops;
+        // PARALLEL drain, the exact mirror of pass 2's (rises instead of
+        // drops, max-rule scatter instead of min-rule): same single-drainer
+        // ownership, same monotone CAS updates, same mark-filter argument.
+        auto sc = par_sweep([&](SweepScratch& s, std::uint64_t p, bool& any) {
+            auto ppush   = [&](std::uint64_t q) { if (nxt.set_atomic(q)) any = true; };
+            auto vget_at = [&](std::uint64_t q) -> int { return vdec(val.get_atomic(q)); };
+            ++s.pops;
             int p_dwarf = 0;
-            const Side stm = idx.unrank_pieces(p, p_dwarf, p_trolls.data());
-            const Board  b   = board_from_pieces(p_dwarf, p_trolls.data(), k);
+            const Side stm = idx.unrank_pieces(p, p_dwarf, s.trolls.data());
+            const Board  b   = board_from_pieces(p_dwarf, s.trolls.data(), k);
             const Square dsq = nth_square(p_dwarf);
-            for (int j = 0; j < k; ++j) p_tsq[j] = nth_square(p_trolls[j]);
+            for (int j = 0; j < k; ++j) s.tsq[j] = nth_square(s.trolls[j]);
             if (stm == Side::Dwarf) { // dwarf node rose: mark troll (min) preds dirty
-                const int old = vdec(lastv_up.get(p));
-                if (old == vget(p)) return; // re-swept: already broadcast
-                lastv_up.set(p, val.get(p));
-                const int nu = quiet_unmoves_1d(b, Side::Troll, dsq, p_tsq.data(), k,
-                                                unmoves.data());
+                const int old = vdec(lastv_up.get_atomic(p));
+                if (old == vget_at(p)) return; // re-swept: already broadcast
+                lastv_up.set_atomic(p, val.get_atomic(p)); // sole writer of p's slot
+                const int nu = quiet_unmoves_1d(b, Side::Troll, dsq, s.tsq.data(), k,
+                                                s.unmoves.data());
                 for (int u = 0; u < nu; ++u) {
-                    const int fr = square_index(unmoves[u].from), to = square_index(unmoves[u].to);
-                    for (int j = 0; j < k; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
-                    const int nq = idx.rank_all(p_dwarf, p_trolls.data(), k, Side::Troll, twin);
-                    for (int j = 0; j < k; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
+                    const int fr = square_index(s.unmoves[u].from), to = square_index(s.unmoves[u].to);
+                    for (int j = 0; j < k; ++j) if (s.trolls[j] == to) { s.trolls[j] = fr; break; }
+                    const int nq = idx.rank_all(p_dwarf, s.trolls.data(), k, Side::Troll, s.twin);
+                    for (int j = 0; j < k; ++j) if (s.trolls[j] == fr) { s.trolls[j] = to; break; }
                     for (int i = 0; i < nq; ++i) {
-                        const std::uint64_t q = twin[i];
+                        const std::uint64_t q = s.twin[i];
                         // (capture-pinned troll nodes sit at -4k and fail
                         // this filter too, since old >= M)
-                        if (vget(q) != old) continue;  // p was not on q's min
-                        push(q);                       // dirty: rescan next generation
-                        ++c_up_mark;
+                        if (vget_at(q) != old) continue; // p was not on q's min
+                        ppush(q);                        // dirty: rescan next generation
+                        ++s.mark;
                     }
                 }
             } else { // troll node marked dirty: ground-truth rescan of its min
-                ++c_up_rescan;
+                ++s.rescan;
                 int best = POS_INF;
-                const int nm = quiet_moves_1d(b, Side::Troll, dsq, p_tsq.data(), k,
-                                              moves_buf.data());
+                const int nm = quiet_moves_1d(b, Side::Troll, dsq, s.tsq.data(), k,
+                                              s.moves_buf.data());
                 for (int u = 0; u < nm; ++u) {
-                    ++c_up_rank;
-                    const int fr = square_index(moves_buf[u].from), to = square_index(moves_buf[u].to);
-                    for (int j = 0; j < k; ++j) if (p_trolls[j] == fr) { p_trolls[j] = to; break; }
-                    const std::uint64_t c = idx.rank_pieces(p_dwarf, p_trolls.data(), k, Side::Dwarf);
-                    for (int j = 0; j < k; ++j) if (p_trolls[j] == to) { p_trolls[j] = fr; break; }
-                    best = std::min(best, vdec(lastv_up.get(c)));
+                    ++s.rank;
+                    const int fr = square_index(s.moves_buf[u].from), to = square_index(s.moves_buf[u].to);
+                    for (int j = 0; j < k; ++j) if (s.trolls[j] == fr) { s.trolls[j] = to; break; }
+                    const std::uint64_t c = idx.rank_pieces(p_dwarf, s.trolls.data(), k, Side::Dwarf);
+                    for (int j = 0; j < k; ++j) if (s.trolls[j] == to) { s.trolls[j] = fr; break; }
+                    best = std::min(best, vdec(lastv_up.get_atomic(c)));
                 }
-                if (best == POS_INF) best = M; // no quiet moves (and no capture)
-                if (best == vget(p)) return;   // min unchanged (spurious mark)
-                vset(p, best);
-                ++c_up_raised;
+                if (best == POS_INF) best = M;   // no quiet moves (and no capture)
+                if (best == vget_at(p)) return;  // min unchanged (spurious mark)
+                val.set_atomic(p, venc(best));   // sole writer of p; word is shared
+                ++s.raised;
                 // Broadcast the rise to dwarf (max) preds: O(1) max-rule.
-                const int nu = quiet_unmoves_1d(b, Side::Dwarf, dsq, p_tsq.data(), k,
-                                                unmoves.data());
+                const int nu = quiet_unmoves_1d(b, Side::Dwarf, dsq, s.tsq.data(), k,
+                                                s.unmoves.data());
                 for (int u = 0; u < nu; ++u) {
-                    const int nq = idx.rank_all(square_index(unmoves[u].from),
-                                                p_trolls.data(), k, Side::Dwarf, twin);
+                    const int nq = idx.rank_all(square_index(s.unmoves[u].from),
+                                                s.trolls.data(), k, Side::Dwarf, s.twin);
                     for (int i = 0; i < nq; ++i) {
-                        const std::uint64_t q = twin[i];
-                        ++c_up_max;
-                        if (best > vget(q)) {
-                            vset(q, best);
-                            push(q);
-                            ++c_up_raised;
+                        const std::uint64_t q = s.twin[i];
+                        ++s.upd;
+                        if (val.max_atomic(q, venc(best))) {
+                            ppush(q);
+                            ++s.raised;
                         }
                     }
                 }
             }
-        });
+        }, up_gens);
+        for (const SweepScratch& s : sc) {
+            c_up_pops += s.pops; c_up_rescan += s.rescan; c_up_rank += s.rank;
+            c_up_max += s.upd; c_up_mark += s.mark; c_up_raised += s.raised;
+        }
     } // upward scratch freed here
     report("up-pass", t_phase);
     if (timing)
         std::fprintf(stderr,
-                     "  [retro k=%d] up ops: pops=%llu rescan=%llu succ_rank=%llu max_upd=%llu mark=%llu raised=%llu\n",
+                     "  [retro k=%d] up ops: pops=%llu rescan=%llu succ_rank=%llu max_upd=%llu mark=%llu raised=%llu gens=%llu\n",
                      k, (unsigned long long)c_up_pops, (unsigned long long)c_up_rescan,
                      (unsigned long long)c_up_rank, (unsigned long long)c_up_max,
-                     (unsigned long long)c_up_mark, (unsigned long long)c_up_raised);
+                     (unsigned long long)c_up_mark, (unsigned long long)c_up_raised,
+                     (unsigned long long)up_gens);
 
     // Operation counters (gated by THUD_TIMING) to locate the hotspot.
     std::uint64_t c_pops = 0, c_recompute = 0, c_succ_rank = 0, c_min_update = 0,
