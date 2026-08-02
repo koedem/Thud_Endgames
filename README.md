@@ -52,46 +52,31 @@ the defender delays it. `DTC = ∞` iff the value is exactly M.
 
 ## Results
 
-Folded class sizes and solve cost on 12 threads (12-core / 24-thread
-desktop, 32 GB RAM); the single-threaded numbers are kept for scale:
-
-| k | folded positions | solve time | 1-thread | peak RSS | table on disk |
-|--:|-----------------:|-----------:|---------:|---------:|--------------:|
-| 0 | 52 | — | — | — | 92 B |
-| 1 | 8,476 | 3 ms | 6 ms | — | 11 KB |
-| 2 | 686,556 | 40 ms | 0.34 s | ~7 MB | 0.9 MB |
-| 3 | 36,845,172 | 2.1 s | 19 s | 0.07 GB | 46 MB |
-| 4 | 1,473,806,880 | 2.0 min | 18.7 min | 2.5 GB | 1.85 GB |
-
-k = 5 and k = 6 were solved on a 128-thread server with 1.06 TB of RAM:
+Class sizes are after D4 symmetry folding (~6.3× smaller than the raw index):
 
 | k | folded positions | solve time | peak RSS | table on disk |
 |--:|-----------------:|-----------:|---------:|--------------:|
-| 4 | 1,473,806,880 | 22 s | 2.5 GB | 1.85 GB |
+| 0 | 52 | — | — | 92 B |
+| 1 | 8,476 | 3 ms | — | 11 KB |
+| 2 | 686,556 | 40 ms | ~7 MB | 0.9 MB |
+| 3 | 36,845,172 | 2.1 s | 0.07 GB | 46 MB |
+| 4 | 1,473,806,880 | 2.0 min | 2.5 GB | 1.85 GB |
 | 5 | 46,867,058,784 | 16.7 min | 78 GB | 58.6 GB |
 | 6 | 1,234,165,881,312 | 11 h 41 min | 1,016 GB | 1.54 TB |
 
-(Peak RSS includes the resident pages of the memory-mapped output file, which
-are evictable page cache rather than anonymous RAM — the hard anonymous
-footprint at k = 4 is ~1.1 GB, the DTC phase's 6 bits/position. At k = 6 that
-is ~0.93 TB against 1.06 TB of RAM: the run fits only because the mapped
-file's share of the resident set is reclaimable, and indeed RSS falls back to
-865 GB during the up-pass while the kernel writes pages out.)
+k ≤ 4 was solved on a 12-core desktop with 32 GB of RAM (k = 4 takes 18.7 min
+single-threaded), k = 5 and k = 6 on a 128-thread server with 1.06 TB, where
+k = 4 takes 22 s. Peak RSS counts the resident pages of the memory-mapped
+output file, which are evictable page cache rather than anonymous RAM; the
+real ceiling is 6 bits/position, so k = 6's ~0.93 TB fits 1.06 TB only because
+the file's share can be reclaimed under pressure.
 
-The k = 6 phase profile shows where a class that big actually spends its time:
-pass 1 36.6 min, up-pass 43.2 min, pass 2 6 h 51 min, DTC init 1 h 41 min,
-DTC propagation 34.5 min, final value flush ~1 h 14 min. Pass 2 remains the
-dominant cost and is compute-bound — its operation counts grew 25x from k = 5
-against 26.3x more positions, so per-position work is flat and the 35x wall
-time reflects roughly 1.4x per-operation slowdown from memory pressure plus
-62 generations instead of 38. The two phases that grew far worse than
-linearly are I/O-bound rather than algorithmic: DTC init (262x) writes the
-whole 1.23 TB dtc region through the mapping at ~200 MB/s, and the final
-flush pushes the 309 GB value region. At k = 5 both regions simply fit in
-page cache and never touched the disk during the solve. DTC propagation
-(441x) is the one genuinely soft spot: it rescans the full 154 GB frontier
-bitmap once per layer for a frontier that is only ~0.001% dense, which a
-per-chunk any-bits summary bitmap would cut by roughly the summary's fan-out.
+At k = 6, pass 2 accounts for 6 h 51 min of the 11 h 41 min and stays
+compute-bound — its operation count grew 25x from k = 5 against 26.3x more
+positions. Most of the remainder is disk rather than algorithm: DTC init and
+the final value flush spend ~2 h 55 min writing the 1.23 TB dtc region and the
+309 GB value region at ~200 MB/s. At k = 5 both regions still fit in page
+cache and never touched the disk during the solve.
 
 Findings so far:
 
@@ -120,37 +105,23 @@ Findings so far:
   enclose this way, which is why k ≤ 3 solves have no such region.
 
 - **Depth keeps growing, but slowly.** Max DTC by class: 1, 1, 3, 21, 37, 61
-  for k = 0..6 — increments of +18, +16, +24 over the last three classes. The
-  uint8 dtc region caps at 254, so the format has room for several more
-  classes even if the growth accelerates.
+  for k = 0..6 — increments of +18, +16, +24 over the last three classes.
 
-- **The hunt gets steadily more decisive.** Share of positions where the dwarf
-  is caught under best play: 21% at k = 4, 24.6% at k = 5, 28.0% at k = 6. The
-  perpetual-draw share shrinks correspondingly (71% → 65.2% → 60.0%), while
-  the fraction that converts via a hurl creeps up (8% → 10.2% → 12.0%). Even
-  with six trolls, though, a majority of placements are still drawn, and
-  captures remain overwhelmingly immediate: 99.89% of the 493 billion decided
-  k = 6 positions have DTC = 1.
+- **The hunt gets steadily more decisive.** The share of positions where the
+  dwarf is caught under best play climbs 21% → 24.6% → 28.0% over k = 4, 5, 6,
+  the perpetual-draw share shrinks 71% → 65.2% → 60.0%, and conversion via a
+  hurl creeps up 8% → 10.2% → 12.0%. Even with six trolls a majority of
+  placements are still drawn, and captures remain overwhelmingly immediate:
+  99.89% of the 493 billion decided k = 6 positions have DTC = 1.
 
-k = 4 value histogram (M = −15): `−16: 306,654,347 | −15: 1,044,628,328 |
-−12: 34,950,240 | −11: 87,573,965` — so with best play, 21% of placements end
-with the dwarf caught, 71% shuffle forever, and 8% convert via a hurl.
-The DTC histogram thins roughly geometrically (`2: 17,056 … 21: 20`) with a
-strong odd-depth skew: forcing the *defender* into zugzwang is the rare step.
-
-k = 5 value histogram (M = −19): `−20: 11,531,764,456 | −19: 30,560,246,924 |
-−16: 1,736,434,957 | −15: 3,038,612,447`. The same odd-depth skew persists all
-the way down the DTC tail (`21: 6,517` against `22: 757`, `37: 43` at the
-bottom), and immediate captures still dominate overwhelmingly: 16.30 billion
-of the 16.31 billion decided positions have DTC = 1.
-
-k = 6 value histogram (M = −23): `−24: 345,218,517,161 | −23: 740,997,186,183
-| −20: 64,309,614,202 | −19: 83,640,563,766`. The odd-depth skew survives to
-the very bottom of the deepest class solved — DTC 59 holds 53 positions, DTC 60
-holds 7, and a single position sits at DTC 61. What those hardest wins actually
-look like is still an open question: `deepest` reports them straight off the
-table (the k = 4 run reproduces the caging position above), but it has not yet
-been run against k = 5 or k = 6.
+Values fall exactly into the four codes the theorem allows; at k = 6 (M = −23)
+the histogram reads `−24: 345,218,517,161 | −23: 740,997,186,183 | −20:
+64,309,614,202 | −19: 83,640,563,766`. In every class the DTC histogram thins
+roughly geometrically with a strong odd-depth skew — forcing the *defender*
+into zugzwang is the rare step — and stays thin to the very bottom: at k = 6,
+DTC 59 holds 53 positions, DTC 60 holds 7, and a single position sits at
+DTC 61. What those hardest wins look like is still an open question. `deepest`
+reports them straight off the table, but has only been run at k ≤ 4.
 
 ## Building
 
@@ -185,19 +156,17 @@ Thud_Endgames show   <dir> <side> <piece...>
 - **`verify <dir> <k> [samples]`** — independent verification of a solved
   table; `samples = 0` sweeps every position, default is 5,000,000 random
   ones. Exit code 0/1. See *Verification* below.
-- **`probe <dir> <max_k>`** — histograms, the list of forced-but-not-immediate
-  captures, and the deepest (max-DTC) position of class max_k. Single-threaded
-  and it unranks every caught troll-to-move position, so it is meant for the
-  small classes; past k = 5 use `verify` for the histograms and `deepest` for
-  the hardest wins.
-- **`deepest <dir> <k> [show_max]`** — the max-DTC positions of class k: their
-  count, and each one's board plus a ready-to-paste `show` invocation. This
-  streams only the mapped dtc region — no value lookups, no unranking inside
-  the scan — so it costs one sequential pass and keeps nothing resident beyond
-  an evictable page-cache window, which makes it usable on tables far past RAM
-  and just as fast on a small machine as a large one. All positions at the
-  maximum are counted; `show_max` (default 64) caps how many are printed,
-  which matters for k ≤ 2 where the deepest DTC is 1 and shared by thousands.
+- **`probe <dir> <max_k>`** — histograms, the forced-but-not-immediate
+  captures, and the deepest position of class max_k. Single-threaded, and it
+  unranks every caught troll-to-move position, so it is for the small classes
+  only; past k = 4 use `verify` for the histograms and `deepest` for the
+  hardest wins.
+- **`deepest <dir> <k> [show_max]`** — the max-DTC positions of class k: how
+  many there are, and each one's board plus a ready-to-paste `show` command.
+  It streams only the mapped dtc region, one sequential pass with nothing held
+  resident, so it works on tables far past RAM and is no slower on a small
+  machine than a large one. `show_max` (default 64) caps how many are printed,
+  which matters at k ≤ 2 where the deepest DTC is 1 and shared by thousands.
 - **`demo <dir> <max_k>`** — picks a DTC-3 position and prints the optimal line.
 - **`show <dir> <side> <piece...>`** — prints the optimal line from a concrete
   position. Side is `d`/`t` (side to move); pieces are `D`/`T` plus a
@@ -253,50 +222,35 @@ The solve then runs in phases:
    predecessors take an O(1) min-rule, dwarf (max) predecessors are
    dirty-marked and rescanned. Because below-M values are binary (−4k or
    not), every node changes value at most once.
-4. **DTC pass** — a second retrograde over value-preserving edges only, and
-   under generation order it is an exact **BFS layering**: a node settles in
-   the generation matching its DTC. A settling node marks its
-   value-preserving predecessors *dirty* in the next frontier; a drained
-   dirty node re-derives its state by rescanning ground truth, so no
-   per-node counters survive between generations. Converters (who minimize)
-   settle immediately — "dirty" means some successor settled in the previous
-   layer, and the first time that happens is the min. Defenders (who
-   maximize) settle one layer after the last of their value-preserving
-   successors: their rescan walks the children and early-exits on the first
-   unpublished one (harmless — that child's own settlement re-marks the
-   defender dirty). Settlements publish into the "broadcast" bitmap only at
-   generation end: a defender must not see a same-generation settle, or it
-   would land one layer short. The init sweep re-derives each decided
-   converter's best immediate capture on demand — the same local tests and
-   k−1-table lookups as pass 1 — because by now `val` is ambiguous (pass 2
-   spread −4k to capture-less nodes, the up-pass may have raised a node above
-   its capture). DTC-1 nodes are globally minimal, so they are
-   published as final at init without ever entering a frontier. Every slot
-   is written exactly once and never read back — which is why `dtc[]` does
-   not live in RAM at all: the solver writes it straight into the
-   memory-mapped output file, whose dirty pages are evictable page cache.
+4. **DTC pass** — a second retrograde over value-preserving edges only, which
+   under generation order is an exact **BFS layering**: a node settles in the
+   generation matching its DTC. Converters (who minimize) settle the first
+   time any successor settles; defenders (who maximize) settle one layer after
+   the last of theirs, which is why settlements publish into a "broadcast"
+   bitmap only at generation end — a defender that saw a same-generation
+   settle would land one layer short. The init sweep re-derives each
+   converter's best immediate capture on demand, since by now `val` is
+   ambiguous (pass 2 spread −4k to capture-less nodes, the up-pass may have
+   raised a node above its capture); DTC-1 nodes are globally minimal and are
+   published as final without ever entering a frontier. Every slot is written
+   once and never read back, which is why `dtc[]` need not live in RAM at all:
+   the solver writes it straight into the memory-mapped output file.
 
 Two mechanisms make this fast and correct:
 
-- **Dirty-bit rescans**: in every pass, the side whose bound moves *toward*
-  the incoming event needs no bookkeeping at all (an O(1) min-/max-rule
-  update in place), while the opposing side — which may only move once its
-  *entire* support has moved — is marked dirty in the next frontier and
-  re-derives its state from ground truth when drained. No per-node counters
-  exist anywhere; a redundant mark is a no-op, which also disposes of the
-  twin over-delivery reasoning entirely. Two things keep the rescan volume
-  in check. First, marks are filtered through a 2-bit published-value shadow
-  per changing side (`lastv`, `lastv_up`): a node is only dirtied when the
-  changing child actually sat on its min/max, which is exact because rescans
-  read only published values. Second, the frontier bitmap dedups marks
-  within a generation, and the propagation wave moves outward in layers, so
-  a node's supporters overwhelmingly change in the *same* generation — at
-  k = 4, pass 2's 9.6 G mark events collapse into 613 M rescans, one per
-  touched node plus ~zero repeats. (An earlier design kept exact support
-  *counts* per max-side node to make every event O(1); under generational
-  sweeps that bought nothing — the count-init already cost one rescan per
-  node — and its byte-per-position array and random-access decrements made
-  it a net loss in both memory and time.)
+- **Dirty-bit rescans**: in every pass the side whose bound moves *toward* the
+  incoming event needs no bookkeeping at all (an O(1) min-/max-rule update in
+  place), while the opposing side — which may only move once its *entire*
+  support has moved — is marked dirty in the next frontier and re-derives its
+  state from ground truth when drained. No per-node counters exist anywhere,
+  so a redundant mark is a no-op. Two things keep the rescan volume in check:
+  marks are filtered through a 2-bit published-value shadow per changing side
+  (`lastv`, `lastv_up`), so a node is dirtied only when the changing child
+  actually sat on its min/max; and the frontier bitmap dedups marks within a
+  generation, while the propagation wave moves outward in layers, so a node's
+  supporters overwhelmingly change in the same one. At k = 4, pass 2's 9.6 G
+  mark events collapse into 613 M rescans — one per touched node plus ~zero
+  repeats.
 - **The twin-slot rule**: `SymIndex` deliberately does not dedup the residual
   axis reflection, so a class whose dwarf sits on a mirror axis occupies *two*
   slot codes. Every retro event must be delivered to **every** slot of the
@@ -305,20 +259,15 @@ Two mechanisms make this fast and correct:
   k=3 cross-check caught); over-delivery is self-healing.
 
 Storage is sized by the four-value theorem: the working value array and the
-published-value shadows all hold 2-bit codes.
-The v4 file format stores values in exactly the same packed layout, so
-"decoding the output" is a single sequential word copy into the mapped file,
-and the next class reads its predecessor table back *packed* through a
-read-only mapping (`TableMap`) — the values of both the class being
-solved and the class below it never exist byte-wide in RAM.
-Propagation runs on a pair of frontier bitmaps swept in alternating
-generations instead of an explicit worklist — the passes are monotone
-fixpoints, so processing order cannot change the result — which caps the
-scratch at a fixed 2 bits per position (a worklist's spikes grow with the
-event burst; at k = 4 they added ~4 GB) and turns out to be faster, since
-index-ordered sweeps are kinder to the cache than LIFO popping. No byte-wide
-scratch remains anywhere: every working structure is a 2-bit packed array or
-a bitmap, and the DTC values themselves go straight to the mapped file.
+published-value shadows all hold 2-bit codes, and the v4 file format uses the
+same packed layout, so "decoding the output" is a single sequential word copy
+into the mapped file and the next class reads its predecessor table back
+*packed* through a read-only mapping (`TableMap`). Propagation runs on a pair
+of frontier bitmaps swept in alternating generations rather than an explicit
+worklist — the passes are monotone fixpoints, so processing order cannot
+change the result — which caps the scratch at a fixed 2 bits per position and
+is faster besides, since index-ordered sweeps are kinder to the cache than
+LIFO popping. No byte-wide scratch remains anywhere.
 
 Everything on the hot path works on piece lists (dwarf square + sorted troll
 squares) rather than boards: ranking, unranking (binary search over a binomial
@@ -368,20 +317,15 @@ histograms come from the verifier's spec-path rescan:
 - the up-pass `pops` count equals the number of positions valued above M;
 - the DTC `settles` count equals the number of positions with DTC ≥ 2.
 
-Both held exactly at k = 4 (122,524,205 pops) and k = 5 (4,775,047,404 pops;
-5,974,851 settles). They were then used as genuine *predictions* for k = 6,
-stated from the solve log before the table was read back: 147,950,177,968
-positions above M = −23, exactly 554,577,112 positions with DTC ≥ 2, and a
-maximum DTC of 61. The verifier's independent rescan reproduced all three
-exactly.
-
-Note what this does and does not certify. The counters come from the
-propagation's frontier bookkeeping and the histograms from a spec-path rescan
-of the finished file, so agreement is strong evidence that every value landed
-in the slot it belonged in — it would break under any ranking, packing, or
-64-bit-index defect. It is *not* independent of the game logic itself, since a
-flaw in the propagation would corrupt counter and table alike. That part rests
-on the per-position trio, which is k-generic code swept in full at k ≤ 5.
+Both held exactly at k = 4 and k = 5. They were then used as genuine
+*predictions* for k = 6, stated from the solve log before the table was read
+back — 147,950,177,968 positions above M = −23, exactly 554,577,112 with
+DTC ≥ 2, and a maximum DTC of 61 — and the verifier's rescan reproduced all
+three. Agreement is strong evidence that every value landed in the slot it
+belonged in, since it would break under any ranking, packing, or 64-bit-index
+defect. It says nothing about the game logic, which a propagation flaw would
+corrupt in counter and table alike; that part rests on the per-position trio,
+k-generic code swept in full at k ≤ 5.
 
 `verify` (like `probe`, `demo`, and `show`) reads the tables through a
 read-only mapping (`TableMap`) and never decodes them into RAM: values are
@@ -391,77 +335,38 @@ resident footprint is evictable page cache, so tables far larger than memory
 
 **At k = 6 a full sweep is out of reach, and the reason is random I/O rather
 than compute.** The full-scan invariants and both histograms still cover all
-1.234 T positions and cost only a streaming read (1.43 h at 300 MB/s), but the
+1.234 T positions for the price of a streaming read (1.43 h), but the
 per-position trio jumps to scattered successor slots across a 1.54 TB file.
-Measured on the 128-thread server: 22,292 positions/s aggregate — about
-5.7 ms of wall time per position per thread, with CPU utilisation collapsing
-to roughly three busy cores because every thread spends its time blocked on
-major faults. A 500-million-position sample (0.04% of the class) took 7.7
-hours; the full sweep would take about 640 days. The structural asymmetry is
-that the 309 GB value region fits comfortably in RAM while the 1.23 TB dtc
-region does not, so it is DTC lookups that miss. Closing this gap properly
-means changing the access pattern, not the hardware: batching the successor
-lookups and sorting them by index turns the random walk back into streaming
-passes, which is the standard external-memory approach.
+The 309 GB value region caches comfortably; the 1.23 TB dtc region does not,
+so DTC lookups miss and threads sit blocked on major faults — 128 of them
+sustained only 22,292 positions/s, about three busy cores' worth. A
+500-million sample (0.04% of the class) took 7.7 hours, which puts a full
+sweep near 640 days. Closing that gap means changing the access pattern rather
+than the hardware: batching the successor lookups and sorting them by index
+turns the random walk back into streaming passes.
 
 ## Status / roadmap
 
-- k = 0..5 solved and **verified**; k = 5 passed the full-sweep trio over all
-  46.9 billion positions. Tables through k = 5 total ~60 GB on disk (v4).
-- **k = 6 solved and verified as far as is practical** (1.234 T folded
-  positions, 11 h 41 min on 128 threads, 1.54 TB table): the full-scan
-  invariants and both histograms cover every position, the three solver-counter
-  predictions were reproduced exactly, and the per-position trio passed on a
-  500-million sample. A full per-position sweep is I/O-bound to roughly 640
-  days and would need the batched-and-sorted lookup redesign described under
-  Verification.
-- All table consumers (`verify`/`probe`/`deepest`/`demo`/`show`) read through
-  mapped files, so inspecting a result needs no more RAM than the command's
-  own working set — the 1.54 TB k = 6 table is scannable on a far smaller
-  machine than the one that produced it.
+k = 0..6 are solved. k ≤ 5 is verified by full sweep; k = 6 is verified as far
+as is practical, as described above.
+
+Every solver phase has run on a thread gang since July 2026. Because all
+shared writes are monotone min/max updates or idempotent dirty marks, races
+cannot change the fixpoint, and the output stays byte-identical to the
+sequential solver. k = 4 solves 9.6x faster on 12 threads and 51x faster
+on 128.
 
 **k = 7 is not a matter of patience.** At roughly 2.9 × 10¹³ folded positions
 it would need a ~24 TB anonymous working set and a ~36 TB table — about 25x
-the k = 6 run in every dimension at once, which no amount of space-saving
-trickery closes. The family is therefore computed as far as it is going to be,
-and what remains is about what can be learned from the tables that exist.
+the k = 6 run in every dimension at once. The family is computed as far as it
+is going to be, so what remains is about the tables that exist:
 
-Still open:
-
-- **Run `deepest` against k = 5 and k = 6.** Nobody has yet seen the hardest
-  wins in either class — 43 positions at DTC 37, and a single position at
-  DTC 61. The command exists and costs one streaming pass; only the k = 4
-  answer (the caging position above) has ever been looked at.
+- **Run `deepest` at k = 5 and k = 6.** Nobody has seen the hardest wins in
+  either class — 43 positions at DTC 37, and a single position at DTC 61.
 - **A purpose-built compressed table format.** Filesystem compression already
   squeezes the 58.6 GB k = 5 table to ~5.5 GB, since both regions are
-  dominated by long uniform runs (99.96% of decided positions have DTC = 1,
-  and values cluster into four codes). A format aware of the index structure
-  should beat a generic compressor comfortably.
-- **Full per-position verification of k = 6**, which needs the batched
-  index-sorted lookup redesign described under *Verification*. This buys
-  completeness rather than confidence — the whole-table invariants and the
-  exact counter predictions already cover the failure modes most likely at
-  that scale.
-
-Shelved, because each existed only to make a larger class possible: the
-uint16 dtc region (max DTC is 61 against a cap of 254), the reserve idea
-(flushing values to the mapping after pass 2 to halve the DTC phase's
-footprint), a pass-2 checkpoint for resuming an interrupted solve, and a
-per-chunk any-bits summary bitmap to spare the DTC propagation its full
-frontier rescan — worth ~34 minutes of an 11 h 41 min run. Parallelizing
-`probe` is likewise low value now that `verify` covers its histograms and
-`deepest` covers its one unique capability.
-
-- The solver is parallel as of July 2026: every pass (pass 1, up-pass,
-  pass 2, DTC init + BFS) runs on a gang of threads — full scans claim
-  aligned position blocks off an atomic cursor, propagation drains claim
-  word-ranges of the frontier bitmap, and a `std::barrier` completion step
-  is the generation end. All shared writes go through atomic CAS/bit-OR ops
-  on the packed words; since every update is a monotone min/max or an
-  idempotent dirty mark, races cannot change the fixpoint and the output
-  stays byte-identical to the sequential solver (verified k = 0..4, with
-  every op counter matching exactly). Speedup at k = 4: 9.6x on 12 threads
-  (memory bandwidth caps scaling beyond the physical cores) and 51x on the
-  128-thread server, where the same class solves in 22 s. NUMA interleaving
-  (`numactl --interleave=all`) was measured there and made no difference —
-  the arrays are already first-touched by the striped parallel fill.
+  dominated by long uniform runs. A format aware of the index structure ought
+  to do better.
+- **Full per-position verification of k = 6**, which needs the batched,
+  index-sorted lookups described above to turn the verifier's random walk into
+  streaming passes.
