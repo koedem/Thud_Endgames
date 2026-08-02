@@ -147,7 +147,10 @@ of the 16.31 billion decided positions have DTC = 1.
 k = 6 value histogram (M = −23): `−24: 345,218,517,161 | −23: 740,997,186,183
 | −20: 64,309,614,202 | −19: 83,640,563,766`. The odd-depth skew survives to
 the very bottom of the deepest class solved — DTC 59 holds 53 positions, DTC 60
-holds 7, and a single position sits at DTC 61.
+holds 7, and a single position sits at DTC 61. What those hardest wins actually
+look like is still an open question: `deepest` reports them straight off the
+table (the k = 4 run reproduces the caging position above), but it has not yet
+been run against k = 5 or k = 6.
 
 ## Building
 
@@ -166,6 +169,7 @@ Thud_Endgames test
 Thud_Endgames solve  <max_k> <dir>
 Thud_Endgames verify <dir> <k> [samples]
 Thud_Endgames probe  <dir> <max_k>
+Thud_Endgames deepest <dir> <k> [show_max]
 Thud_Endgames demo   <dir> <max_k>
 Thud_Endgames show   <dir> <side> <piece...>
 ```
@@ -182,7 +186,18 @@ Thud_Endgames show   <dir> <side> <piece...>
   table; `samples = 0` sweeps every position, default is 5,000,000 random
   ones. Exit code 0/1. See *Verification* below.
 - **`probe <dir> <max_k>`** — histograms, the list of forced-but-not-immediate
-  captures, and the deepest (max-DTC) position of class max_k.
+  captures, and the deepest (max-DTC) position of class max_k. Single-threaded
+  and it unranks every caught troll-to-move position, so it is meant for the
+  small classes; past k = 5 use `verify` for the histograms and `deepest` for
+  the hardest wins.
+- **`deepest <dir> <k> [show_max]`** — the max-DTC positions of class k: their
+  count, and each one's board plus a ready-to-paste `show` invocation. This
+  streams only the mapped dtc region — no value lookups, no unranking inside
+  the scan — so it costs one sequential pass and keeps nothing resident beyond
+  an evictable page-cache window, which makes it usable on tables far past RAM
+  and just as fast on a small machine as a large one. All positions at the
+  maximum are counted; `show_max` (default 64) caps how many are printed,
+  which matters for k ≤ 2 where the deepest DTC is 1 and shared by thousands.
 - **`demo <dir> <max_k>`** — picks a DTC-3 position and prints the optimal line.
 - **`show <dir> <side> <piece...>`** — prints the optimal line from a concrete
   position. Side is `d`/`t` (side to move); pieces are `D`/`T` plus a
@@ -194,7 +209,7 @@ Environment variables:
 | variable | effect |
 |---|---|
 | `THUD_TIMING=1` | per-phase timing, op counters, and RSS/peak-RSS for the solver |
-| `THUD_THREADS=n` | thread count for `verify` (default: hardware concurrency) |
+| `THUD_THREADS=n` | thread count for `verify` and `deepest` (default: hardware concurrency) |
 | `THUD_FULL=1` | enables the slow parts of `test` |
 
 ## Source layout

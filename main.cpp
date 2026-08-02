@@ -938,6 +938,116 @@ static int cmd_probe(const std::string& dir, int max_k) {
     return 0;
 }
 
+// The argument list that would reproduce a position via `show`.
+static std::string show_args(const Board& b, Side stm) {
+    std::string s = (stm == Side::Dwarf ? "d" : "t");
+    for (Square q = 0; q < NUM_CELLS; ++q) {
+        if (b.at(q) == Cell::Dwarf)      s += " D" + coord_str(q);
+        else if (b.at(q) == Cell::Troll) s += " T" + coord_str(q);
+    }
+    return s;
+}
+
+// Report the deepest positions of class k -- those with the largest finite DTC,
+// the hardest wins in the class.
+//
+// This streams the mapped dtc region and nothing else: no value lookups, no
+// unranking, no move generation inside the scan. So it costs one sequential
+// pass over k's dtc bytes and holds only an evictable page-cache window, which
+// is what makes it usable where cmd_probe is not -- k = 6's dtc region is
+// 1.23 TB, far past any RAM, but the scan stays bounded by read bandwidth and
+// runs on a small machine as happily as on a large one.
+//
+// Positions at the maximum are counted exhaustively, but only the first
+// `show_max` are kept and printed: for k <= 2 the deepest DTC is 1 and is
+// shared by billions of positions.
+static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
+    Tablebase tb;
+    tb.load(dir, k);
+    SymIndex            idx(k);
+    const TableMap&     t = tb.table(k);
+    const std::uint64_t S = idx.size();
+
+    unsigned nt = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* e = std::getenv("THUD_THREADS"))
+        if (const long v = std::strtol(e, nullptr, 10); v > 0)
+            nt = std::clamp(unsigned(v), 1u, 1024u);
+
+    std::cout << "scanning " << table_path(dir, k) << " (" << S << " positions)\n";
+
+    struct Best {
+        int                        dtc   = 0;
+        std::uint64_t              count = 0;
+        std::vector<std::uint64_t> pos;
+    };
+    std::vector<Best>          best(nt);
+    std::atomic<std::uint64_t> cursor{0}, scanned{0};
+    constexpr std::uint64_t    BLOCK = 1 << 22;
+    const auto t0 = sclock::now();
+
+    auto worker = [&](unsigned tid) {
+        Best& bs = best[tid];
+        for (;;) {
+            const std::uint64_t lo = cursor.fetch_add(BLOCK, std::memory_order_relaxed);
+            if (lo >= S) break;
+            const std::uint64_t hi = std::min(S, lo + BLOCK);
+            for (std::uint64_t p = lo; p < hi; ++p) {
+                const Dtc d = t.dtc[p];
+                if (d == DTC_INF || int(d) < bs.dtc) continue;
+                if (int(d) > bs.dtc) { bs.dtc = d; bs.count = 0; bs.pos.clear(); }
+                ++bs.count;
+                if (bs.pos.size() < show_max) bs.pos.push_back(p);
+            }
+            const std::uint64_t done =
+                scanned.fetch_add(hi - lo, std::memory_order_relaxed) + (hi - lo);
+            if (tid == 0)
+                std::cout << "  ... " << done << " / " << S << " scanned, "
+                          << ms_since(t0) << " ms (" << nt << " threads)\n" << std::flush;
+        }
+    };
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(nt - 1);
+        for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(worker, tid);
+        worker(0);
+    }
+
+    Best top;
+    for (const Best& bs : best) {
+        if (bs.count == 0) continue;
+        if (bs.dtc > top.dtc) { top = bs; continue; }
+        if (bs.dtc == top.dtc) {
+            top.count += bs.count;
+            for (const std::uint64_t p : bs.pos)
+                if (top.pos.size() < show_max) top.pos.push_back(p);
+        }
+    }
+    // Threads finish in arbitrary order, so sort for a reproducible listing.
+    std::sort(top.pos.begin(), top.pos.end());
+
+    std::cout << "\nscanned " << S << " positions in " << ms_since(t0) << " ms ("
+              << nt << " threads)\n";
+    if (top.count == 0) { // k = 0: no trolls, so no capture is ever possible
+        std::cout << "k=" << k << ": no position has a finite DTC.\n";
+        return 0;
+    }
+    std::cout << "k=" << k << ": max DTC = " << top.dtc << ", reached by "
+              << top.count << " folded position(s)";
+    if (top.count > top.pos.size())
+        std::cout << "; showing the first " << top.pos.size();
+    std::cout << "\n";
+
+    for (std::size_t i = 0; i < top.pos.size(); ++i) {
+        const std::uint64_t p        = top.pos[i];
+        auto [b, stm]                = idx.unrank(p);
+        std::cout << "\n[" << (i + 1) << "] code " << p << ", "
+                  << (stm == Side::Dwarf ? "dwarf" : "troll") << " to move, value "
+                  << t.value[p] << ", DTC " << int(t.dtc[p]) << ":\n"
+                  << b.to_string() << "  show <dir> " << show_args(b, stm) << '\n';
+    }
+    return 0;
+}
+
 static std::string sq_str(Square s) { return coord_str(s); }
 
 // Walk the optimal value-preserving line from a concrete position, printing
@@ -1086,6 +1196,9 @@ int main(int argc, char** argv) {
             return cmd_verify(argv[2], std::stoi(argv[3]),
                               argc >= 5 ? std::stoull(argv[4]) : 5000000ULL);
         if (cmd == "probe" && argc >= 4) return cmd_probe(argv[2], std::stoi(argv[3]));
+        if (cmd == "deepest" && argc >= 4)
+            return cmd_deepest(argv[2], std::stoi(argv[3]),
+                               argc >= 5 ? std::stoull(argv[4]) : 64ULL);
         if (cmd == "demo"  && argc >= 4) return cmd_demo(argv[2], std::stoi(argv[3]));
         if (cmd == "show"  && argc >= 5)
             return cmd_show(argv[2], std::vector<std::string>(argv + 3, argv + argc));
@@ -1099,6 +1212,7 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " solve <max_k> <dir>\n"
                  "  " << argv[0] << " verify <dir> <k> [samples]     (samples 0 = full sweep; default 5M)\n"
                  "  " << argv[0] << " probe <dir> <max_k>\n"
+                 "  " << argv[0] << " deepest <dir> <k> [show_max]   (max-DTC positions; default shows 64)\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"
                  "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show /tmp/thud_tb t D05 T18 T32 T35\n";
     return 2;
