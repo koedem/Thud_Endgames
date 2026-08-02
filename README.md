@@ -2,13 +2,13 @@
 
 Retrograde-solved endgame tables for [Thud](https://en.wikipedia.org/wiki/Thud_(game)),
 the asymmetric board game from Terry Pratchett's Discworld. The project currently
-solves the **1 dwarf vs k trolls** family (k ≤ 4 computed so far) exactly: for every
+solves the **1 dwarf vs k trolls** family (k ≤ 6 computed) exactly: for every
 legal position it stores the game-theoretic value and the distance to the first
 capture under optimal play.
 
-Written in C++23, no dependencies beyond the standard library. Solver and
-verifier are both multi-threaded (`THUD_THREADS` overrides; the solver
-defaults to the physical core count).
+Written in C++23, no dependencies beyond the standard library. The solver and
+the table-scanning commands (`verify`, `deepest`) are all multi-threaded
+(`THUD_THREADS` overrides; the solver defaults to the physical core count).
 
 ## The game, briefly
 
@@ -415,29 +415,43 @@ passes, which is the standard external-memory approach.
   500-million sample. A full per-position sweep is I/O-bound to roughly 640
   days and would need the batched-and-sorted lookup redesign described under
   Verification.
-- k = 6's peak RSS of 1,016 GB against 1.06 TB of RAM leaves no headroom to
-  spare. If a future class needs more, the reserve idea is to flush the final
-  values to the mapped file after pass 2 and read them back through the
-  mapping during the DTC pass, which drops the DTC phase from 6 to 4
-  bits/position and moves the ceiling back to the middle phases.
-- All table consumers (`verify`/`probe`/`demo`/`show`) read through mapped
-  files, so verifying a result needs no more RAM than the verifier's working
-  set — the 1.54 TB k = 6 table is checkable on a far smaller machine than
-  the one that produced it, given patience.
-- Filesystem compression is remarkably effective on these tables: the 58.6 GB
-  k = 5 table occupies ~5.5 GB on a compressing filesystem, since both regions
-  are dominated by long uniform runs (99.96% of decided positions have
-  DTC = 1, and values cluster into four codes). A purpose-built compressed
-  table format is an obvious future direction — it could exploit the index
-  structure rather than relying on a generic compressor.
-- Known soft spots for larger classes: the DTC propagation rescans the whole
-  frontier bitmap once per layer (154 GB per scan at k = 6, ~0.001% dense),
-  which a per-chunk any-bits summary bitmap would largely eliminate; and there
-  is no checkpoint between pass 2 and the DTC pass, so an interrupted run
-  restarts the class from scratch. Values are final the moment pass 2 ends and
-  the DTC pass recomputes its seeds from them on demand, so that checkpoint is
-  cheap in principle — an early flush of the value region plus a phase marker
-  in the header.
+- All table consumers (`verify`/`probe`/`deepest`/`demo`/`show`) read through
+  mapped files, so inspecting a result needs no more RAM than the command's
+  own working set — the 1.54 TB k = 6 table is scannable on a far smaller
+  machine than the one that produced it.
+
+**k = 7 is not a matter of patience.** At roughly 2.9 × 10¹³ folded positions
+it would need a ~24 TB anonymous working set and a ~36 TB table — about 25x
+the k = 6 run in every dimension at once, which no amount of space-saving
+trickery closes. The family is therefore computed as far as it is going to be,
+and what remains is about what can be learned from the tables that exist.
+
+Still open:
+
+- **Run `deepest` against k = 5 and k = 6.** Nobody has yet seen the hardest
+  wins in either class — 43 positions at DTC 37, and a single position at
+  DTC 61. The command exists and costs one streaming pass; only the k = 4
+  answer (the caging position above) has ever been looked at.
+- **A purpose-built compressed table format.** Filesystem compression already
+  squeezes the 58.6 GB k = 5 table to ~5.5 GB, since both regions are
+  dominated by long uniform runs (99.96% of decided positions have DTC = 1,
+  and values cluster into four codes). A format aware of the index structure
+  should beat a generic compressor comfortably.
+- **Full per-position verification of k = 6**, which needs the batched
+  index-sorted lookup redesign described under *Verification*. This buys
+  completeness rather than confidence — the whole-table invariants and the
+  exact counter predictions already cover the failure modes most likely at
+  that scale.
+
+Shelved, because each existed only to make a larger class possible: the
+uint16 dtc region (max DTC is 61 against a cap of 254), the reserve idea
+(flushing values to the mapping after pass 2 to halve the DTC phase's
+footprint), a pass-2 checkpoint for resuming an interrupted solve, and a
+per-chunk any-bits summary bitmap to spare the DTC propagation its full
+frontier rescan — worth ~34 minutes of an 11 h 41 min run. Parallelizing
+`probe` is likewise low value now that `verify` covers its histograms and
+`deepest` covers its one unique capability.
+
 - The solver is parallel as of July 2026: every pass (pass 1, up-pass,
   pass 2, DTC init + BFS) runs on a gang of threads — full scans claim
   aligned position blocks off an atomic cursor, propagation drains claim
