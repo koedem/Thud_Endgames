@@ -63,9 +63,35 @@ desktop, 32 GB RAM); the single-threaded numbers are kept for scale:
 | 3 | 36,845,172 | 2.1 s | 19 s | 0.07 GB | 46 MB |
 | 4 | 1,473,806,880 | 2.0 min | 18.7 min | 2.5 GB | 1.85 GB |
 
+k = 5 and k = 6 were solved on a 128-thread server with 1.06 TB of RAM:
+
+| k | folded positions | solve time | peak RSS | table on disk |
+|--:|-----------------:|-----------:|---------:|--------------:|
+| 4 | 1,473,806,880 | 22 s | 2.5 GB | 1.85 GB |
+| 5 | 46,867,058,784 | 16.7 min | 78 GB | 58.6 GB |
+| 6 | 1,234,165,881,312 | 11 h 41 min | 1,016 GB | 1.54 TB |
+
 (Peak RSS includes the resident pages of the memory-mapped output file, which
 are evictable page cache rather than anonymous RAM — the hard anonymous
-footprint at k = 4 is ~1.1 GB, the DTC phase's 6 bits/position.)
+footprint at k = 4 is ~1.1 GB, the DTC phase's 6 bits/position. At k = 6 that
+is ~0.93 TB against 1.06 TB of RAM: the run fits only because the mapped
+file's share of the resident set is reclaimable, and indeed RSS falls back to
+865 GB during the up-pass while the kernel writes pages out.)
+
+The k = 6 phase profile shows where a class that big actually spends its time:
+pass 1 36.6 min, up-pass 43.2 min, pass 2 6 h 51 min, DTC init 1 h 41 min,
+DTC propagation 34.5 min, final value flush ~1 h 14 min. Pass 2 remains the
+dominant cost and is compute-bound — its operation counts grew 25x from k = 5
+against 26.3x more positions, so per-position work is flat and the 35x wall
+time reflects roughly 1.4x per-operation slowdown from memory pressure plus
+62 generations instead of 38. The two phases that grew far worse than
+linearly are I/O-bound rather than algorithmic: DTC init (262x) writes the
+whole 1.23 TB dtc region through the mapping at ~200 MB/s, and the final
+flush pushes the 309 GB value region. At k = 5 both regions simply fit in
+page cache and never touched the disk during the solve. DTC propagation
+(441x) is the one genuinely soft spot: it rescans the full 154 GB frontier
+bitmap once per layer for a frontier that is only ~0.001% dense, which a
+per-chunk any-bits summary bitmap would cut by roughly the summary's fan-out.
 
 Findings so far:
 
@@ -93,11 +119,35 @@ Findings so far:
   vacate one on their turn, giving the dwarf a hurl. Three trolls can never
   enclose this way, which is why k ≤ 3 solves have no such region.
 
+- **Depth keeps growing, but slowly.** Max DTC by class: 1, 1, 3, 21, 37, 61
+  for k = 0..6 — increments of +18, +16, +24 over the last three classes. The
+  uint8 dtc region caps at 254, so the format has room for several more
+  classes even if the growth accelerates.
+
+- **The hunt gets steadily more decisive.** Share of positions where the dwarf
+  is caught under best play: 21% at k = 4, 24.6% at k = 5, 28.0% at k = 6. The
+  perpetual-draw share shrinks correspondingly (71% → 65.2% → 60.0%), while
+  the fraction that converts via a hurl creeps up (8% → 10.2% → 12.0%). Even
+  with six trolls, though, a majority of placements are still drawn, and
+  captures remain overwhelmingly immediate: 99.89% of the 493 billion decided
+  k = 6 positions have DTC = 1.
+
 k = 4 value histogram (M = −15): `−16: 306,654,347 | −15: 1,044,628,328 |
 −12: 34,950,240 | −11: 87,573,965` — so with best play, 21% of placements end
 with the dwarf caught, 71% shuffle forever, and 8% convert via a hurl.
 The DTC histogram thins roughly geometrically (`2: 17,056 … 21: 20`) with a
 strong odd-depth skew: forcing the *defender* into zugzwang is the rare step.
+
+k = 5 value histogram (M = −19): `−20: 11,531,764,456 | −19: 30,560,246,924 |
+−16: 1,736,434,957 | −15: 3,038,612,447`. The same odd-depth skew persists all
+the way down the DTC tail (`21: 6,517` against `22: 757`, `37: 43` at the
+bottom), and immediate captures still dominate overwhelmingly: 16.30 billion
+of the 16.31 billion decided positions have DTC = 1.
+
+k = 6 value histogram (M = −23): `−24: 345,218,517,161 | −23: 740,997,186,183
+| −20: 64,309,614,202 | −19: 83,640,563,766`. The odd-depth skew survives to
+the very bottom of the deepest class solved — DTC 59 holds 53 positions, DTC 60
+holds 7, and a single position sits at DTC 61.
 
 ## Building
 
@@ -293,7 +343,30 @@ and checks:
 
 A deliberately corrupted table (one value flipped) fails four independent
 checks. The full 1.47-billion-position k = 4 sweep passed in ~22 minutes on
-24 threads.
+24 threads; the full 46.9-billion-position k = 5 sweep passed on the 128-thread
+server.
+
+Two solver counters double as **independent predictions about the finished
+table**, since they come from the propagation's own bookkeeping while the
+histograms come from the verifier's spec-path rescan:
+
+- the up-pass `pops` count equals the number of positions valued above M;
+- the DTC `settles` count equals the number of positions with DTC ≥ 2.
+
+Both held exactly at k = 4 (122,524,205 pops) and k = 5 (4,775,047,404 pops;
+5,974,851 settles). They were then used as genuine *predictions* for k = 6,
+stated from the solve log before the table was read back: 147,950,177,968
+positions above M = −23, exactly 554,577,112 positions with DTC ≥ 2, and a
+maximum DTC of 61. The verifier's independent rescan reproduced all three
+exactly.
+
+Note what this does and does not certify. The counters come from the
+propagation's frontier bookkeeping and the histograms from a spec-path rescan
+of the finished file, so agreement is strong evidence that every value landed
+in the slot it belonged in — it would break under any ranking, packing, or
+64-bit-index defect. It is *not* independent of the game logic itself, since a
+flaw in the propagation would corrupt counter and table alike. That part rests
+on the per-position trio, which is k-generic code swept in full at k ≤ 5.
 
 `verify` (like `probe`, `demo`, and `show`) reads the tables through a
 read-only mapping (`TableMap`) and never decodes them into RAM: values are
@@ -301,21 +374,55 @@ unpacked per access from the mapped 2-bit words, DTCs are read in place. Its
 resident footprint is evictable page cache, so tables far larger than memory
 — the 59 GB k = 5 table, say — remain verifiable on a 32 GB machine.
 
+**At k = 6 a full sweep is out of reach, and the reason is random I/O rather
+than compute.** The full-scan invariants and both histograms still cover all
+1.234 T positions and cost only a streaming read (1.43 h at 300 MB/s), but the
+per-position trio jumps to scattered successor slots across a 1.54 TB file.
+Measured on the 128-thread server: 22,292 positions/s aggregate — about
+5.7 ms of wall time per position per thread, with CPU utilisation collapsing
+to roughly three busy cores because every thread spends its time blocked on
+major faults. A 500-million-position sample (0.04% of the class) took 7.7
+hours; the full sweep would take about 640 days. The structural asymmetry is
+that the 309 GB value region fits comfortably in RAM while the 1.23 TB dtc
+region does not, so it is DTC lookups that miss. Closing this gap properly
+means changing the access pattern, not the hardware: batching the successor
+lookups and sorting them by index turns the random walk back into streaming
+passes, which is the standard external-memory approach.
+
 ## Status / roadmap
 
-- k = 0..4 solved and verified; tables total ~1.9 GB on disk (v4).
-- k = 5 (≈ 47 billion folded positions) now projects to ~35 GB of anonymous
-  peak (6 bits/position, set by the DTC phase; `dtc[]` and both value tables
-  live in file mappings) and a 59 GB table — i.e. k = 5 fits a 64 GB machine
-  with room to spare. A k = 6 solve (~1.24 T positions) projects to ~0.93 TB
-  anonymous peak (middle phases ~0.78 TB, pass 1 ~0.62 TB) — within reach of
-  a 1 TB machine, with runtime (weeks single-threaded, days parallel) as the
-  real blocker. The uint8 DTC format caps at 254 plies; the DTC pass throws
-  rather than alias into ∞, and a uint16 dtc region would be the (mechanical)
-  escape hatch.
+- k = 0..5 solved and **verified**; k = 5 passed the full-sweep trio over all
+  46.9 billion positions. Tables through k = 5 total ~60 GB on disk (v4).
+- **k = 6 solved and verified as far as is practical** (1.234 T folded
+  positions, 11 h 41 min on 128 threads, 1.54 TB table): the full-scan
+  invariants and both histograms cover every position, the three solver-counter
+  predictions were reproduced exactly, and the per-position trio passed on a
+  500-million sample. A full per-position sweep is I/O-bound to roughly 640
+  days and would need the batched-and-sorted lookup redesign described under
+  Verification.
+- k = 6's peak RSS of 1,016 GB against 1.06 TB of RAM leaves no headroom to
+  spare. If a future class needs more, the reserve idea is to flush the final
+  values to the mapped file after pass 2 and read them back through the
+  mapping during the DTC pass, which drops the DTC phase from 6 to 4
+  bits/position and moves the ceiling back to the middle phases.
 - All table consumers (`verify`/`probe`/`demo`/`show`) read through mapped
-  files, so verifying a k = 5 result needs no more RAM than the verifier's
-  working set.
+  files, so verifying a result needs no more RAM than the verifier's working
+  set — the 1.54 TB k = 6 table is checkable on a far smaller machine than
+  the one that produced it, given patience.
+- Filesystem compression is remarkably effective on these tables: the 58.6 GB
+  k = 5 table occupies ~5.5 GB on a compressing filesystem, since both regions
+  are dominated by long uniform runs (99.96% of decided positions have
+  DTC = 1, and values cluster into four codes). A purpose-built compressed
+  table format is an obvious future direction — it could exploit the index
+  structure rather than relying on a generic compressor.
+- Known soft spots for larger classes: the DTC propagation rescans the whole
+  frontier bitmap once per layer (154 GB per scan at k = 6, ~0.001% dense),
+  which a per-chunk any-bits summary bitmap would largely eliminate; and there
+  is no checkpoint between pass 2 and the DTC pass, so an interrupted run
+  restarts the class from scratch. Values are final the moment pass 2 ends and
+  the DTC pass recomputes its seeds from them on demand, so that checkpoint is
+  cheap in principle — an early flush of the value region plus a phase marker
+  in the header.
 - The solver is parallel as of July 2026: every pass (pass 1, up-pass,
   pass 2, DTC init + BFS) runs on a gang of threads — full scans claim
   aligned position blocks off an atomic cursor, propagation drains claim
@@ -325,5 +432,7 @@ resident footprint is evictable page cache, so tables far larger than memory
   idempotent dirty mark, races cannot change the fixpoint and the output
   stays byte-identical to the sequential solver (verified k = 0..4, with
   every op counter matching exactly). Speedup at k = 4: 9.6x on 12 threads
-  (memory bandwidth caps scaling beyond the physical cores). k = 5 now
-  projects to ~1 h.
+  (memory bandwidth caps scaling beyond the physical cores) and 51x on the
+  128-thread server, where the same class solves in 22 s. NUMA interleaving
+  (`numactl --interleave=all`) was measured there and made no difference —
+  the arrays are already first-touched by the striped parallel fill.

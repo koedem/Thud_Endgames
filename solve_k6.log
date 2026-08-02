@@ -1,0 +1,55 @@
+  [retro k=1] pass1            10 ms | rss      4 MB (peak      4 MB)
+  [retro k=1] up-pass          20 ms | rss      5 MB (peak      5 MB)
+  [retro k=1] up ops: pops=187 rescan=0 succ_rank=0 max_upd=0 mark=0 raised=0 gens=1
+  [retro k=1] pass2            20 ms | rss      5 MB (peak      5 MB)
+  [retro k=1] pass2 ops: pops=3911 recompute=3388 succ_rank=119791 min_upd=0 mark=19269 gens=2 threads=128
+  [retro k=1] dtc-init         17 ms | rss      5 MB (peak      5 MB)
+  [retro k=1] dtc-prop          0 ms | rss      5 MB (peak      5 MB)
+  [retro k=1] dtc ops: settles=0 rescans=0 layers=1
+  [retro k=2] pass1            10 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] up-pass          18 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] up ops: pops=29695 rescan=0 succ_rank=0 max_upd=0 mark=0 raised=0 gens=1
+  [retro k=2] pass2            51 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] pass2 ops: pops=383059 recompute=303064 succ_rank=10439477 min_upd=0 mark=2803687 gens=2 threads=128
+  [retro k=2] dtc-init         17 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] dtc-prop          0 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] dtc ops: settles=0 rescans=0 layers=1
+  [retro k=3] pass1            48 ms | rss     58 MB (peak     58 MB)
+  [retro k=3] up-pass          34 ms | rss     58 MB (peak     58 MB)
+  [retro k=3] up ops: pops=2343343 rescan=0 succ_rank=0 max_upd=0 mark=0 raised=0 gens=1
+  [retro k=3] pass2           331 ms | rss     62 MB (peak     62 MB)
+  [retro k=3] pass2 ops: pops=22032349 recompute=15949422 succ_rank=537888979 min_upd=2518 mark=201606743 gens=4 threads=128
+  [retro k=3] dtc-init         29 ms | rss     67 MB (peak     67 MB)
+  [retro k=3] dtc-prop         10 ms | rss     67 MB (peak     67 MB)
+  [retro k=3] dtc ops: settles=149 rescans=72 layers=3
+  [retro k=4] pass1          1942 ms | rss   2118 MB (peak   2118 MB)
+  [retro k=4] up-pass        1128 ms | rss   2118 MB (peak   2215 MB)
+  [retro k=4] up ops: pops=122524205 rescan=1 succ_rank=13 max_upd=0 mark=13 raised=1 gens=2
+  [retro k=4] pass2         14514 ms | rss   2294 MB (peak   2294 MB)
+  [retro k=4] pass2 ops: pops=919981465 recompute=613344949 succ_rank=20282932767 min_upd=809691 mark=9594927545 gens=22 threads=128
+  [retro k=4] dtc-init        561 ms | rss   2469 MB (peak   2469 MB)
+  [retro k=4] dtc-prop        114 ms | rss   2469 MB (peak   2469 MB)
+  [retro k=4] dtc ops: settles=43277 rescans=18676 layers=21
+  [retro k=5] pass1         73573 ms | rss  67225 MB (peak  67225 MB)
+  [retro k=5] up-pass       60198 ms | rss  67225 MB (peak  72684 MB)
+  [retro k=5] up ops: pops=4775047404 rescan=163 succ_rank=3245 max_upd=0 mark=3245 raised=163 gens=2
+  [retro k=5] pass2        702968 ms | rss  72812 MB (peak  72812 MB)
+  [retro k=5] pass2 ops: pops=30221774443 recompute=18692401101 succ_rank=606394159972 min_upd=132350705 mark=340428916533 gens=38 threads=128
+  [retro k=5] dtc-init      23219 ms | rss  78399 MB (peak  78399 MB)
+  [retro k=5] dtc-prop       4695 ms | rss  78399 MB (peak  78399 MB)
+  [retro k=5] dtc ops: settles=5974851 rescans=2777817 layers=37
+  [retro k=6] pass1        2197373 ms | rss 1013780 MB (peak 1016257 MB)
+  [retro k=6] up-pass      2592065 ms | rss 865369 MB (peak 1016333 MB)
+  [retro k=6] up ops: pops=147950177968 rescan=13193 succ_rank=352684 max_upd=0 mark=356176 raised=13193 gens=2
+  [retro k=6] pass2        24652958 ms | rss 1005073 MB (peak 1016333 MB)
+  [retro k=6] pass2 ops: pops=818342379569 recompute=473347292246 succ_rank=15061849495203 min_upd=14564311558 mark=9607824007698 gens=62 threads=128
+  [retro k=6] dtc-init     6081496 ms | rss 960617 MB (peak 1016333 MB)
+  [retro k=6] dtc-prop     2072331 ms | rss 983709 MB (peak 1016333 MB)
+  [retro k=6] dtc ops: settles=554577112 rescans=300255303 layers=61
+k=0: 52 entries, 1 ms -> /Thud_TB/tables/thud_1vK_0.tb
+k=1: 8476 entries, 70 ms -> /Thud_TB/tables/thud_1vK_1.tb
+k=2: 686556 entries, 131 ms -> /Thud_TB/tables/thud_1vK_2.tb
+k=3: 36845172 entries, 607 ms -> /Thud_TB/tables/thud_1vK_3.tb
+k=4: 1473806880 entries, 22263 ms -> /Thud_TB/tables/thud_1vK_4.tb
+k=5: 46867058784 entries, 1001395 ms -> /Thud_TB/tables/thud_1vK_5.tb
+k=6: 1234165881312 entries, 42044735 ms -> /Thud_TB/tables/thud_1vK_6.tb
