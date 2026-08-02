@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "board.h"
+#include "ctable.h"
 #include "index.h"
 #include "moves.h"
 #include "solver.h"
@@ -1185,6 +1186,34 @@ static int cmd_demo(const std::string& dir, int max_k) {
     return 0;
 }
 
+// Convert a solved v4 table to the v5 compressed format. The v4 file is left
+// alone: it stays the byte-exact reference every solver change is gated on.
+static int cmd_compress(const std::string& dir, int k, int level) {
+    const std::string in  = table_path(dir, k);
+    const std::string out = ctable_path(dir, k);
+    std::cout << "compressing " << in << " -> " << out << " (level " << level << ")\n";
+
+    const CompressStats s = compress_table(in, out, level);
+
+    auto pct = [&](std::uint64_t b) { return 100.0 * double(b) / double(s.out_bytes); };
+    auto bpp = [&](std::uint64_t b) { return 8.0 * double(b) / double(s.positions); };
+
+    std::cout << "\n  positions   " << s.positions << " in " << s.nblocks << " blocks\n"
+              << "  v4 payload  " << s.in_bytes << " bytes\n"
+              << "  v5 total    " << s.out_bytes << " bytes  ("
+              << double(s.in_bytes) / double(s.out_bytes) << "x, " << bpp(s.out_bytes)
+              << " bits/position)\n"
+              << "    values    " << s.value_bytes << " bytes  (" << pct(s.value_bytes)
+              << "%, " << bpp(s.value_bytes) << " bits/pos, largest block "
+              << s.max_block << " B, " << s.raw_blocks << " stored raw)\n"
+              << "    dtc       " << s.exc_bytes << " bytes  (" << pct(s.exc_bytes)
+              << "%, " << s.exc_count << " exceptions = "
+              << 100.0 * double(s.exc_count) / double(s.positions) << "% of positions)\n"
+              << "    directory " << s.dir_bytes << " bytes  (" << pct(s.dir_bytes) << "%)\n"
+              << "\n  " << s.ms << " ms\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string cmd = (argc >= 2) ? argv[1] : "test";
     try {
@@ -1193,6 +1222,9 @@ int main(int argc, char** argv) {
         if (cmd == "verify" && argc >= 4)
             return cmd_verify(argv[2], std::stoi(argv[3]),
                               argc >= 5 ? std::stoull(argv[4]) : 5000000ULL);
+        if (cmd == "compress" && argc >= 4)
+            return cmd_compress(argv[2], std::stoi(argv[3]),
+                                argc >= 5 ? std::stoi(argv[4]) : 19);
         if (cmd == "probe" && argc >= 4) return cmd_probe(argv[2], std::stoi(argv[3]));
         if (cmd == "deepest" && argc >= 4)
             return cmd_deepest(argv[2], std::stoi(argv[3]),
@@ -1209,6 +1241,7 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " test\n"
                  "  " << argv[0] << " solve <max_k> <dir>\n"
                  "  " << argv[0] << " verify <dir> <k> [samples]     (samples 0 = full sweep; default 5M)\n"
+                 "  " << argv[0] << " compress <dir> <k> [level]     (v4 -> v5 compressed; default level 19)\n"
                  "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " deepest <dir> <k> [show_max]   (max-DTC positions; default shows 64)\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"

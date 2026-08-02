@@ -63,11 +63,16 @@ public:
     int           k()    const { return k_; }
     std::uint64_t size() const { return size_; }
 
+    // The packed 2-bit value region as stored. The v5 compressor recompresses
+    // these words verbatim, so it needs them raw rather than through the view.
+    const std::uint64_t* packed_values() const { return words_; }
+
 private:
-    std::uint64_t bytes_ = 0; // mapped length (whole file)
-    std::uint64_t size_  = 0; // positions
-    int           k_     = 0;
-    char*         map_   = nullptr;
+    std::uint64_t        bytes_ = 0; // mapped length (whole file)
+    std::uint64_t        size_  = 0; // positions
+    int                  k_     = 0;
+    char*                map_   = nullptr;
+    const std::uint64_t* words_ = nullptr;
 };
 
 // Conventional path for the k-troll table inside a directory.

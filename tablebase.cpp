@@ -165,9 +165,9 @@ TableMap::TableMap(const std::string& path) {
     void* m = ::mmap(nullptr, bytes_, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd); // the mapping keeps the file alive
     if (m == MAP_FAILED) throw std::runtime_error("cannot mmap: " + path);
-    map_ = static_cast<char*>(m);
-    const auto* words = reinterpret_cast<const std::uint64_t*>(map_ + sizeof(Header));
-    value = ValueView(words, k_);
+    map_   = static_cast<char*>(m);
+    words_ = reinterpret_cast<const std::uint64_t*>(map_ + sizeof(Header));
+    value  = ValueView(words_, k_);
     dtc   = reinterpret_cast<const Dtc*>(map_ + sizeof(Header) +
                                          value_words(size_) * sizeof(std::uint64_t));
 }
