@@ -1,8 +1,6 @@
 #include "index.h"
 
-#include <algorithm>
 #include <array>
-#include <vector>
 
 namespace thud {
 

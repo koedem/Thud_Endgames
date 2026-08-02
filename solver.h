@@ -145,7 +145,7 @@ public:
     // up-pass), which makes the CAS loops ABA-free. VAL_DEC is monotone in
     // the code, so code min/max IS value min/max on the packed words.
     unsigned get_atomic(std::uint64_t i) const {
-        std::atomic_ref<std::uint64_t> w(const_cast<std::uint64_t&>(w_[i >> 5]));
+        std::atomic_ref<std::uint64_t> w(w_[i >> 5]);
         return unsigned(w.load(std::memory_order_acquire) >> ((i & 31) << 1)) & 3u;
     }
     void set_atomic(std::uint64_t i, unsigned code) {
@@ -230,7 +230,7 @@ public:
     }
     std::uint64_t* raw() { return w_.get(); }
     std::uint64_t  word_count() const { return nw_; }
-    void swap(Bit1& o) { w_.swap(o.w_); std::swap(nw_, o.nw_); }
+    void swap(Bit1& o) noexcept { w_.swap(o.w_); std::swap(nw_, o.nw_); }
     // OR the set bits of words [lo, hi) into dst and clear them here
     // (publish-and-reset). Range-based so the gang can stripe it: each word
     // is read-modify-written by exactly one stripe.
@@ -373,6 +373,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
             const std::uint64_t CHUNK =
                 std::max<std::uint64_t>(256, W / (std::uint64_t(n_threads) * 64));
             std::vector<std::jthread> pool;
+            pool.reserve(std::size_t(n_threads));
             for (int t = 0; t < n_threads; ++t)
                 pool.emplace_back([&, t] {
                     SweepScratch&       s  = scratch[std::size_t(t)];
@@ -421,6 +422,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         alignas(64) std::atomic<std::uint64_t> cursor{base};
         std::vector<SweepScratch>  scratch(n_threads);
         std::vector<std::jthread>  pool;
+        pool.reserve(std::size_t(n_threads));
         for (int t = 0; t < n_threads; ++t)
             pool.emplace_back([&, t] {
                 SweepScratch& s = scratch[std::size_t(t)];
@@ -527,8 +529,8 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         // scan; nxt is empty and the aligned blocks own their words, so the
         // seed sets are plain writes.
         for (const SweepScratch& s : par_scan(0, half,
-                 [&](SweepScratch& s, std::uint64_t p) {
-                     if (vget(p) > M) { nxt.set(p); s.any = true; }
+                 [&](SweepScratch& sc, std::uint64_t p) {
+                     if (vget(p) > M) { nxt.set(p); sc.any = true; }
                  }))
             if (s.any) nxt_any = true;
 
@@ -649,8 +651,8 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // Seeds: troll capture nodes (-4k); pass 1 is the only writer below M so
     // far. PARALLEL scan, same word-ownership argument as the up-pass seeds.
     for (const SweepScratch& s : par_scan(half, S,
-             [&](SweepScratch& s, std::uint64_t p) {
-                 if (vget(p) < M) { nxt.set(p); s.any = true; }
+             [&](SweepScratch& sc, std::uint64_t p) {
+                 if (vget(p) < M) { nxt.set(p); sc.any = true; }
              }))
         if (s.any) nxt_any = true;
     std::uint64_t p2_gens = 0;

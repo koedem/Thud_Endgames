@@ -87,7 +87,7 @@ static void histogram(const Tab& t, std::uint64_t n, const std::string& label) {
     std::map<int, std::uint64_t> h;
     for (std::uint64_t p = 0; p < n; ++p) ++h[t.value[p]];
     std::cout << "  " << label << " value histogram:";
-    for (auto [v, n] : h) std::cout << "  " << v << ":" << n;
+    for (auto [v, cnt] : h) std::cout << "  " << v << ":" << cnt;
     std::cout << '\n';
 }
 
@@ -214,7 +214,7 @@ static void verify_sym_class(const Table& tab, const Table& prev, int k,
 
     bool range_ok = true;
     for (Value v : tab.value)
-        if (std::find(allowed.begin(), allowed.end(), v) == allowed.end()) range_ok = false;
+        if (std::ranges::find(allowed, v) == allowed.end()) range_ok = false;
     check(range_ok, tag + ": all values in expected set");
 
     bool bellman_ok = true;
@@ -837,7 +837,7 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
             const std::uint64_t hi = std::min(n, lo + BLOCK);
             for (std::uint64_t i = lo; i < hi; ++i) {
                 const std::uint64_t p = full ? i : pick(rng);
-                if (bellman(idx, prev_idx, prev, tab, k, p) != int(tab.value[p]))
+                if (bellman(idx, prev_idx, prev, tab, k, p) != tab.value[p])
                     if (tl.bell++ == 0) tl.first_bell = p;
                 if (dtc_recompute(idx, prev_idx, prev, tab, k, p) != tab.dtc[p])
                     if (tl.drec++ == 0) tl.first_drec = p;
@@ -1023,7 +1023,7 @@ static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
         }
     }
     // Threads finish in arbitrary order, so sort for a reproducible listing.
-    std::sort(top.pos.begin(), top.pos.end());
+    std::ranges::sort(top.pos);
 
     std::cout << "\nscanned " << S << " positions in " << ms_since(t0) << " ms ("
               << nt << " threads)\n";
@@ -1047,8 +1047,6 @@ static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
     }
     return 0;
 }
-
-static std::string sq_str(Square s) { return coord_str(s); }
 
 // Walk the optimal value-preserving line from a concrete position, printing
 // each ply until the capture. Uses probes so the displayed boards are exactly
@@ -1088,10 +1086,10 @@ static void print_line(const Tablebase& tb, Board b, Side stm) {
 
         const char* who = (stm == Side::Dwarf) ? "Dwarf" : "Troll";
         b = apply_move(b, chosen, stm);
-        std::cout << "ply " << ply << ": " << who << ' ' << sq_str(chosen.from)
-                  << " -> " << sq_str(chosen.to);
+        std::cout << "ply " << ply << ": " << who << ' ' << coord_str(chosen.from)
+                  << " -> " << coord_str(chosen.to);
         if (capture) {
-            std::cout << "  captures dwarf at " << sq_str(chosen.captures[0]) << "\n\n"
+            std::cout << "  captures dwarf at " << coord_str(chosen.captures[0]) << "\n\n"
                       << b.to_string()
                       << "Dwarf captured -- final margin (dwarf POV) = "
                       << tb.probe(b, other(stm)) << '\n';
