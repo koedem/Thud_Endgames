@@ -302,6 +302,19 @@ ValueView TableMap::value_view() const {
     return ValueView(words_, k_);
 }
 
+void TableMap::block_exceptions(std::uint64_t b, std::vector<DtcException>& out) const {
+    out.clear();
+    if (!compressed_ || b >= nblocks_) return;
+    constexpr std::uint32_t OFF_MASK = (1u << CT_EXC_DTC_SHIFT) - 1;
+    const std::uint64_t     p0       = b << CT_BLOCK_SHIFT;
+    out.reserve(edir_[b + 1] - edir_[b]);
+    for (std::uint64_t i = edir_[b]; i < edir_[b + 1]; ++i) {
+        const std::uint32_t r = exc_[i];
+        out.push_back({p0 + (r & OFF_MASK),
+                       static_cast<Dtc>((r >> CT_EXC_DTC_SHIFT) & CT_EXC_DTC_MASK)});
+    }
+}
+
 const std::uint64_t* TableMap::block(std::uint64_t b) const {
     const unsigned id = my_slot();
     if (id >= slots_.size())

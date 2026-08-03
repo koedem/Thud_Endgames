@@ -6,7 +6,8 @@ solves the **1 dwarf vs k trolls** family (k ≤ 6 computed) exactly: for every
 legal position it stores the game-theoretic value and the distance to the first
 capture under optimal play.
 
-Written in C++23, no dependencies beyond the standard library. The solver and
+Written in C++23; the only dependency beyond the standard library is libzstd,
+which backs the compressed table format. The solver and
 the table-scanning commands (`verify`, `deepest`) are all multi-threaded
 (`THUD_THREADS` overrides; the solver defaults to the physical core count).
 
@@ -130,7 +131,8 @@ cmake -DCMAKE_BUILD_TYPE=Release -B build
 cmake --build build -j
 ```
 
-Requires a C++23 compiler (developed with GCC). All commands below refer to the
+Requires a C++23 compiler (developed with GCC) and libzstd with its headers
+(`libzstd-dev` on Debian/Ubuntu), which backs the compressed table format. All commands below refer to the
 resulting `build/Thud_Endgames` binary.
 
 ## Usage
@@ -139,6 +141,8 @@ resulting `build/Thud_Endgames` binary.
 Thud_Endgames test
 Thud_Endgames solve  <max_k> <dir>
 Thud_Endgames verify <dir> <k> [samples]
+Thud_Endgames compress <dir> <k> [level]
+Thud_Endgames compare  <dir> <k> [samples]
 Thud_Endgames probe  <dir> <max_k>
 Thud_Endgames deepest <dir> <k> [show_max]
 Thud_Endgames demo   <dir> <max_k>
@@ -156,6 +160,14 @@ Thud_Endgames show   <dir> <side> <piece...>
 - **`verify <dir> <k> [samples]`** — independent verification of a solved
   table; `samples = 0` sweeps every position, default is 5,000,000 random
   ones. Exit code 0/1. See *Verification* below.
+- **`compress <dir> <k> [level]`** — converts a solved `.tb` to the compressed
+  `.ctb` format described under *Compression* below. One streaming pass on a
+  thread gang; the `.tb` is left alone.
+- **`compare <dir> <k> [samples]`** — the content-identity gate: every position
+  of `.ctb` must decode to exactly what `.tb` holds. `samples = 0` (the
+  default) sweeps everything; a sample strides rather than randomizes so the
+  scan stays sequential. A full sweep also checks the stored record count
+  against the DTC ≥ 2 positions it finds. Exit code 0/1.
 - **`probe <dir> <max_k>`** — histograms, the forced-but-not-immediate
   captures, and the deepest position of class max_k. Single-threaded, and it
   unranks every caught troll-to-move position, so it is for the small classes
@@ -163,10 +175,13 @@ Thud_Endgames show   <dir> <side> <piece...>
   hardest wins.
 - **`deepest <dir> <k> [show_max]`** — the max-DTC positions of class k: how
   many there are, and each one's board plus a ready-to-paste `show` command.
-  It streams only the mapped dtc region, one sequential pass with nothing held
-  resident, so it works on tables far past RAM and is no slower on a small
-  machine than a large one. `show_max` (default 64) caps how many are printed,
-  which matters at k ≤ 2 where the deepest DTC is 1 and shared by thousands.
+  On a v4 table it streams the mapped dtc region, one sequential pass with
+  nothing held resident. On a compressed one it reads the stored DTC ≥ 2
+  records instead and decompresses nothing at all, which is the whole table's
+  worth of information about deep positions in a few MB: k = 4 drops from
+  192 ms and 1.44 GB resident to under a millisecond and 8.8 MB.
+  `show_max` (default 64) caps how many are printed, which matters at
+  k ≤ 2 where the deepest DTC is 1 and shared by thousands.
 - **`demo <dir> <max_k>`** — picks a DTC-3 position and prints the optimal line.
 - **`show <dir> <side> <piece...>`** — prints the optimal line from a concrete
   position. Side is `d`/`t` (side to move); pieces are `D`/`T` plus a
@@ -180,6 +195,7 @@ Environment variables:
 | `THUD_TIMING=1` | per-phase timing, op counters, and RSS/peak-RSS for the solver |
 | `THUD_THREADS=n` | thread count for `verify` and `deepest` (default: hardware concurrency) |
 | `THUD_FULL=1` | enables the slow parts of `test` |
+| `THUD_CACHE_BLOCKS=n` | decompressed blocks cached per thread per compressed table (default 64, 64 KB each) |
 
 ## Source layout
 
@@ -190,7 +206,8 @@ Environment variables:
 | `index.h/.cpp` | compile-time geometry and binomial tables; `EndgameIndex` — plain combinatorial rank/unrank of (dwarf square, troll set, side to move), no symmetry |
 | `sym_index.h/.cpp` | `SymIndex` — the D4-folded index the solver runs on (~6.3× smaller), including `rank_all` for twin slots and `sym_transform` |
 | `solver.h` | `solve_endgame_retro` — the graph-free retrograde solver described below — plus its packed-storage primitives (`Pack2`, `Bit1`, `ValueView`) |
-| `tablebase.h/.cpp` | binary table format (v4: header, packed 2-bit value codes, `uint8 dtc[]`), the `TableFileWriter` mapped-output writer the solver fills in place, the `TableMap` read-only mapping every consumer probes tables through, and the `Tablebase` probe API for arbitrary boards |
+| `tablebase.h/.cpp` | binary table format (v4: header, packed 2-bit value codes, `uint8 dtc[]`), the `TableFileWriter` mapped-output writer the solver fills in place, the `TableMap` read-only mapping every consumer probes tables through — v4 or v5, chosen from the header — and the `Tablebase` probe API for arbitrary boards |
+| `ctable.h/.cpp` | the v5 compressed format: block-compressed values, derived DTC with a stored exception list, and the `compress_table` writer |
 | `main.cpp` | test suite, CLI commands, and the independent verifier |
 
 ## How the solver works
@@ -281,6 +298,46 @@ been retired; its graph for k = 4 would have needed ~150 GB, which is what
 motivated the retrograde design at ~2.5 GB peak. Its correctness role is now
 carried by the full-sweep verify trio in the test suite and by `verify`.)
 
+## Compression
+
+`compress` converts a solved table to a v5 `.ctb`, which every consumer probes
+through the same `TableMap`. k = 4 goes from **1.84 GB to 9.70 MB (190x)**,
+against the ~10x the filesystem manages. The two regions want opposite
+treatment, and both choices were measured rather than assumed:
+
+- **Values are block-compressed.** Runs average only 9.6 positions at k = 4, so
+  run-length coding wins a mere 2.2x; the redundancy is long-range repetition —
+  whole troll-rank stretches recur across dwarf slots — which zstd over
+  independent 64 KB blocks (2¹⁸ positions) turns into 39x. The block holding
+  position *i* is `i >> 18`, so there is no search and no cross-block state.
+  Block size is the largest whose ratio reproduces across classes (k = 3 42.0x,
+  k = 4 38.9x); bigger blocks measured better but not consistently, and cost
+  proportionally more per cold probe.
+- **DTC is not stored at all.** `DTC = ∞` is exactly the `value == M` case the
+  value region already records, and of the remainder 99.9% are DTC 1. Only
+  DTC ≥ 2 is written out, as fixed-width per-block records that can be binary
+  searched in place — 43,277 of them standing in for k = 4's 1.47 billion dtc
+  bytes, a 14,000x reduction on that region. The count equals the solver's
+  `settles` counter, so it is also a cross-check.
+
+The cost is that zstd has no partial decode: one cold probe costs a whole
+block. A per-thread LRU set of decompressed blocks absorbs that
+(`THUD_CACHE_BLOCKS`, default 64), which is enough to bring the k = 3 full
+verify sweep to 22.2 s against v4's 21.3 s — but only while the working set
+fits. **Where the v4 file still fits in RAM, v4 stays faster**: sampled k = 4
+verification is 93 s at 83 MB resident against 17 s at 1.81 GB. The trade only
+turns over at k = 6, where v4's 1.23 TB dtc region cannot cache and every probe
+falls back to a major fault.
+
+Index-ordered access is the exception, and it is what the format is built for:
+each block is decompressed once instead of once per probe, so `compare` sweeps
+all 1.47 billion positions of k = 4 in 1.8 s.
+
+The solver still writes v4 — it emits dtc in BFS order, not index order — so
+v4 remains the byte-exact reference the solver is gated on, and the two formats
+coexist in a directory. libzstd is the one dependency this adds beyond the
+standard library.
+
 ## Verification
 
 Tables for k ≤ 3 were originally verified **byte-exact** against an
@@ -363,10 +420,14 @@ is going to be, so what remains is about the tables that exist:
 
 - **Run `deepest` at k = 5 and k = 6.** Nobody has seen the hardest wins in
   either class — 43 positions at DTC 37, and a single position at DTC 61.
-- **A purpose-built compressed table format.** Filesystem compression already
-  squeezes the 58.6 GB k = 5 table to ~5.5 GB, since both regions are
-  dominated by long uniform runs. A format aware of the index structure ought
-  to do better.
+  Compressing those tables first makes it near-instant rather than an
+  hours-long streaming read.
+- **Compress k = 5 and k = 6**, and `compare` them before deleting any `.tb`.
+  A deleted `.tb` can never be compared again, and k ≤ 4 does not exercise
+  millions of blocks or directory offsets past 4 GB.
 - **Full per-position verification of k = 6**, which needs the batched,
   index-sorted lookups described above to turn the verifier's random walk into
-  streaming passes.
+  streaming passes. Compression is what makes this reachable — it puts the
+  whole table in RAM — but it is not sufficient on its own: scattered probes
+  into a compressed table cost a block decompression each, so the lookups
+  still have to be sorted.

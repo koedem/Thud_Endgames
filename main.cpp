@@ -975,7 +975,20 @@ static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
         if (const long v = std::strtol(e, nullptr, 10); v > 0)
             nt = std::clamp(unsigned(v), 1u, 1024u);
 
-    std::cout << "scanning " << open_table_path(dir, k) << " (" << S << " positions)\n";
+    // A compressed table stores exactly the DTC >= 2 positions and derives the
+    // rest, so the deepest ones are found by reading those records -- no block
+    // is decompressed and nothing else is looked at. At k=6 that turns a
+    // 1.23 TB sweep of the dtc region into a read of a few GB of records.
+    // A table with no records has its maximum at DTC 1 (k <= 2), which only
+    // the position sweep can enumerate; those classes are small, so it just
+    // falls through to it.
+    const bool via_records = t.compressed() && t.exception_count() > 0;
+    const std::uint64_t NB = t.block_count();
+
+    std::cout << "scanning " << open_table_path(dir, k) << " ("
+              << (via_records ? std::to_string(t.exception_count()) + " stored DTC>=2 records"
+                              : std::to_string(S) + " positions")
+              << ")\n";
 
     struct Best {
         int                        dtc   = 0;
@@ -984,10 +997,39 @@ static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
     };
     std::vector<Best>          best(nt);
     std::atomic<std::uint64_t> cursor{0}, scanned{0};
-    constexpr std::uint64_t    BLOCK = 1 << 22;
+    constexpr std::uint64_t    BLOCK  = 1 << 22; // positions per grab
+    constexpr std::uint64_t    BBLOCK = 1 << 12; // blocks per grab
     const auto t0 = sclock::now();
 
-    auto worker = [&](unsigned tid) {
+    auto take = [&](Best& bs, std::uint64_t p, int d) {
+        if (d < bs.dtc) return;
+        if (d > bs.dtc) { bs.dtc = d; bs.count = 0; bs.pos.clear(); }
+        ++bs.count;
+        if (bs.pos.size() < show_max) bs.pos.push_back(p);
+    };
+    auto progress = [&](unsigned tid, std::uint64_t done, std::uint64_t total,
+                        const char* unit) {
+        if (tid == 0)
+            std::cout << "  ... " << done << " / " << total << ' ' << unit << ", "
+                      << ms_since(t0) << " ms (" << nt << " threads)\n" << std::flush;
+    };
+
+    auto record_worker = [&](unsigned tid) {
+        Best&                     bs = best[tid];
+        std::vector<DtcException> buf;
+        for (;;) {
+            const std::uint64_t lo = cursor.fetch_add(BBLOCK, std::memory_order_relaxed);
+            if (lo >= NB) break;
+            const std::uint64_t hi = std::min(NB, lo + BBLOCK);
+            for (std::uint64_t b = lo; b < hi; ++b) {
+                t.block_exceptions(b, buf);
+                for (const DtcException& e : buf) take(bs, e.position, e.dtc);
+            }
+            progress(tid, scanned.fetch_add(hi - lo, std::memory_order_relaxed) + (hi - lo),
+                     NB, "blocks");
+        }
+    };
+    auto sweep_worker = [&](unsigned tid) {
         Best& bs = best[tid];
         for (;;) {
             const std::uint64_t lo = cursor.fetch_add(BLOCK, std::memory_order_relaxed);
@@ -995,21 +1037,19 @@ static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
             const std::uint64_t hi = std::min(S, lo + BLOCK);
             for (std::uint64_t p = lo; p < hi; ++p) {
                 const Dtc d = t.dtc[p];
-                if (d == DTC_INF || int(d) < bs.dtc) continue;
-                if (int(d) > bs.dtc) { bs.dtc = d; bs.count = 0; bs.pos.clear(); }
-                ++bs.count;
-                if (bs.pos.size() < show_max) bs.pos.push_back(p);
+                if (d != DTC_INF) take(bs, p, d);
             }
-            const std::uint64_t done =
-                scanned.fetch_add(hi - lo, std::memory_order_relaxed) + (hi - lo);
-            if (tid == 0)
-                std::cout << "  ... " << done << " / " << S << " scanned, "
-                          << ms_since(t0) << " ms (" << nt << " threads)\n" << std::flush;
+            progress(tid, scanned.fetch_add(hi - lo, std::memory_order_relaxed) + (hi - lo),
+                     S, "scanned");
         }
     };
     {
         std::vector<std::jthread> pool;
         pool.reserve(nt - 1);
+        auto worker = [&](unsigned tid) {
+            if (via_records) record_worker(tid);
+            else             sweep_worker(tid);
+        };
         for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(worker, tid);
         worker(0);
     }
@@ -1027,8 +1067,10 @@ static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
     // Threads finish in arbitrary order, so sort for a reproducible listing.
     std::ranges::sort(top.pos);
 
-    std::cout << "\nscanned " << S << " positions in " << ms_since(t0) << " ms ("
-              << nt << " threads)\n";
+    std::cout << "\nscanned "
+              << (via_records ? std::to_string(t.exception_count()) + " records"
+                              : std::to_string(S) + " positions")
+              << " in " << ms_since(t0) << " ms (" << nt << " threads)\n";
     if (top.count == 0) { // k = 0: no trolls, so no capture is ever possible
         std::cout << "k=" << k << ": no position has a finite DTC.\n";
         return 0;

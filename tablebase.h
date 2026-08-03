@@ -46,6 +46,15 @@ private:
 
 namespace detail { struct BlockCache; } // per-thread v5 scratch (tablebase.cpp)
 
+// One stored DTC >= 2 record of a v5 table: an absolute position and its DTC.
+// Everything else is derived, so these records are the whole of what the
+// format knows about distance -- which makes them the fastest way to answer
+// questions about deep positions, since reaching them needs no decompression.
+struct DtcException {
+    std::uint64_t position;
+    Dtc           dtc;
+};
+
 // Read-only mapping of a finished table file, v4 or v5 — the format is taken
 // from the header, and every consumer probes both the same way.
 //
@@ -94,6 +103,13 @@ public:
     // Stored DTC >= 2 records; 0 for v4, where nothing is derived. Equal to
     // the solver's `settles` counter, so it doubles as a cross-check.
     std::uint64_t exception_count() const { return exc_n_; }
+    std::uint64_t block_count() const { return nblocks_; }
+
+    // The records stored for block b, in index order, replacing `out`. Reads
+    // them straight from the mapping: no block is decompressed, so a scan of
+    // every deep position in the table costs the records alone rather than
+    // the whole value region. Yields nothing for v4, which stores none.
+    void block_exceptions(std::uint64_t b, std::vector<DtcException>& out) const;
 
     // v4-only views of the stored representation: the packed 2-bit region the
     // v5 compressor recompresses verbatim, and the ValueView the solver takes
