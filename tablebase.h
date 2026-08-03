@@ -111,12 +111,16 @@ public:
     // the whole value region. Yields nothing for v4, which stores none.
     void block_exceptions(std::uint64_t b, std::vector<DtcException>& out) const;
 
-    // v4-only views of the stored representation: the packed 2-bit region the
-    // v5 compressor recompresses verbatim, and the ValueView the solver takes
-    // as its previous-class input. Both throw on a v5 table — teaching the
-    // solver to read compressed input is a later step.
+    // The packed 2-bit region the v5 compressor recompresses verbatim. v4 only.
     const std::uint64_t* packed_values() const;
-    ValueView            value_view() const;
+
+    // The previous-class input the solver takes. Works for either format, but
+    // a compressed source is a fallback rather than an improvement: the
+    // solver's probes rank a k-1 position with the dwarf moved onto the
+    // captured troll's square, and the dwarf is the slowest-varying index
+    // coordinate, so consecutive sweep positions land in unrelated blocks and
+    // each probe pays a whole decompression. Prefer the v4 file when it exists.
+    ValueView value_view() const;
 
 private:
     int  value_at(std::uint64_t i) const;

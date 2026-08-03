@@ -297,9 +297,17 @@ const std::uint64_t* TableMap::packed_values() const {
 }
 
 ValueView TableMap::value_view() const {
-    if (compressed_)
-        throw std::runtime_error("value_view() needs an uncompressed (v4) table");
-    return ValueView(words_, k_);
+    if (!compressed_) return ValueView(words_, k_);
+    // Compressed sources go through the opaque probe: solver.h cannot name a
+    // TableMap without an include cycle. Correct, but see the note on
+    // value_view() in the header -- the solver's probes into the previous
+    // class are scattered by construction, which is the pattern this format
+    // is worst at.
+    return ValueView(
+        [](const void* ctx, std::uint64_t i) {
+            return static_cast<const TableMap*>(ctx)->value_at(i);
+        },
+        this);
 }
 
 void TableMap::block_exceptions(std::uint64_t b, std::vector<DtcException>& out) const {

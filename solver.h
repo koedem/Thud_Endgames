@@ -187,26 +187,33 @@ private:
     std::uint64_t                    nw_ = 0;
 };
 
-// Read-only view of a solved class's values: either borrowed from an in-RAM
-// Table (int8) or from the packed 2-bit value region of a mapped v4 table
-// file (see TableMap). Feeds the previous class's values into a solve and
-// backs all probing of mapped tables. Decoding is a shift-mask-add; a
-// default-constructed (empty) view is only legal for k == 0, which never
+// Read-only view of a solved class's values: borrowed from an in-RAM Table
+// (int8), from the packed 2-bit value region of a mapped v4 table file (see
+// TableMap), or through an opaque probe for sources this header must not know
+// about -- a compressed table, whose reader lives above this layer and cannot
+// be named here without a cycle. Decoding a packed word is a shift-mask-add;
+// a default-constructed (empty) view is only legal for k == 0, which never
 // looks anything up.
 class ValueView {
 public:
+    using Probe = int (*)(const void*, std::uint64_t);
+
     ValueView() = default;
     explicit ValueView(const Table& t) : v8_(t.value.data()) {}
     ValueView(const std::uint64_t* words, int k)
         : pw_(words), m_(1 - 4 * k) {}
+    ValueView(Probe fn, const void* ctx) : fn_(fn), ctx_(ctx) {}
     int operator[](std::uint64_t i) const {
         if (v8_) return v8_[i];
+        if (fn_) return fn_(ctx_, i);
         return m_ + VAL_DEC[(pw_[i >> 5] >> ((i & 31) << 1)) & 3u];
     }
 private:
-    const Value*         v8_ = nullptr;
-    const std::uint64_t* pw_ = nullptr;
-    int                  m_  = 0;
+    const Value*         v8_  = nullptr;
+    const std::uint64_t* pw_  = nullptr;
+    Probe                fn_  = nullptr;
+    const void*          ctx_ = nullptr;
+    int                  m_   = 0;
 };
 
 // Fixed-size bit set (the propagation frontiers). Like Pack2, construction

@@ -708,10 +708,34 @@ static int cmd_solve(int max_k, const std::string& dir) {
     // so neither array is ever materialized in anonymous RAM. The previous
     // class's values are read back through a read-only mapping of its
     // finished file (demand-paged, evictable), so they stay off the heap too.
+    // THUD_REUSE=1 adopts a class that is already on disk instead of solving
+    // it, in either format. Off by default so a plain `solve` always
+    // regenerates -- which is what the byte-exactness gate depends on.
+    const bool reuse = [] {
+        const char* e = std::getenv("THUD_REUSE");
+        return e && *e == '1';
+    }();
+
     std::unique_ptr<TableMap> prev_map;
     for (int k = 0; k <= max_k; ++k) {
         const auto          start = sclock::now();
         const std::uint64_t S     = SymIndex(k).size();
+        // The one consumer that wants the UNcompressed file when both exist:
+        // its probes into the previous class are scattered, and a measured
+        // k=4 solve off a compressed k=3 with realistic cache coverage spends
+        // 6x longer in pass 1 and 20x in DTC init. The compressed table is
+        // the fallback for when the .tb is gone, not the preference.
+        const std::string have = std::filesystem::exists(table_path(dir, k))
+                                     ? table_path(dir, k)
+                                     : ctable_path(dir, k);
+        if (reuse && std::filesystem::exists(have)) {
+            prev_map = std::make_unique<TableMap>(have);
+            if (prev_map->k() != k || prev_map->size() != S)
+                throw std::runtime_error("existing table does not match k=" +
+                                         std::to_string(k) + ": " + have);
+            std::cout << "k=" << k << ": reusing " << have << '\n';
+            continue;
+        }
         {
             TableFileWriter w(table_path(dir, k), k, S);
             solve_endgame_retro<SymIndex>(

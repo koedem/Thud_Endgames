@@ -156,7 +156,12 @@ Thud_Endgames show   <dir> <side> <piece...>
   (Bellman + DTC recurrence + behavioural playout) at k ≤ 2.
   `THUD_FULL=1` adds a full-index k=2 solve and fold cross-check.
 - **`solve <max_k> <dir>`** — solves k = 0..max_k in order (each table feeds
-  the next) and writes `<dir>/thud_1vK_<k>.tb`.
+  the next) and writes `<dir>/thud_1vK_<k>.tb`. `THUD_REUSE=1` adopts a class
+  that is already on disk rather than re-solving it, in either format; it is
+  off by default so a plain `solve` always regenerates, which is what the
+  byte-exactness gate depends on. When both formats are present it takes the
+  uncompressed one — see *Compression* for why the solver is the one consumer
+  that prefers it.
 - **`verify <dir> <k> [samples]`** — independent verification of a solved
   table; `samples = 0` sweeps every position, default is 5,000,000 random
   ones. Exit code 0/1. See *Verification* below.
@@ -196,6 +201,7 @@ Environment variables:
 | `THUD_THREADS=n` | thread count for `verify` and `deepest` (default: hardware concurrency) |
 | `THUD_FULL=1` | enables the slow parts of `test` |
 | `THUD_CACHE_BLOCKS=n` | decompressed blocks cached per thread per compressed table (default 64, 64 KB each) |
+| `THUD_REUSE=1` | `solve` adopts classes already on disk instead of re-solving them |
 
 ## Source layout
 
@@ -332,6 +338,16 @@ falls back to a major fault.
 Index-ordered access is the exception, and it is what the format is built for:
 each block is decompressed once instead of once per probe, so `compare` sweeps
 all 1.47 billion positions of k = 4 in 1.8 s.
+
+The solver can read a compressed previous class (`THUD_REUSE=1`) and its output
+stays byte-identical, but it is a fallback for when the `.tb` is gone rather
+than an improvement. Its probes rank a k−1 position with the dwarf moved onto
+the captured troll's square, and the dwarf is the slowest-varying index
+coordinate, so consecutive sweep positions land in unrelated blocks. The cost
+is entirely a function of how much of the previous table the cache holds —
+measured on a k = 4 solve off a compressed k = 3, pass 1 and DTC init go from
+12.7 s / 3.5 s at 45% coverage to 78 s / 69 s at 0.7%, and a k = 6 solve
+reading k = 5 would sit near the bottom of that range.
 
 The solver still writes v4 — it emits dtc in BFS order, not index order — so
 v4 remains the byte-exact reference the solver is gated on, and the two formats
