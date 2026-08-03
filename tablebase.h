@@ -114,13 +114,24 @@ public:
     // The packed 2-bit region the v5 compressor recompresses verbatim. v4 only.
     const std::uint64_t* packed_values() const;
 
-    // The previous-class input the solver takes. Works for either format, but
-    // a compressed source is a fallback rather than an improvement: the
-    // solver's probes rank a k-1 position with the dwarf moved onto the
-    // captured troll's square, and the dwarf is the slowest-varying index
-    // coordinate, so consecutive sweep positions land in unrelated blocks and
-    // each probe pays a whole decompression. Prefer the v4 file when it exists.
+    // The previous-class input the solver takes, over the mapped region. v4
+    // only; a compressed table is fed to a solve through decompress_values().
     ValueView value_view() const;
+
+    // Decompresses the whole value region into `out` (resized to the packed
+    // word count), reproducing exactly the words a v4 file stores, so the
+    // result can be read as a plain packed region at full speed.
+    //
+    // This is how a compressed table feeds a solve. Probing it block by block
+    // would be far slower: the solver ranks a k-1 position with the dwarf
+    // moved onto the captured troll's square, and the dwarf is the
+    // slowest-varying index coordinate, so consecutive sweep positions land in
+    // unrelated blocks and each probe would pay a whole decompression. One
+    // streaming pass up front costs a couple of seconds and removes the
+    // question. Only the value region is decompressed -- the solver never
+    // needs a previous class's DTCs -- so this is a fraction of the v4 file it
+    // replaces: 11.7 GB against 58.6 GB at k = 5. v4 tables simply copy.
+    void decompress_values(std::vector<std::uint64_t>& out, unsigned threads = 0) const;
 
 private:
     int  value_at(std::uint64_t i) const;

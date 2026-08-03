@@ -7,7 +7,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -297,17 +299,65 @@ const std::uint64_t* TableMap::packed_values() const {
 }
 
 ValueView TableMap::value_view() const {
-    if (!compressed_) return ValueView(words_, k_);
-    // Compressed sources go through the opaque probe: solver.h cannot name a
-    // TableMap without an include cycle. Correct, but see the note on
-    // value_view() in the header -- the solver's probes into the previous
-    // class are scattered by construction, which is the pattern this format
-    // is worst at.
-    return ValueView(
-        [](const void* ctx, std::uint64_t i) {
-            return static_cast<const TableMap*>(ctx)->value_at(i);
-        },
-        this);
+    if (compressed_)
+        throw std::runtime_error("value_view() needs an uncompressed (v4) table; "
+                                 "use decompress_values() for a compressed one");
+    return ValueView(words_, k_);
+}
+
+void TableMap::decompress_values(std::vector<std::uint64_t>& out, unsigned threads) const {
+    out.resize(words_n_);
+    if (!compressed_) {
+        std::memcpy(out.data(), words_, words_n_ * sizeof(std::uint64_t));
+        return;
+    }
+
+    unsigned nt = threads ? threads : std::max(1u, std::thread::hardware_concurrency());
+    if (!threads)
+        if (const char* e = std::getenv("THUD_THREADS"))
+            if (const long v = std::strtol(e, nullptr, 10); v > 0)
+                nt = std::clamp(static_cast<unsigned>(v), 1u, 1024u);
+    nt = static_cast<unsigned>(std::min<std::uint64_t>(nt, std::max<std::uint64_t>(1, nblocks_)));
+
+    // Blocks are independent and land at fixed offsets, so this is an
+    // embarrassingly parallel scatter straight into the destination -- no
+    // per-thread staging and no block cache involved.
+    std::atomic<std::uint64_t> next{0};
+    std::atomic<bool>          failed{false};
+    std::mutex                 errmu;
+    std::string                err;
+
+    auto worker = [&] {
+        ZSTD_DCtx* d = ZSTD_createDCtx();
+        for (;;) {
+            const std::uint64_t b = next.fetch_add(1, std::memory_order_relaxed);
+            if (b >= nblocks_ || failed.load(std::memory_order_relaxed)) break;
+            const std::uint64_t w0   = b * CT_BLOCK_WORDS;
+            const std::size_t   rawn = static_cast<std::size_t>(
+                                           std::min(CT_BLOCK_WORDS, words_n_ - w0)) *
+                                       sizeof(std::uint64_t);
+            const std::uint64_t len = dir_[b + 1] - dir_[b];
+            const char*         src = map_ + dir_[b];
+            std::uint64_t*      dst = out.data() + w0;
+            if (len == rawn) {
+                std::memcpy(dst, src, rawn);
+            } else if (const std::size_t got = ZSTD_decompressDCtx(d, dst, rawn, src, len);
+                       ZSTD_isError(got) || got != rawn) {
+                const std::lock_guard lk(errmu);
+                if (!failed.exchange(true, std::memory_order_relaxed))
+                    err = "corrupt compressed block " + std::to_string(b);
+                break;
+            }
+        }
+        ZSTD_freeDCtx(d);
+    };
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(nt - 1);
+        for (unsigned t = 1; t < nt; ++t) pool.emplace_back(worker);
+        worker();
+    }
+    if (failed.load()) throw std::runtime_error(err);
 }
 
 void TableMap::block_exceptions(std::uint64_t b, std::vector<DtcException>& out) const {

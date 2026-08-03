@@ -339,15 +339,20 @@ Index-ordered access is the exception, and it is what the format is built for:
 each block is decompressed once instead of once per probe, so `compare` sweeps
 all 1.47 billion positions of k = 4 in 1.8 s.
 
-The solver can read a compressed previous class (`THUD_REUSE=1`) and its output
-stays byte-identical, but it is a fallback for when the `.tb` is gone rather
-than an improvement. Its probes rank a k−1 position with the dwarf moved onto
-the captured troll's square, and the dwarf is the slowest-varying index
-coordinate, so consecutive sweep positions land in unrelated blocks. The cost
-is entirely a function of how much of the previous table the cache holds —
-measured on a k = 4 solve off a compressed k = 3, pass 1 and DTC init go from
-12.7 s / 3.5 s at 45% coverage to 78 s / 69 s at 0.7%, and a k = 6 solve
-reading k = 5 would sit near the bottom of that range.
+The solver is the other case that would probe badly, and it sidesteps the
+question entirely. Its probes rank a k−1 position with the dwarf moved onto the
+captured troll's square, and the dwarf is the slowest-varying index coordinate,
+so consecutive sweep positions land in unrelated blocks — probing a compressed
+previous class block by block costs 6x in pass 1 and 20x in DTC init once the
+cache no longer covers it. So a compressed previous class is **decompressed
+once, up front**, into the same packed layout a v4 mapping would have handed
+over, and the solve proceeds at full speed. Only the value region is
+materialized, since the solver never reads a previous class's DTCs: 11.7 GB
+against the 58.6 GB v4 file it stands in for at k = 5, at roughly 1.4 GB/s.
+A k = 4 solve off a compressed k = 3 matches the v4 timing to within noise and
+is byte-identical. `THUD_REUSE=1` is what adopts an existing class rather than
+re-solving it; the uncompressed file still wins when both are present, since it
+needs no decompression pass and its pages are evictable page cache.
 
 The solver still writes v4 — it emits dtc in BFS order, not index order — so
 v4 remains the byte-exact reference the solver is gated on, and the two formats

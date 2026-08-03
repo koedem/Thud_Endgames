@@ -716,20 +716,42 @@ static int cmd_solve(int max_k, const std::string& dir) {
         return e && *e == '1';
     }();
 
-    std::unique_ptr<TableMap> prev_map;
+    std::unique_ptr<TableMap>  prev_map;
+    std::vector<std::uint64_t> prev_words; // only when the previous class is compressed
+    ValueView                  prev_view;
+
+    // A compressed previous class is decompressed once, up front, into the
+    // same packed layout a v4 mapping would have handed over -- so the solve
+    // itself runs at full speed and never touches a compressed block. Only the
+    // value region is materialized (the solver never reads a previous class's
+    // DTCs), which is a fraction of the v4 file it stands in for.
+    auto adopt = [&](const std::string& path) {
+        prev_map = std::make_unique<TableMap>(path);
+        if (!prev_map->compressed()) {
+            prev_words.clear();
+            prev_words.shrink_to_fit();
+            prev_view = prev_map->value_view();
+            return;
+        }
+        const auto t = sclock::now();
+        prev_map->decompress_values(prev_words);
+        prev_view = ValueView(prev_words.data(), prev_map->k());
+        std::cout << "  decompressed " << prev_words.size() * sizeof(std::uint64_t)
+                  << " bytes of k=" << prev_map->k() << " values in " << ms_since(t)
+                  << " ms\n";
+    };
+
     for (int k = 0; k <= max_k; ++k) {
         const auto          start = sclock::now();
         const std::uint64_t S     = SymIndex(k).size();
-        // The one consumer that wants the UNcompressed file when both exist:
-        // its probes into the previous class are scattered, and a measured
-        // k=4 solve off a compressed k=3 with realistic cache coverage spends
-        // 6x longer in pass 1 and 20x in DTC init. The compressed table is
-        // the fallback for when the .tb is gone, not the preference.
+        // Prefer the uncompressed file when both exist: it needs no
+        // decompression pass and its pages are evictable page cache rather
+        // than anonymous memory.
         const std::string have = std::filesystem::exists(table_path(dir, k))
                                      ? table_path(dir, k)
                                      : ctable_path(dir, k);
         if (reuse && std::filesystem::exists(have)) {
-            prev_map = std::make_unique<TableMap>(have);
+            adopt(have);
             if (prev_map->k() != k || prev_map->size() != S)
                 throw std::runtime_error("existing table does not match k=" +
                                          std::to_string(k) + ": " + have);
@@ -739,10 +761,10 @@ static int cmd_solve(int max_k, const std::string& dir) {
         {
             TableFileWriter w(table_path(dir, k), k, S);
             solve_endgame_retro<SymIndex>(
-                k, k == 0 ? ValueView{} : prev_map->value_view(), w.dtc(), w.values());
+                k, k == 0 ? ValueView{} : prev_view, w.dtc(), w.values());
             w.finish();
         }
-        prev_map = std::make_unique<TableMap>(table_path(dir, k));
+        adopt(table_path(dir, k));
         std::cout << "k=" << k << ": " << S << " entries, " << ms_since(start)
                   << " ms -> " << table_path(dir, k) << '\n';
     }
