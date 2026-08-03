@@ -273,6 +273,7 @@ TableMap::TableMap(const std::string& path) {
     size_       = h.size;
     words_n_    = value_words(size_);
     nblocks_    = h.nblocks;
+    exc_n_      = h.exc_count;
     compressed_ = true;
     bytes_      = static_cast<std::uint64_t>(st.st_size);
     void* m = ::mmap(nullptr, bytes_, PROT_READ, MAP_SHARED, fd, 0);

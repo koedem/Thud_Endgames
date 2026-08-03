@@ -9,6 +9,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string>
@@ -1214,6 +1215,127 @@ static int cmd_compress(const std::string& dir, int k, int level) {
     return 0;
 }
 
+// Content-identity gate for the compressed format: every position must decode
+// through TableMap to exactly what the v4 file holds. This is what licenses
+// deleting a .tb -- and since a deleted .tb can never be compared again, it is
+// afterwards the only ongoing evidence that the reader is right for the class
+// whose reference is gone. Keep the small tables so it stays runnable, and
+// re-run it after any change to the writer, the reader, or the codec.
+//
+// The sweep is index-ordered, so each compressed block is decompressed once
+// rather than per probe; a full comparison costs a streaming read, not the
+// random-access price the same positions would pay in any other order.
+static int cmd_compare(const std::string& dir, int k, std::uint64_t samples) {
+    const std::string p4 = table_path(dir, k);
+    const std::string p5 = ctable_path(dir, k);
+    if (!std::filesystem::exists(p4) || !std::filesystem::exists(p5))
+        throw std::runtime_error("compare needs both " + p4 + " and " + p5);
+
+    const TableMap a(p4), b(p5);
+    if (a.compressed() || !b.compressed())
+        throw std::runtime_error("compare expects a v4 file and a v5 file");
+    if (a.k() != k || b.k() != k || a.size() != b.size())
+        throw std::runtime_error("the two files disagree on k or size");
+
+    const std::uint64_t S = a.size();
+    // Sampling strides rather than picking at random so the scan stays
+    // sequential: scattered probes would decompress a block apiece.
+    const std::uint64_t stride =
+        samples ? std::max<std::uint64_t>(1, S / std::max<std::uint64_t>(1, samples)) : 1;
+
+    unsigned nt = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* e = std::getenv("THUD_THREADS"))
+        if (const long v = std::strtol(e, nullptr, 10); v > 0)
+            nt = std::clamp(unsigned(v), 1u, 1024u);
+
+    std::cout << "comparing " << p4 << "\n      vs. " << p5 << "\n  " << S
+              << " positions, "
+              << (stride > 1 ? "every " + std::to_string(stride) + "th" : "all")
+              << ", " << nt << " threads\n";
+
+    std::atomic<std::uint64_t> cursor{0}, checked{0}, vbad{0}, dbad{0}, deep{0};
+    std::mutex                 mu;
+    std::vector<std::string>   firsts;
+    constexpr std::uint64_t    CHUNK = 1u << 22;
+    const auto                 t0    = sclock::now();
+
+    // A corrupt block makes the reader throw. That is a comparison result, not
+    // a crash, so it is caught here and reported rather than left to escape a
+    // worker and terminate the process.
+    std::atomic<bool> threw{false};
+    auto worker = [&] {
+      try {
+        for (;;) {
+            const std::uint64_t lo = cursor.fetch_add(CHUNK, std::memory_order_relaxed);
+            if (lo >= S) break;
+            const std::uint64_t hi = std::min(S, lo + CHUNK);
+            std::uint64_t n = 0, nv = 0, nd = 0, ndeep = 0;
+            for (std::uint64_t p = (lo + stride - 1) / stride * stride; p < hi;
+                 p += stride) {
+                ++n;
+                const int va = a.value[p], vb = b.value[p];
+                const Dtc da = a.dtc[p], db = b.dtc[p];
+                if (va != vb || da != db) {
+                    if (va != vb) ++nv;
+                    if (da != db) ++nd;
+                    const std::lock_guard lk(mu);
+                    if (firsts.size() < 10)
+                        firsts.push_back("    position " + std::to_string(p) +
+                                         ": v4 value " + std::to_string(va) + " dtc " +
+                                         std::to_string(int(da)) + " | v5 value " +
+                                         std::to_string(vb) + " dtc " +
+                                         std::to_string(int(db)));
+                }
+                if (da != DTC_INF && da >= 2) ++ndeep;
+            }
+            checked.fetch_add(n, std::memory_order_relaxed);
+            vbad.fetch_add(nv, std::memory_order_relaxed);
+            dbad.fetch_add(nd, std::memory_order_relaxed);
+            deep.fetch_add(ndeep, std::memory_order_relaxed);
+        }
+      } catch (const std::exception& e) {
+        threw.store(true, std::memory_order_relaxed);
+        const std::lock_guard lk(mu);
+        if (firsts.size() < 10) firsts.push_back(std::string("    read failed: ") + e.what());
+        cursor.store(S, std::memory_order_relaxed); // stop the other workers
+      }
+    };
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(nt - 1);
+        for (unsigned t = 1; t < nt; ++t) pool.emplace_back(worker);
+        worker();
+    }
+
+    std::cout << "  checked " << checked.load() << " positions in " << ms_since(t0)
+              << " ms\n";
+    for (const std::string& s : firsts) std::cout << s << '\n';
+    // The counts below cover only what was reached, so say so when a read
+    // failure cut the sweep short rather than reporting OK on an empty result.
+    if (threw.load())
+        std::cout << "[FAIL] table decodes end to end (sweep stopped early)\n";
+    const bool ok = vbad.load() == 0 && dbad.load() == 0;
+    std::cout << (vbad.load() == 0 ? "[ OK ] " : "[FAIL] ") << "values identical over "
+              << checked.load() << " positions (" << vbad.load() << " mismatches)\n"
+              << (dbad.load() == 0 ? "[ OK ] " : "[FAIL] ") << "DTCs identical over "
+              << checked.load() << " positions (" << dbad.load() << " mismatches)\n";
+
+    // Only a full sweep sees every stored record, so the count cross-check --
+    // against a number the solver printed before either file existed -- is
+    // meaningful there alone.
+    bool exc_ok = true;
+    if (stride == 1 && !threw.load()) {
+        exc_ok = (deep.load() == b.exception_count());
+        std::cout << (exc_ok ? "[ OK ] " : "[FAIL] ") << "stored DTC>=2 records "
+                  << b.exception_count() << " == positions with DTC>=2 "
+                  << deep.load() << "  (the solver's settles counter)\n";
+    }
+
+    const bool pass = ok && exc_ok && !threw.load();
+    std::cout << (pass ? "COMPARE PASSED\n" : "COMPARE FAILED\n");
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const std::string cmd = (argc >= 2) ? argv[1] : "test";
     try {
@@ -1225,6 +1347,9 @@ int main(int argc, char** argv) {
         if (cmd == "compress" && argc >= 4)
             return cmd_compress(argv[2], std::stoi(argv[3]),
                                 argc >= 5 ? std::stoi(argv[4]) : 19);
+        if (cmd == "compare" && argc >= 4)
+            return cmd_compare(argv[2], std::stoi(argv[3]),
+                               argc >= 5 ? std::stoull(argv[4]) : 0ULL);
         if (cmd == "probe" && argc >= 4) return cmd_probe(argv[2], std::stoi(argv[3]));
         if (cmd == "deepest" && argc >= 4)
             return cmd_deepest(argv[2], std::stoi(argv[3]),
@@ -1242,6 +1367,7 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " solve <max_k> <dir>\n"
                  "  " << argv[0] << " verify <dir> <k> [samples]     (samples 0 = full sweep; default 5M)\n"
                  "  " << argv[0] << " compress <dir> <k> [level]     (v4 -> v5 compressed; default level 19)\n"
+                 "  " << argv[0] << " compare  <dir> <k> [samples]   (v5 vs v4 content identity; default full sweep)\n"
                  "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " deepest <dir> <k> [show_max]   (max-DTC positions; default shows 64)\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"

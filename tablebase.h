@@ -91,6 +91,10 @@ public:
     std::uint64_t size()       const { return size_; }
     bool          compressed() const { return compressed_; }
 
+    // Stored DTC >= 2 records; 0 for v4, where nothing is derived. Equal to
+    // the solver's `settles` counter, so it doubles as a cross-check.
+    std::uint64_t exception_count() const { return exc_n_; }
+
     // v4-only views of the stored representation: the packed 2-bit region the
     // v5 compressor recompresses verbatim, and the ValueView the solver takes
     // as its previous-class input. Both throw on a v5 table — teaching the
@@ -115,7 +119,8 @@ private:
     const std::uint64_t* words_ = nullptr; // v4: packed value region
     const Dtc*           dtcb_  = nullptr; // v4: dtc region
 
-    std::uint64_t        nblocks_ = 0;     // v5
+    std::uint64_t        exc_n_   = 0;     // v5
+    std::uint64_t        nblocks_ = 0;
     const std::uint64_t* dir_     = nullptr;
     const std::uint32_t* exc_     = nullptr;
     const std::uint64_t* edir_    = nullptr;
