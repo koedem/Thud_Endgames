@@ -1,15 +1,22 @@
 #include "tablebase.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <zstd.h>
+
+#include "ctable.h"
 #include "sym_index.h"
 
 namespace thud {
@@ -144,47 +151,250 @@ TableFileWriter::~TableFileWriter() {
     if (fd_ >= 0) ::close(fd_);
 }
 
+namespace detail {
+
+// One decompressed v5 block, owned by one thread. Slots are handed out by a
+// process-wide counter and never shared, so the probe path needs no locking.
+struct BlockCache {
+    // A single cached block is not enough: a Bellman recomputation probes
+    // successors that scatter across the index, and with one way every one of
+    // them evicts the last, which measured 21x slower than v4 at k=2. An LRU
+    // set absorbs that -- the sweep's own block stays resident while the
+    // successor probes cycle through the rest -- but only while the working
+    // set fits, so the way count is tunable (THUD_CACHE_BLOCKS) against the
+    // 64 KB per way per thread it costs.
+    explicit BlockCache(unsigned ways)
+        : ids(ways, ~std::uint64_t(0)), stamps(ways, 0), words(ways),
+          dctx(ZSTD_createDCtx()) {
+        for (auto& w : words) w.resize(CT_BLOCK_WORDS);
+    }
+    ~BlockCache() { if (dctx) ZSTD_freeDCtx(dctx); }
+    BlockCache(const BlockCache&)            = delete;
+    BlockCache& operator=(const BlockCache&) = delete;
+
+    std::vector<std::uint64_t>              ids;
+    std::vector<std::uint64_t>              stamps;
+    std::vector<std::vector<std::uint64_t>> words;
+    std::uint64_t                           clock = 0;
+    unsigned                                mru   = 0;
+    ZSTD_DCtx*                              dctx;
+};
+
+} // namespace detail
+
+namespace {
+
+constexpr unsigned    MAX_SLOTS = 4096;
+std::atomic<unsigned> g_next_slot{0};
+
+unsigned my_slot() {
+    static thread_local const unsigned id =
+        g_next_slot.fetch_add(1, std::memory_order_relaxed);
+    return id;
+}
+
+// Ways per thread per compressed table, 64 KB each.
+unsigned cache_ways() {
+    static const unsigned n = [] {
+        unsigned v = 64;
+        if (const char* e = std::getenv("THUD_CACHE_BLOCKS"))
+            if (const long t = std::strtol(e, nullptr, 10); t > 0)
+                v = std::clamp(static_cast<unsigned>(t), 1u, 65536u);
+        return v;
+    }();
+    return n;
+}
+
+} // namespace
+
 TableMap::TableMap(const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("cannot open for read: " + path);
-    Header h{};
-    if (::read(fd, &h, sizeof h) != static_cast<ssize_t>(sizeof h) ||
-        std::memcmp(h.magic, MAGIC, 4) != 0 || h.version != VERSION) {
+
+    // Both formats open with the same magic followed by a version, so one
+    // read decides which header to trust.
+    struct { char magic[4]; std::uint32_t version; } tag{};
+    if (::read(fd, &tag, sizeof tag) != static_cast<ssize_t>(sizeof tag) ||
+        std::memcmp(tag.magic, MAGIC, 4) != 0) {
         ::close(fd);
-        throw std::runtime_error("not a v4 Thud tablebase: " + path);
+        throw std::runtime_error("not a Thud tablebase: " + path);
+    }
+
+    if (tag.version == VERSION) {
+        Header h{};
+        if (::pread(fd, &h, sizeof h, 0) != static_cast<ssize_t>(sizeof h)) {
+            ::close(fd);
+            throw std::runtime_error("truncated tablebase: " + path);
+        }
+        if (h.size != SymIndex(h.k).size()) {
+            ::close(fd);
+            throw std::runtime_error("size mismatch for k=" + std::to_string(h.k) +
+                                     " in " + path);
+        }
+        k_       = h.k;
+        m_       = 1 - 4 * k_;
+        size_    = h.size;
+        words_n_ = value_words(size_);
+        bytes_   = sizeof(Header) + words_n_ * sizeof(std::uint64_t) +
+                   size_ * sizeof(Dtc);
+        void* m = ::mmap(nullptr, bytes_, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd); // the mapping keeps the file alive
+        if (m == MAP_FAILED) throw std::runtime_error("cannot mmap: " + path);
+        map_   = static_cast<char*>(m);
+        words_ = reinterpret_cast<const std::uint64_t*>(map_ + sizeof(Header));
+        dtcb_  = reinterpret_cast<const Dtc*>(map_ + sizeof(Header) +
+                                              words_n_ * sizeof(std::uint64_t));
+        return;
+    }
+
+    if (tag.version != CT_VERSION) {
+        ::close(fd);
+        throw std::runtime_error("unsupported tablebase version: " + path);
+    }
+
+    CHeader     h{};
+    struct stat st{};
+    if (::pread(fd, &h, sizeof h, 0) != static_cast<ssize_t>(sizeof h) ||
+        ::fstat(fd, &st) != 0) {
+        ::close(fd);
+        throw std::runtime_error("truncated tablebase: " + path);
+    }
+    if (h.codec != CT_CODEC_ZSTD || h.block_shift != CT_BLOCK_SHIFT) {
+        ::close(fd);
+        throw std::runtime_error("unsupported v5 codec or block size: " + path);
     }
     if (h.size != SymIndex(h.k).size()) {
         ::close(fd);
         throw std::runtime_error("size mismatch for k=" + std::to_string(h.k) +
                                  " in " + path);
     }
-    k_     = h.k;
-    size_  = h.size;
-    bytes_ = sizeof(Header) + value_words(size_) * sizeof(std::uint64_t) +
-             size_ * sizeof(Dtc);
+    k_          = h.k;
+    m_          = 1 - 4 * k_;
+    size_       = h.size;
+    words_n_    = value_words(size_);
+    nblocks_    = h.nblocks;
+    compressed_ = true;
+    bytes_      = static_cast<std::uint64_t>(st.st_size);
     void* m = ::mmap(nullptr, bytes_, PROT_READ, MAP_SHARED, fd, 0);
-    ::close(fd); // the mapping keeps the file alive
+    ::close(fd);
     if (m == MAP_FAILED) throw std::runtime_error("cannot mmap: " + path);
-    map_   = static_cast<char*>(m);
-    words_ = reinterpret_cast<const std::uint64_t*>(map_ + sizeof(Header));
-    value  = ValueView(words_, k_);
-    dtc   = reinterpret_cast<const Dtc*>(map_ + sizeof(Header) +
-                                         value_words(size_) * sizeof(std::uint64_t));
+    map_  = static_cast<char*>(m);
+    dir_  = reinterpret_cast<const std::uint64_t*>(map_ + h.dir_off);
+    exc_  = reinterpret_cast<const std::uint32_t*>(map_ + h.exc_off);
+    edir_ = reinterpret_cast<const std::uint64_t*>(map_ + h.exc_dir_off);
+    slots_.resize(MAX_SLOTS);
 }
 
 TableMap::~TableMap() {
     if (map_) ::munmap(map_, bytes_);
 }
 
+const std::uint64_t* TableMap::packed_values() const {
+    if (compressed_)
+        throw std::runtime_error("packed_values() needs an uncompressed (v4) table");
+    return words_;
+}
+
+ValueView TableMap::value_view() const {
+    if (compressed_)
+        throw std::runtime_error("value_view() needs an uncompressed (v4) table");
+    return ValueView(words_, k_);
+}
+
+const std::uint64_t* TableMap::block(std::uint64_t b) const {
+    const unsigned id = my_slot();
+    if (id >= slots_.size())
+        throw std::runtime_error("too many threads have probed a compressed table");
+    std::unique_ptr<detail::BlockCache>& p = slots_[id];
+    if (!p) p = std::make_unique<detail::BlockCache>(cache_ways());
+    detail::BlockCache& c    = *p;
+    const unsigned      ways = static_cast<unsigned>(c.ids.size());
+
+    // Most probes repeat the block the sweep is already standing in, so try
+    // that one before scanning: the scan is what makes a large way count cost
+    // more than it saves.
+    if (c.ids[c.mru] == b) {
+        c.stamps[c.mru] = ++c.clock;
+        return c.words[c.mru].data();
+    }
+    for (unsigned w = 0; w < ways; ++w)
+        if (c.ids[w] == b) {
+            c.stamps[w] = ++c.clock;
+            c.mru       = w;
+            return c.words[w].data();
+        }
+    unsigned victim = 0;
+    for (unsigned w = 1; w < ways; ++w)
+        if (c.stamps[w] < c.stamps[victim]) victim = w;
+
+    const std::uint64_t w0   = b * CT_BLOCK_WORDS;
+    const std::size_t   rawn = static_cast<std::size_t>(
+                                   std::min(CT_BLOCK_WORDS, words_n_ - w0)) *
+                               sizeof(std::uint64_t);
+    const std::uint64_t len = dir_[b + 1] - dir_[b];
+    const char*         src = map_ + dir_[b];
+    std::uint64_t*      dst = c.words[victim].data();
+    // A block whose stored length equals its raw size did not compress and is
+    // held verbatim; the writer keeps the two cases from colliding.
+    if (len == rawn) {
+        std::memcpy(dst, src, rawn);
+    } else {
+        const std::size_t got = ZSTD_decompressDCtx(c.dctx, dst, rawn, src, len);
+        if (ZSTD_isError(got) || got != rawn)
+            throw std::runtime_error("corrupt compressed block " + std::to_string(b));
+    }
+    c.ids[victim]    = b;
+    c.stamps[victim] = ++c.clock;
+    c.mru            = victim;
+    return dst;
+}
+
+int TableMap::value_at(std::uint64_t i) const {
+    const std::uint64_t* w = words_;
+    std::uint64_t        j = i;
+    if (compressed_) {
+        w = block(i >> CT_BLOCK_SHIFT);
+        j = i & (CT_BLOCK_POS - 1);
+    }
+    return m_ + VAL_DEC[(w[j >> 5] >> ((j & 31) << 1)) & 3u];
+}
+
+Dtc TableMap::dtc_at(std::uint64_t i) const {
+    if (!compressed_) return dtcb_[i];
+    // Everything the value region already implies is derived rather than
+    // stored: a no-progress position has no capture at all, and of the rest
+    // all but a few in ten thousand capture immediately.
+    if (value_at(i) == m_) return DTC_INF;
+
+    constexpr std::uint32_t OFF_MASK = (1u << CT_EXC_DTC_SHIFT) - 1;
+    const std::uint64_t     b   = i >> CT_BLOCK_SHIFT;
+    const auto              off = static_cast<std::uint32_t>(i & (CT_BLOCK_POS - 1));
+    const std::uint32_t*    lo  = exc_ + edir_[b];
+    const std::uint32_t*    hi  = exc_ + edir_[b + 1];
+    // Records are fixed-width and sorted by offset, so this is a plain binary
+    // search over the block's slice -- typically a handful of entries.
+    const std::uint32_t* it = std::lower_bound(
+        lo, hi, off,
+        [](std::uint32_t rec, std::uint32_t o) { return (rec & OFF_MASK) < o; });
+    if (it != hi && (*it & OFF_MASK) == off)
+        return static_cast<Dtc>((*it >> CT_EXC_DTC_SHIFT) & CT_EXC_DTC_MASK);
+    return 1;
+}
+
 std::string table_path(const std::string& dir, int k) {
     return dir + "/thud_1vK_" + std::to_string(k) + ".tb";
+}
+
+std::string open_table_path(const std::string& dir, int k) {
+    const std::string c = ctable_path(dir, k);
+    return std::filesystem::exists(c) ? c : table_path(dir, k);
 }
 
 void Tablebase::load(const std::string& dir, int max_k) {
     tables_.clear();
     tables_.reserve(max_k + 1);
     for (int k = 0; k <= max_k; ++k)
-        tables_.push_back(std::make_unique<TableMap>(table_path(dir, k)));
+        tables_.push_back(std::make_unique<TableMap>(open_table_path(dir, k)));
 }
 
 bool Tablebase::has(int troll_count) const {

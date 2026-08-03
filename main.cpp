@@ -606,7 +606,7 @@ static int run_tests() {
         {
             TableMap        pm(table_path(dir, 0) + ".mmap");
             TableFileWriter w(table_path(dir, 1) + ".mmap", 1, SymIndex(1).size());
-            w1 = solve_endgame_retro<SymIndex>(1, pm.value, w.dtc(), w.values());
+            w1 = solve_endgame_retro<SymIndex>(1, pm.value_view(), w.dtc(), w.values());
             w.finish();
         }
         check(w0.value.empty() && w0.dtc.empty() &&
@@ -714,7 +714,7 @@ static int cmd_solve(int max_k, const std::string& dir) {
         {
             TableFileWriter w(table_path(dir, k), k, S);
             solve_endgame_retro<SymIndex>(
-                k, k == 0 ? ValueView{} : prev_map->value, w.dtc(), w.values());
+                k, k == 0 ? ValueView{} : prev_map->value_view(), w.dtc(), w.values());
             w.finish();
         }
         prev_map = std::make_unique<TableMap>(table_path(dir, k));
@@ -735,14 +735,14 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     if (k < 1) { std::cerr << "verify: need k >= 1\n"; return 2; }
     // Mapped, not loaded: nothing is decoded into RAM, so tables far larger
     // than memory verify fine (the working set is evictable page cache).
-    const TableMap prev(table_path(dir, k - 1));
-    const TableMap tab(table_path(dir, k));
+    const TableMap prev(open_table_path(dir, k - 1));
+    const TableMap tab(open_table_path(dir, k));
     SymIndex idx(k), prev_idx(k - 1);
     const std::uint64_t S = idx.size();
     const int M = 1 - 4 * k;
     if (tab.k() != k || prev.k() != k - 1)
         throw std::runtime_error("table k does not match its file name");
-    std::cout << "verifying " << table_path(dir, k) << " (" << S << " positions)\n";
+    std::cout << "verifying " << open_table_path(dir, k) << " (" << S << " positions)\n";
 
     int bad = 0;
     auto require = [&](bool ok, const std::string& what) {
@@ -974,7 +974,7 @@ static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
         if (const long v = std::strtol(e, nullptr, 10); v > 0)
             nt = std::clamp(unsigned(v), 1u, 1024u);
 
-    std::cout << "scanning " << table_path(dir, k) << " (" << S << " positions)\n";
+    std::cout << "scanning " << open_table_path(dir, k) << " (" << S << " positions)\n";
 
     struct Best {
         int                        dtc   = 0;

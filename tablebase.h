@@ -44,12 +44,22 @@ private:
     Dtc*           dtc_    = nullptr;
 };
 
-// Read-only mapping of a finished v4 table file. Nothing is decoded into
-// RAM: `value[i]` reads the packed 2-bit region through a ValueView and
-// `dtc[i]` reads the uint8 region in place, so the resident footprint is
-// demand-paged, evictable page cache — tables far larger than RAM stay
-// probe-able. This is also how class k-1's values are fed to the class-k
-// solve without holding them in anonymous RAM.
+namespace detail { struct BlockCache; } // per-thread v5 scratch (tablebase.cpp)
+
+// Read-only mapping of a finished table file, v4 or v5 — the format is taken
+// from the header, and every consumer probes both the same way.
+//
+// Neither format is decoded into RAM. For v4, `value[i]` unpacks the 2-bit
+// region and `dtc[i]` reads the uint8 region in place, so the resident
+// footprint is demand-paged, evictable page cache. For v5, `value[i]`
+// decompresses the containing block into a per-thread cache (one block, kept
+// until another is asked for) and `dtc[i]` derives DTC_INF from the value,
+// defaults to 1, and binary-searches the block's exception records for the
+// rest. Probes stay subscripts in both cases, so callers — including the
+// verifier's templates, which also accept an in-RAM Table — need not care.
+//
+// This is also how class k-1's values are fed to the class-k solve without
+// holding them in anonymous RAM (see value_view(), v4-only for now).
 class TableMap {
 public:
     explicit TableMap(const std::string& path);
@@ -57,26 +67,68 @@ public:
     TableMap(const TableMap&)            = delete;
     TableMap& operator=(const TableMap&) = delete;
 
-    ValueView  value; // value[i]: decoded optimal margin
-    const Dtc* dtc = nullptr;
+    // Subscript proxies. They hold a back-pointer, which is safe because a
+    // TableMap is neither copyable nor movable and is always held by pointer.
+    class Values {
+    public:
+        explicit Values(const TableMap* t) : t_(t) {}
+        int operator[](std::uint64_t i) const { return t_->value_at(i); }
+    private:
+        const TableMap* t_;
+    };
+    class Dtcs {
+    public:
+        explicit Dtcs(const TableMap* t) : t_(t) {}
+        Dtc operator[](std::uint64_t i) const { return t_->dtc_at(i); }
+    private:
+        const TableMap* t_;
+    };
 
-    int           k()    const { return k_; }
-    std::uint64_t size() const { return size_; }
+    Values value{this}; // value[i]: decoded optimal margin
+    Dtcs   dtc{this};   // dtc[i]:   plies to the next capture, DTC_INF if none
 
-    // The packed 2-bit value region as stored. The v5 compressor recompresses
-    // these words verbatim, so it needs them raw rather than through the view.
-    const std::uint64_t* packed_values() const { return words_; }
+    int           k()          const { return k_; }
+    std::uint64_t size()       const { return size_; }
+    bool          compressed() const { return compressed_; }
+
+    // v4-only views of the stored representation: the packed 2-bit region the
+    // v5 compressor recompresses verbatim, and the ValueView the solver takes
+    // as its previous-class input. Both throw on a v5 table — teaching the
+    // solver to read compressed input is a later step.
+    const std::uint64_t* packed_values() const;
+    ValueView            value_view() const;
 
 private:
-    std::uint64_t        bytes_ = 0; // mapped length (whole file)
-    std::uint64_t        size_  = 0; // positions
-    int                  k_     = 0;
-    char*                map_   = nullptr;
-    const std::uint64_t* words_ = nullptr;
+    int  value_at(std::uint64_t i) const;
+    Dtc  dtc_at(std::uint64_t i) const;
+    // Decompresses block b into this thread's cache unless it is already there.
+    const std::uint64_t* block(std::uint64_t b) const;
+
+    std::uint64_t bytes_       = 0; // mapped length (whole file)
+    std::uint64_t size_        = 0; // positions
+    std::uint64_t words_n_     = 0; // packed value words
+    int           k_           = 0;
+    int           m_           = 0; // the no-progress margin, 1 - 4k
+    char*         map_         = nullptr;
+    bool          compressed_  = false;
+
+    const std::uint64_t* words_ = nullptr; // v4: packed value region
+    const Dtc*           dtcb_  = nullptr; // v4: dtc region
+
+    std::uint64_t        nblocks_ = 0;     // v5
+    const std::uint64_t* dir_     = nullptr;
+    const std::uint32_t* exc_     = nullptr;
+    const std::uint64_t* edir_    = nullptr;
+    mutable std::vector<std::unique_ptr<detail::BlockCache>> slots_;
 };
 
 // Conventional path for the k-troll table inside a directory.
 std::string table_path(const std::string& dir, int k);
+
+// The table a consumer should open: the compressed one when it exists, the
+// v4 file otherwise. Both probe identically, so the choice is purely about
+// which fits in memory.
+std::string open_table_path(const std::string& dir, int k);
 
 // A mapped family of "1 dwarf vs t trolls" tables, queryable by position.
 class Tablebase {

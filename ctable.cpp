@@ -76,7 +76,9 @@ CompressStats compress_table(const std::string& in_path, const std::string& out_
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
 
-    TableMap            src(in_path);
+    TableMap src(in_path);
+    if (src.compressed())
+        throw std::runtime_error("already compressed: " + in_path);
     const std::uint64_t S  = src.size();
     const std::uint64_t TW = (S + 31) / 32; // packed value words
     const std::uint64_t NB = (S + CT_BLOCK_POS - 1) / CT_BLOCK_POS;
