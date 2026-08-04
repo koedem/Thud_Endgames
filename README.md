@@ -7,8 +7,8 @@ legal position it stores the game-theoretic value and the distance to the first
 capture under optimal play.
 
 Written in C++23; the only dependency beyond the standard library is libzstd,
-which backs the compressed table format. The solver and
-the table-scanning commands (`verify`, `deepest`) are all multi-threaded
+which backs the compressed table format. The solver and the table-scanning
+commands (`verify`, `deepest`, `compress`, `compare`) are all multi-threaded
 (`THUD_THREADS` overrides; the solver defaults to the physical core count).
 
 ## The game, briefly
@@ -141,8 +141,9 @@ the histogram reads `−24: 345,218,517,161 | −23: 740,997,186,183 | −20:
 roughly geometrically with a strong odd-depth skew — forcing the *defender*
 into zugzwang is the rare step — and stays thin to the very bottom: at k = 6,
 DTC 59 holds 53 positions, DTC 60 holds 7, and a single position sits at
-DTC 61. What those hardest wins look like is still an open question. `deepest`
-reports them straight off the table, but has only been run at k ≤ 4.
+DTC 61 — the position listed above, now that `deepest` answers off a
+compressed table in seconds. The 43 positions at DTC 37 in k = 5 have still
+not been looked at.
 
 ## Building
 
@@ -152,8 +153,8 @@ cmake --build build -j
 ```
 
 Requires a C++23 compiler (developed with GCC) and libzstd with its headers
-(`libzstd-dev` on Debian/Ubuntu), which backs the compressed table format. All commands below refer to the
-resulting `build/Thud_Endgames` binary.
+(`libzstd-dev` on Debian/Ubuntu), which backs the compressed table format.
+All commands below refer to the resulting `build/Thud_Endgames` binary.
 
 ## Usage
 
@@ -218,7 +219,7 @@ Environment variables:
 | variable | effect |
 |---|---|
 | `THUD_TIMING=1` | per-phase timing, op counters, and RSS/peak-RSS for the solver |
-| `THUD_THREADS=n` | thread count for `verify` and `deepest` (default: hardware concurrency) |
+| `THUD_THREADS=n` | thread count for `verify`, `deepest`, `compress` and `compare` (default: hardware concurrency) |
 | `THUD_FULL=1` | enables the slow parts of `test` |
 | `THUD_CACHE_BLOCKS=n` | decompressed blocks cached per thread per compressed table (default 64, 64 KB each) |
 | `THUD_REUSE=1` | `solve` adopts classes already on disk instead of re-solving them |
@@ -327,8 +328,9 @@ carried by the full-sweep verify trio in the test suite and by `verify`.)
 ## Compression
 
 `compress` converts a solved table to a v5 `.ctb`, which every consumer probes
-through the same `TableMap`. k = 4 goes from **1.84 GB to 9.70 MB (190x)**,
-against the ~10x the filesystem manages. The two regions want opposite
+through the same `TableMap`. k = 4 goes from **1.84 GB to 9.70 MB (190x)** and
+k = 6 from **1.54 TB to 11 GB (~135x)**, against the ~10x the filesystem
+manages. The two regions want opposite
 treatment, and both choices were measured rather than assumed:
 
 - **Values are block-compressed.** Runs average only 9.6 positions at k = 4, so
@@ -384,8 +386,9 @@ standard library.
 Tables for k ≤ 3 were originally verified **byte-exact** against an
 independent reference solver (since retired), and each format migration is
 checked content-identical against the previously verified tables through an
-independent decoder — every solver change since is gated on reproducing
-`~/thud_tb` byte-for-byte. The live correctness anchor is the verify trio:
+independent decoder — that is what `compare` does for the compressed format,
+and every solver change since is gated on reproducing `~/thud_tb`
+byte-for-byte. The live correctness anchor is the verify trio:
 **Bellman consistency alone cannot certify a table** (draw cycles admit
 consistent phantom fixpoints), but combined with the DTC recurrence and the
 behavioural playout it is grounded in real captures. The test suite runs the
@@ -425,11 +428,14 @@ defect. It says nothing about the game logic, which a propagation flaw would
 corrupt in counter and table alike; that part rests on the per-position trio,
 k-generic code swept in full at k ≤ 5.
 
-`verify` (like `probe`, `demo`, and `show`) reads the tables through a
-read-only mapping (`TableMap`) and never decodes them into RAM: values are
-unpacked per access from the mapped 2-bit words, DTCs are read in place. Its
-resident footprint is evictable page cache, so tables far larger than memory
-— the 59 GB k = 5 table, say — remain verifiable on a 32 GB machine.
+`verify` (like `probe`, `demo`, and `show`) reads tables through a read-only
+mapping (`TableMap`), in either format and without loading either into RAM.
+For a v4 file, values are unpacked per access from the mapped 2-bit words and
+DTCs are read in place, so the resident footprint is evictable page cache and
+the 58.6 GB k = 5 table stays verifiable on a 32 GB machine. For a compressed
+one, values come from a per-thread cache of decompressed blocks and DTCs are
+derived — which costs a block decompression per scattered probe, so v4 remains
+the faster choice wherever it still fits in memory (see *Compression*).
 
 **At k = 6 a full sweep is out of reach, and the reason is random I/O rather
 than compute.** The full-scan invariants and both histograms still cover all
@@ -439,9 +445,15 @@ The 309 GB value region caches comfortably; the 1.23 TB dtc region does not,
 so DTC lookups miss and threads sit blocked on major faults — 128 of them
 sustained only 22,292 positions/s, about three busy cores' worth. A
 500-million sample (0.04% of the class) took 7.7 hours, which puts a full
-sweep near 640 days. Closing that gap means changing the access pattern rather
-than the hardware: batching the successor lookups and sorting them by index
-turns the random walk back into streaming passes.
+sweep near 640 days.
+
+Compression has since removed the memory half of that problem — the whole k = 6
+table is 11 GB and fits in RAM on any of these machines — but not the access
+pattern, which was always the real obstacle. Scattered probes into a compressed
+table cost a block decompression apiece, so what remains is the same fix as
+before: batching the successor lookups and sorting them by index turns the
+random walk back into streaming passes. `compare` is the existence proof, doing
+1.47 billion index-ordered probes at k = 4 in 1.8 s.
 
 ## Status / roadmap
 
