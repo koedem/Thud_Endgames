@@ -55,15 +55,22 @@ the defender delays it. `DTC = ∞` iff the value is exactly M.
 
 Class sizes are after D4 symmetry folding (~6.3× smaller than the raw index):
 
-| k | folded positions | solve time | peak RSS | table on disk |
-|--:|-----------------:|-----------:|---------:|--------------:|
-| 0 | 52 | — | — | 92 B |
-| 1 | 8,476 | 3 ms | — | 11 KB |
-| 2 | 686,556 | 40 ms | ~7 MB | 0.9 MB |
-| 3 | 36,845,172 | 2.1 s | 0.07 GB | 46 MB |
-| 4 | 1,473,806,880 | 2.0 min | 2.5 GB | 1.85 GB |
-| 5 | 46,867,058,784 | 16.7 min | 78 GB | 58.6 GB |
-| 6 | 1,234,165,881,312 | 11 h 41 min | 1,016 GB | 1.54 TB |
+| k | folded positions | solve time | peak RSS | v4 on disk | compressed |
+|--:|-----------------:|-----------:|---------:|-----------:|-----------:|
+| 0 | 52 | — | — | 92 B | 120 B |
+| 1 | 8,476 | 3 ms | — | 11 KB | 286 B |
+| 2 | 686,556 | 40 ms | ~7 MB | 0.9 MB | 11 KB |
+| 3 | 36,845,172 | 2.1 s | 0.07 GB | 46 MB | 222 KB |
+| 4 | 1,473,806,880 | 2.0 min | 2.5 GB | 1.85 GB | 9.3 MB |
+| 5 | 46,867,058,784 | 16.7 min | 78 GB | 58.6 GB | 337 MB |
+| 6 | 1,234,165,881,312 | 11 h 41 min | 1,016 GB | 1.54 TB | **11 GB** |
+
+The compressed column is the v5 format described under *Compression*, each
+one checked position-by-position against its v4 file (`compare`). The ratio
+runs ~190x at k = 4 and eases to ~135x at k = 6 as the stored DTC exceptions
+grow; the k = 6 table fits in RAM on the 32 GB desktop that cannot hold even
+a twelfth of the v4 file. Only k = 0 grows, its 72-byte header outweighing a
+52-position table.
 
 k ≤ 4 was solved on a 12-core desktop with 32 GB of RAM (k = 4 takes 18.7 min
 single-threaded), k = 5 and k = 6 on a 128-thread server with 1.06 TB, where
@@ -107,6 +114,19 @@ Findings so far:
 
 - **Depth keeps growing, but slowly.** Max DTC by class: 1, 1, 3, 21, 37, 61
   for k = 0..6 — increments of +18, +16, +24 over the last three classes.
+
+- **The hardest win in the family** is a single k = 6 position at DTC 61 —
+  one folded slot out of 1.23 trillion. Troll to move, and the trolls need
+  61 plies to land the capture against best defence:
+
+  ```
+  ./Thud_Endgames show <dir> t De13 Ti13 Td10 Tf10 Tc7 Tk7 Th4
+  ```
+
+  Finding it used to mean streaming the whole 1.23 TB dtc region; on the
+  compressed table `deepest` reads the stored DTC ≥ 2 records instead and
+  answers in 2 seconds. What the line actually looks like — whether it is the
+  same caging motif as k = 4's DTC-21 win, scaled up — is still unexamined.
 
 - **The hunt gets steadily more decisive.** The share of positions where the
   dwarf is caught under best play climbs 21% → 24.6% → 28.0% over k = 4, 5, 6,
@@ -439,16 +459,30 @@ it would need a ~24 TB anonymous working set and a ~36 TB table — about 25x
 the k = 6 run in every dimension at once. The family is computed as far as it
 is going to be, so what remains is about the tables that exist:
 
-- **Run `deepest` at k = 5 and k = 6.** Nobody has seen the hardest wins in
-  either class — 43 positions at DTC 37, and a single position at DTC 61.
-  Compressing those tables first makes it near-instant rather than an
-  hours-long streaming read.
-- **Compress k = 5 and k = 6**, and `compare` them before deleting any `.tb`.
-  A deleted `.tb` can never be compared again, and k ≤ 4 does not exercise
-  millions of blocks or directory offsets past 4 GB.
 - **Full per-position verification of k = 6**, which needs the batched,
   index-sorted lookups described above to turn the verifier's random walk into
   streaming passes. Compression is what makes this reachable — it puts the
   whole table in RAM — but it is not sufficient on its own: scattered probes
   into a compressed table cost a block decompression each, so the lookups
   still have to be sorted.
+- **Have the solver emit the DTC exceptions directly** instead of writing a
+  dtc region that `compress` immediately discards. It already knows every
+  settle, so this deletes the ~2 h 55 min k = 6 spent writing 1.23 TB and the
+  read of it afterwards. It touches the DTC pass, which is why it waited for
+  the format to prove itself.
+- **Compress the frontier bitmap during propagation.** Of the two bitmaps only
+  the one being *swept* can be: the other receives scattered mark bits, and a
+  compressed block cannot take a random write. That still takes the working set
+  from 6 bits per position to about 5 — roughly 146 GB off k = 6's peak — for
+  around a minute of zstd-1 across pass 2's 6 h 51 min. Two cautions: free the
+  swept generation's compressed buffer *before* compressing the newly marked
+  one, or the transition holds more than it saves; and the payoff is set by the
+  densest generation rather than the ~0.6% average, so measure the
+  per-generation mark density first. `val` and the `lastv` shadow are four of
+  those six bits and are scattered-access, so 17% is the ceiling here — enough
+  to make k = 6 comfortable, nowhere near the ~25x k = 7 would need.
+
+Done since: the tables are compressed (see *Compression* and *Results*), every
+class `compare`d against its v4 file, and `deepest` has been run at k = 6 —
+the DTC-61 position is in the findings above. `deepest` at k = 5, whose 43
+positions at DTC 37 nobody has looked at either, is a two-second run away.
