@@ -65,31 +65,23 @@ unsigned thread_count(unsigned requested) {
     return nt;
 }
 
-} // namespace
-
-std::string ctable_path(const std::string& dir, int k) {
-    return dir + "/thud_1vK_" + std::to_string(k) + ".ctb";
-}
-
-CompressStats compress_table(const std::string& in_path, const std::string& out_path,
-                             int level, unsigned threads) {
+// Shared body of the two writers. Everything except where a block's DTC
+// records come from is common: `block_exc(b, e)` fills e with block b's
+// records, either by scanning a v4 dtc region or by slicing the solver's.
+template <class BlockExc>
+CompressStats emit_ctable(const std::string& out_path, int k, std::uint64_t S,
+                          const std::uint64_t* values, int level, unsigned nt,
+                          BlockExc&& block_exc) {
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
 
-    TableMap src(in_path);
-    if (src.compressed())
-        throw std::runtime_error("already compressed: " + in_path);
-    const std::uint64_t S  = src.size();
     const std::uint64_t TW = (S + 31) / 32; // packed value words
     const std::uint64_t NB = (S + CT_BLOCK_POS - 1) / CT_BLOCK_POS;
-    const int           M  = 1 - 4 * src.k();
-
-    const unsigned nt = thread_count(threads);
 
     CompressStats st;
     st.positions = S;
     st.nblocks   = NB;
-    st.in_bytes  = sizeof(std::uint64_t) * TW + S; // v4 payload, header aside
+    st.in_bytes  = sizeof(std::uint64_t) * TW + S; // what v4 would have cost
 
     Out     o(out_path);
     CHeader h{}; // magic stays zeroed until the file is complete
@@ -137,8 +129,7 @@ CompressStats compress_table(const std::string& in_path, const std::string& out_
                 const std::uint64_t w0   = b * CT_BLOCK_WORDS;
                 const std::size_t   rawn = std::size_t(std::min(CT_BLOCK_WORDS, TW - w0)) *
                                            sizeof(std::uint64_t);
-                const char* raw =
-                    reinterpret_cast<const char*>(src.packed_values() + w0);
+                const char* raw = reinterpret_cast<const char*>(values + w0);
                 const std::size_t c = ZSTD_compressCCtx(cctx, scratch.data(),
                                                         scratch.size(), raw, rawn, level);
                 if (ZSTD_isError(c)) {
@@ -151,26 +142,8 @@ CompressStats compress_table(const std::string& in_path, const std::string& out_
                 if (c >= rawn) cbuf[j].assign(raw, raw + rawn);
                 else           cbuf[j].assign(scratch.data(), scratch.data() + c);
 
-                // DTC: keep only what the value region cannot reconstruct.
-                const std::uint64_t p0 = b * CT_BLOCK_POS;
-                const std::uint64_t p1 = std::min(S, p0 + CT_BLOCK_POS);
-                std::vector<std::uint32_t>& e = ebuf[j];
-                e.clear();
-                for (std::uint64_t p = p0; p < p1; ++p) {
-                    const Dtc  d   = src.dtc[p];
-                    const bool inf = (d == DTC_INF);
-                    // The theorem the whole dtc region rests on. If it ever
-                    // fails, the region is not reconstructible and the file
-                    // must not be written.
-                    if (inf != (src.value[p] == M)) {
-                        fail("DTC_INF <=> value == M violated at position " +
-                             std::to_string(p));
-                        break;
-                    }
-                    if (inf || d == 1) continue;
-                    e.push_back(static_cast<std::uint32_t>(p - p0) |
-                                (static_cast<std::uint32_t>(d) << CT_EXC_DTC_SHIFT));
-                }
+                ebuf[j].clear();
+                block_exc(b, ebuf[j], fail);
             }
             ZSTD_freeCCtx(cctx);
         };
@@ -212,7 +185,7 @@ CompressStats compress_table(const std::string& in_path, const std::string& out_
 
     std::memcpy(h.magic, "THUD", 4);
     h.version     = CT_VERSION;
-    h.k           = src.k();
+    h.k           = k;
     h.codec       = CT_CODEC_ZSTD;
     h.size        = S;
     h.block_shift = CT_BLOCK_SHIFT;
@@ -223,6 +196,64 @@ CompressStats compress_table(const std::string& in_path, const std::string& out_
     st.ms = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count());
     return st;
+}
+
+} // namespace
+
+std::string ctable_path(const std::string& dir, int k) {
+    return dir + "/thud_1vK_" + std::to_string(k) + ".ctb";
+}
+
+CompressStats compress_table(const std::string& in_path, const std::string& out_path,
+                             int level, unsigned threads) {
+    TableMap src(in_path);
+    if (src.compressed())
+        throw std::runtime_error("already compressed: " + in_path);
+    const std::uint64_t S = src.size();
+    const int           M = 1 - 4 * src.k();
+
+    // Read the records out of the v4 dtc region, checking as it goes that the
+    // region really is reconstructible. Only this path can still make that
+    // check position-by-position, because only this path has a stored dtc to
+    // compare against; a direct write proves the same partition by counting
+    // (see solve_endgame_retro).
+    auto from_v4 = [&](std::uint64_t b, std::vector<std::uint32_t>& e, auto&& fail) {
+        const std::uint64_t p0 = b * CT_BLOCK_POS;
+        const std::uint64_t p1 = std::min(S, p0 + CT_BLOCK_POS);
+        for (std::uint64_t p = p0; p < p1; ++p) {
+            const Dtc  d   = src.dtc[p];
+            const bool inf = (d == DTC_INF);
+            if (inf != (src.value[p] == M)) {
+                fail("DTC_INF <=> value == M violated at position " + std::to_string(p));
+                return;
+            }
+            if (inf || d == 1) continue;
+            e.push_back(static_cast<std::uint32_t>(p - p0) |
+                        (static_cast<std::uint32_t>(d) << CT_EXC_DTC_SHIFT));
+        }
+    };
+    return emit_ctable(out_path, src.k(), S, src.packed_values(), level,
+                       thread_count(threads), from_v4);
+}
+
+CompressStats write_ctable(const std::string& out_path, int k, std::uint64_t S,
+                           const std::uint64_t* values,
+                           const std::vector<std::uint64_t>& recs,
+                           int level, unsigned threads) {
+    // The records are sorted by position, so a block's are a contiguous span
+    // and the gang can find its own by bisection -- no partitioning pass, and
+    // blocks stay independent. dtc_rec(p, 0) is below every real record for p
+    // because a stored dtc is at least 2.
+    auto from_recs = [&](std::uint64_t b, std::vector<std::uint32_t>& e, auto&&) {
+        const std::uint64_t p0 = b * CT_BLOCK_POS;
+        const auto lo = std::lower_bound(recs.begin(), recs.end(), dtc_rec(p0, 0));
+        const auto hi = std::lower_bound(recs.begin(), recs.end(),
+                                         dtc_rec(p0 + CT_BLOCK_POS, 0));
+        for (auto it = lo; it != hi; ++it)
+            e.push_back(static_cast<std::uint32_t>(dtc_rec_pos(*it) - p0) |
+                        (static_cast<std::uint32_t>(dtc_rec_dtc(*it)) << CT_EXC_DTC_SHIFT));
+    };
+    return emit_ctable(out_path, k, S, values, level, thread_count(threads), from_recs);
 }
 
 } // namespace thud

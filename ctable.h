@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace thud {
 
@@ -24,10 +25,11 @@ namespace thud {
 //    99.9% are DTC 1. Only DTC >= 2 is written out, as a per-block list.
 //    At k=4 that is 43,277 records standing in for 1.47 billion dtc bytes.
 //
-// Together these take k=4 from 1.84 GB to ~9.6 MB. The solver keeps writing
-// v4 -- it emits dtc in BFS order, not index order -- and `compress` converts
-// a finished table, so the two formats coexist and v4 stays the byte-exact
-// reference.
+// Together these take k=4 from 1.84 GB to ~9.6 MB. The solver writes this
+// format directly (write_ctable): its DTC pass emits the records themselves,
+// so no dtc region is ever built to be thrown away -- at k=6 that is 1.23 TB
+// neither written nor read back. `compress` remains for converting the v4
+// tables that were solved before the format existed.
 //
 // File layout (all little-endian, offsets absolute):
 //
@@ -91,13 +93,20 @@ struct CompressStats {
     std::uint64_t ms          = 0;
 };
 
-// Convert a finished v4 table to v5. Blocks are compressed on a thread gang
-// (THUD_THREADS overrides) and written in index order.
-//
-// This is also where the derived-dtc contract is proved rather than assumed:
-// every position is checked for `dtc == DTC_INF  <=>  value == M`, and a
-// violation throws instead of silently producing a table whose dtc region
-// cannot be reconstructed.
+// Write a v5 file from a finished solve: `values` is the packed 2-bit region
+// exactly as the solver left it, `recs` its DTC >= 2 exceptions, dtc_rec-packed
+// and ascending (solve_endgame_retro's exc_out). Blocks are compressed on a
+// thread gang (THUD_THREADS overrides) and written in index order.
+CompressStats write_ctable(const std::string& out_path, int k, std::uint64_t S,
+                           const std::uint64_t* values,
+                           const std::vector<std::uint64_t>& recs,
+                           int level = 19, unsigned threads = 0);
+
+// Convert a v4 table to v5, for the tables that predate the format. Also the
+// one place the derived-dtc contract can still be checked position by
+// position rather than by counting: every position is tested for
+// `dtc == DTC_INF <=> value == M`, and a violation throws instead of
+// producing a table whose dtc cannot be reconstructed.
 CompressStats compress_table(const std::string& in_path, const std::string& out_path,
                              int level = 19, unsigned threads = 0);
 

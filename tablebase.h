@@ -11,38 +11,13 @@
 
 namespace thud {
 
-// On-disk persistence for a SymIndex-indexed "1 dwarf vs k trolls" table.
+// On-disk persistence for a SymIndex-indexed "1 dwarf vs k trolls" table in
+// the uncompressed v4 format. Nothing produces v4 any more -- solves write
+// v5 directly (see write_ctable) -- but the tables solved before the format
+// existed are still read through TableMap, and `compress` still converts
+// them, so the reader and this in-RAM pair stay.
 void  save_table(const Table& t, const std::string& path);
 Table load_table(const std::string& path);
-
-// Creates a table file at its final size up front and maps it writable, so
-// the retrograde solver can fill both regions in place (values: one packed
-// word copy at the end; dtc: write-once, read-never during the BFS): the
-// dirty pages are evictable page cache instead of anonymous RAM. dtc() is
-// prefilled with DTC_INF, as solve_endgame_retro's dtc_ext contract requires;
-// values() is the packed 2-bit region for its value_ext. finish() stamps the
-// header LAST, so an interrupted solve leaves a file without a valid magic
-// that load_table refuses. The bytes written are identical to save_table's.
-class TableFileWriter {
-public:
-    TableFileWriter(const std::string& path, int k, std::uint64_t size);
-    ~TableFileWriter();
-    TableFileWriter(const TableFileWriter&)            = delete;
-    TableFileWriter& operator=(const TableFileWriter&) = delete;
-
-    std::uint64_t* values() { return values_; }
-    Dtc*           dtc()    { return dtc_; }
-    void finish();
-
-private:
-    std::uint64_t  size_   = 0; // positions
-    std::uint64_t  bytes_  = 0; // total file size
-    int            k_      = 0;
-    int            fd_     = -1;
-    char*          map_    = nullptr;
-    std::uint64_t* values_ = nullptr;
-    Dtc*           dtc_    = nullptr;
-};
 
 namespace detail { struct BlockCache; } // per-thread v5 scratch (tablebase.cpp)
 

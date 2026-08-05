@@ -114,45 +114,6 @@ Table load_table(const std::string& path) {
     return t;
 }
 
-TableFileWriter::TableFileWriter(const std::string& path, int k, std::uint64_t size)
-    : size_(size), k_(k) {
-    bytes_ = sizeof(Header) + value_words(size_) * sizeof(std::uint64_t) +
-             size_ * sizeof(Dtc);
-    fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
-    if (fd_ < 0) throw std::runtime_error("cannot create: " + path);
-    if (::ftruncate(fd_, static_cast<off_t>(bytes_)) != 0) {
-        ::close(fd_);
-        fd_ = -1;
-        throw std::runtime_error("cannot size: " + path);
-    }
-    void* m = ::mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
-    if (m == MAP_FAILED) {
-        ::close(fd_);
-        fd_ = -1;
-        throw std::runtime_error("cannot mmap: " + path);
-    }
-    map_    = static_cast<char*>(m);
-    values_ = reinterpret_cast<std::uint64_t*>(map_ + sizeof(Header));
-    dtc_    = reinterpret_cast<Dtc*>(map_ + sizeof(Header) +
-                                     value_words(size_) * sizeof(std::uint64_t));
-    std::memset(dtc_, DTC_INF, size_); // undecided slots keep this
-}
-
-void TableFileWriter::finish() {
-    Header h{};
-    std::memcpy(h.magic, MAGIC, 4);
-    h.version = VERSION;
-    h.k       = k_;
-    h.size    = size_;
-    std::memcpy(map_, &h, sizeof h);
-    ::msync(map_, bytes_, MS_ASYNC);
-}
-
-TableFileWriter::~TableFileWriter() {
-    if (map_) ::munmap(map_, bytes_);
-    if (fd_ >= 0) ::close(fd_);
-}
-
 namespace detail {
 
 // One decompressed v5 block, owned by one thread. Slots are handed out by a

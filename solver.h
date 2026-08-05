@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -33,6 +34,25 @@ using Dtc   = std::uint8_t;
 
 // DTC sentinel: no capture occurs under optimal play (a drawn shuffle).
 constexpr Dtc DTC_INF = 0xFF;
+
+// A DTC >= 2 exception, packed for sorting: the position in the high bits,
+// its raw uint8 dtc in the low 8. Only these are stored; DTC_INF is implied
+// by value == M and everything else is 1 (see the DTC pass, which proves the
+// partition rather than assuming it).
+//
+// The pack is what turns the DTC pass's BFS output into index order: a sort
+// of the packed words sorts by position, because a position settles exactly
+// once and so appears in exactly one record. That order is total, which is
+// why two solves of one class emit bit-identical records no matter how the
+// gang interleaved -- the property the old solve-twice-and-diff gate used to
+// establish for the whole file.
+inline constexpr unsigned DTC_REC_SHIFT = 8;
+inline constexpr std::uint64_t DTC_REC_MAX_POS = ~std::uint64_t(0) >> DTC_REC_SHIFT;
+inline std::uint64_t dtc_rec(std::uint64_t pos, std::uint32_t d) {
+    return (pos << DTC_REC_SHIFT) | std::uint64_t(d);
+}
+inline std::uint64_t dtc_rec_pos(std::uint64_t r) { return r >> DTC_REC_SHIFT; }
+inline Dtc           dtc_rec_dtc(std::uint64_t r) { return Dtc(r & 0xFFu); }
 
 // Current / peak resident set size in MB (Linux; zeros elsewhere).
 struct RssMb { double cur = 0, peak = 0; };
@@ -57,8 +77,8 @@ inline RssMb rss_mb() {
 //  - dtc[code]:   plies to the next capture under optimal, value-preserving
 //                 play (the side it favours minimizes, the other maximizes);
 //                 DTC_INF when value == the no-progress margin M.
-// Either array is empty when the solve wrote it to external storage instead
-// (the dtc_ext / value_ext modes of solve_endgame_retro).
+// Either array is empty when the solve sent it elsewhere instead: value to
+// value_ext, dtc to exc_out as records (see solve_endgame_retro).
 struct Table {
     int                       k = 0;
     std::vector<Value>      value;
@@ -108,6 +128,39 @@ inline void par_stripes(std::uint64_t n, Fn&& fn) {
         const std::uint64_t lo = n * std::uint64_t(t) / std::uint64_t(T);
         const std::uint64_t hi = n * std::uint64_t(t + 1) / std::uint64_t(T);
         if (lo < hi) pool.emplace_back([&fn, lo, hi] { fn(lo, hi); });
+    }
+}
+
+// Sort ascending on the solver gang: chunk-sort, then log2(T) rounds of
+// pairwise merges. Only the DTC records are big enough to care -- 554 M of
+// them at k=6, about a minute single-threaded -- and std::sort's parallel
+// policy needs a TBB dependency this project does not otherwise carry.
+inline void par_sort(std::vector<std::uint64_t>& v) {
+    using Diff = std::vector<std::uint64_t>::difference_type;
+    const std::size_t n = v.size();
+    int               T = solver_threads();
+    // Below ~64 K per chunk the merges cost more than the split saves.
+    while (T > 1 && n / std::size_t(T) < (std::size_t(1) << 16)) T /= 2;
+    if (T <= 1) { std::sort(v.begin(), v.end()); return; }
+
+    std::vector<std::size_t> cut(std::size_t(T) + 1);
+    for (int t = 0; t <= T; ++t)
+        cut[std::size_t(t)] = n * std::size_t(t) / std::size_t(T);
+    auto at = [&](int t) { return v.begin() + Diff(cut[std::size_t(t)]); };
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(std::size_t(T));
+        for (int t = 0; t < T; ++t)
+            pool.emplace_back([&, t] { std::sort(at(t), at(t + 1)); });
+    }
+    for (int w = 1; w < T; w *= 2) { // merge runs of w chunks, pairwise
+        std::vector<std::jthread> pool;
+        for (int t = 0; t + w < T; t += 2 * w) {
+            const int mid = t + w, end = std::min(t + 2 * w, T);
+            pool.emplace_back([&, t, mid, end] {
+                std::inplace_merge(at(t), at(mid), at(end));
+            });
+        }
     }
 }
 
@@ -260,6 +313,10 @@ struct alignas(64) SweepScratch {
     std::uint64_t pops = 0, rescan = 0, rank = 0, upd = 0, mark = 0, raised = 0;
     std::uint32_t max_layer = 0;
     bool          any = false; // pushed into nxt (for scans; drains use the local flag)
+    // DTC >= 2 records this thread settled, dtc_rec-packed and unordered.
+    // Thread-local so settling stays a push with no synchronization; the
+    // buffers are concatenated and sorted once the pass is over.
+    std::vector<std::uint64_t> recs;
 };
 
 // Graph-free retrograde solver for class (1 dwarf, k trolls) over the given
@@ -272,19 +329,23 @@ struct alignas(64) SweepScratch {
 // verify trio (Bellman + DTC recurrence + playout, over spec code paths)
 // on the small classes, and `verify` covers the big ones.
 //
-// `dtc_ext`, when given, must point to idx.size() bytes prefilled with
-// DTC_INF -- typically the dtc region of a mapped output file (see
-// TableFileWriter). The DTC pass writes each decided slot exactly once and
-// never reads any of them back, so the backing can be a file-backed mapping
-// whose dirty pages are evictable page cache instead of anonymous RAM;
-// out.dtc then stays empty. `value_ext`, when given, must point to
-// (idx.size()+31)/32 uint64 words -- the packed value region of the same
-// mapped file: the working 2-bit array is copied there verbatim at the end
-// instead of being decoded into out.value, which then also stays empty (the
-// next class reads these values back through a ValueView over the mapping).
+// `emit`, when given, is called exactly once with the finished solve -- the
+// packed 2-bit value region as the working array holds it, and the DTC >= 2
+// records ascending (dtc_rec-packed, so index-ordered) -- while everything is
+// still alive, and out.value/out.dtc stay empty.
+//
+// Both halves of that are the point. The writer compresses straight out of
+// the working array, so the values are never copied into a second region
+// (309 GB of copy at k=6 that no longer happens), and the records ARE the
+// distance information, so no dtc array is built for a writer to read back
+// (1.23 TB at k=6, all but 0.11% of it the constant 1). Without `emit` both
+// arrays are materialized into `out` instead, which is what the in-RAM Table
+// consumers -- the test suite's verify trio -- still want.
+using SolveEmit = std::function<void(const std::uint64_t* words, std::uint64_t nwords,
+                                     const std::vector<std::uint64_t>& recs)>;
+
 template <class Index>
-Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
-                          std::uint64_t* value_ext = nullptr) {
+Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
     Index               idx(k);
     const std::uint64_t S    = idx.size();
     const std::uint64_t half = idx.per_side();
@@ -292,13 +353,18 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
 
     Table out;
     out.k = k;
-    if (k == 0) { // lone dwarf: +1 everywhere = M + 0 = code 1
-        if (value_ext) std::fill(value_ext, value_ext + (S + 31) / 32,
-                                 0x5555555555555555ULL);
-        else out.value.assign(S, static_cast<Value>(1));
-        if (!dtc_ext) out.dtc.assign(S, DTC_INF); // external storage is prefilled
+    if (k == 0) { // lone dwarf: +1 everywhere = M + 0 = code 1, all DTC_INF
+        if (emit) {
+            const Pack2 v0(S, 1); // nothing is decided, so no records either
+            emit(v0.words(), v0.word_count(), {});
+        } else {
+            out.value.assign(S, static_cast<Value>(1));
+            out.dtc.assign(S, DTC_INF);
+        }
         return out;
     }
+    if (S > DTC_REC_MAX_POS)
+        throw std::runtime_error("class too large for a packed DTC record");
 
     Index         prev_idx(k - 1);
     constexpr int NEG_INF = std::numeric_limits<int>::min();
@@ -751,19 +817,31 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
     // when that child settles). No countdown state survives between
     // generations, which drops the 1-byte-per-position ndsup array; twin
     // over-delivery is harmless by construction (a redundant dirty bit is a
-    // no-op). Every slot is still written EXACTLY ONCE and never read back,
-    // which is what lets dtc[] leave the heap entirely (see dtc_ext).
-    Dtc* dtc = dtc_ext;
-    if (!dtc) {
-        out.dtc.assign(S, DTC_INF);
-        dtc = out.dtc.data();
-    }
+    // no-op). Every slot is still settled EXACTLY ONCE and never read back,
+    // which is what lets the pass emit RECORDS instead of an array: a settle
+    // appends to the settling thread's buffer, and the dtc array -- if anyone
+    // still wants one -- is derived from those afterwards.
 
     // Free the value-pass scratch before allocating the DTC-pass scratch.
     lastv.free();
 
     std::uint64_t c_dtc_settle = 0, c_dtc_rescan = 0;
     std::uint32_t max_layer = 1; // seeds are layer 1
+    // Outlive the pass scratch below: these records ARE the pass's output,
+    // and the two counts are what proves them complete (see the check after).
+    std::vector<std::uint64_t> recs;
+    std::uint64_t              n_seed = 0, n_inf = 0;
+    // Absorb the gang's per-thread buffers, releasing each one as it is
+    // copied in so the concatenation never holds two full copies at once.
+    auto harvest = [&](std::vector<SweepScratch>& sc) {
+        std::size_t n = 0;
+        for (const SweepScratch& s : sc) n += s.recs.size();
+        recs.reserve(recs.size() + n);
+        for (SweepScratch& s : sc) {
+            recs.insert(recs.end(), s.recs.begin(), s.recs.end());
+            std::vector<std::uint64_t>().swap(s.recs);
+        }
+    };
     {
         // bcast: the node's settlement is visible to rescans. Settles land in
         // newly_settled first and merge into bcast only at GENERATION END: a
@@ -817,13 +895,13 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         // makes converter settling O(1) at drain time: dirty already implies
         // a settled vp successor. settle unranks into s.trolls/s.tsq; the
         // rescan lambdas below own s.trolls2/s.tsq2, so nothing is clobbered
-        // when they call settle. dtc[q] and newly_settled stay plain writes:
-        // q's frontier word (and its 64-position block in the init scans)
-        // has exactly one owner, and dtc bytes are distinct locations.
+        // when they call settle. The record push and newly_settled stay
+        // unsynchronized: the buffer is this thread's alone, and q's frontier
+        // word (and its 64-position block in the init scans) has one owner.
         auto settle = [&](SweepScratch& s, std::uint64_t q, std::uint32_t d, bool& any) {
             if (d >= std::uint32_t(DTC_INF))
                 throw std::runtime_error("DTC overflow: uint8 storage saturated");
-            dtc[q] = static_cast<Dtc>(d);
+            s.recs.push_back(dtc_rec(q, d));
             newly_settled.set(q);
             if (d > s.max_layer) s.max_layer = d;
             ++s.raised; // settles
@@ -924,18 +1002,27 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
         // by definition (1 is the global minimum). Published WITHOUT
         // queueing: broadcasting millions of seeds would rank every
         // predecessor only for the init scans below to re-derive the same
-        // information from the published bits. PARALLEL scan: dtc[p] and
-        // bcast bits are own-position writes in aligned blocks.
+        // information from the published bits. PARALLEL scan: the bcast bits
+        // are own-position writes in aligned blocks.
+        //
+        // Nothing is stored for a seed. DTC 1 is the format's default for a
+        // decided position, and it is the overwhelming majority (99.89% of
+        // the decided positions at k=6) -- which is the entire reason the dtc
+        // region was worth deleting. The two counters here pay for that: the
+        // three-way partition is only sound if seeds, settles and the M
+        // positions account for EVERY position, so they are tallied and
+        // checked below rather than trusted.
         t_phase = now();
         // The frontiers are empty here: a finished sweep drains every generation.
-        par_scan(0, S, [&](SweepScratch& s, std::uint64_t p) {
+        // s.upd counts seeds, s.pops the M positions -- both idle in this pass.
+        for (const SweepScratch& s : par_scan(0, S, [&](SweepScratch& s, std::uint64_t p) {
             const int v = vget(p);
-            if (v == M) return; // drawn shuffle: stays DTC_INF
+            if (v == M) { ++s.pops; return; } // drawn shuffle: DTC_INF, derived
             if (is_converter(p, v) && cap_optimal(s, p, v)) {
-                dtc[p] = 1;
                 bcast.set(p);
+                ++s.upd;
             }
-        });
+        })) { n_seed += s.upd; n_inf += s.pops; }
         // dtc-init, sweep 2: one consistent scan of the rest of the decided
         // region against the published seeds. Converters settle at layer 2
         // when a seed supports them; a defender settles at layer 2 when
@@ -963,6 +1050,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                 max_layer = std::max(max_layer, s.max_layer);
                 if (s.any) nxt_any = true;
             }
+            harvest(sc);
         }
         par_stripes(newly_settled.word_count(), // publish layer 2
                     [&](std::uint64_t lo, std::uint64_t hi) {
@@ -995,6 +1083,7 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                 c_dtc_settle += s.raised; c_dtc_rescan += s.rescan;
                 max_layer = std::max(max_layer, s.max_layer);
             }
+            harvest(sc);
         }
         report("dtc-prop", t_phase);
     } // DTC scratch (bcast + newly_settled) freed here
@@ -1004,16 +1093,40 @@ Table solve_endgame_retro(int k, ValueView prev, Dtc* dtc_ext = nullptr,
                      k, (unsigned long long)c_dtc_settle, (unsigned long long)c_dtc_rescan,
                      max_layer);
 
-    // Hand the values over. With external (mapped v4) storage the working
-    // array IS the output representation: one sequential word copy, no
-    // decode, no staging buffer. Otherwise decode into out.value; the DTC
-    // scratch is already released, so the unpack never sets the peak.
-    if (value_ext) {
-        par_stripes(val.word_count(), [&](std::uint64_t lo, std::uint64_t hi) {
-            std::memcpy(value_ext + lo, val.words() + lo,
-                        (hi - lo) * sizeof(std::uint64_t));
-        });
+    // BFS order -> index order. Sorting is the whole of the conversion: a
+    // position settles once, so it appears in exactly one record and the
+    // packed words carry no ties.
+    t_phase = now();
+    par_sort(recs);
+    report("dtc-sort", t_phase);
+
+    // The stored records are only a complete description of DTC if every
+    // other position really is INF-because-M or 1-because-decided. That was
+    // checked position-by-position while `compress` still read a v4 dtc
+    // region to convert; with no such region left to read, the counts are the
+    // proof, and they are exact -- a seed never queues and a settled node is
+    // guarded by bcast, so the three sets cannot overlap.
+    if (n_seed + recs.size() + n_inf != S)
+        throw std::runtime_error(
+            "DTC partition incomplete: " + std::to_string(n_inf) + " INF + " +
+            std::to_string(n_seed) + " seeds + " + std::to_string(recs.size()) +
+            " records != " + std::to_string(S) + " positions");
+
+    // Hand the solve over. The working array IS the output representation, so
+    // the writer reads it where it lies -- no copy, no staging buffer, and
+    // nothing decoded. Otherwise expand both arrays into `out`, deriving dtc
+    // exactly the way a reader does so an in-RAM Table means what a file does.
+    if (emit) {
+        emit(val.words(), val.word_count(), recs);
     } else {
+        out.dtc.assign(S, DTC_INF);
+        Dtc* d = out.dtc.data();
+        par_stripes(S, [&](std::uint64_t lo, std::uint64_t hi) {
+            for (std::uint64_t p = lo; p < hi; ++p)
+                if (vget(p) != M) d[p] = 1;
+        });
+        for (const std::uint64_t r : recs) d[dtc_rec_pos(r)] = dtc_rec_dtc(r);
+
         out.value.resize(S);
         for (std::uint64_t p = 0; p < S; ++p)
             out.value[p] = static_cast<Value>(vget(p));

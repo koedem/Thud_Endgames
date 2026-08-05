@@ -81,10 +81,17 @@ the file's share can be reclaimed under pressure.
 
 At k = 6, pass 2 accounts for 6 h 51 min of the 11 h 41 min and stays
 compute-bound — its operation count grew 25x from k = 5 against 26.3x more
-positions. Most of the remainder is disk rather than algorithm: DTC init and
-the final value flush spend ~2 h 55 min writing the 1.23 TB dtc region and the
+positions. Most of the remainder was disk rather than algorithm: DTC init and
+the final value flush spent ~2 h 55 min writing the 1.23 TB dtc region and the
 309 GB value region at ~200 MB/s. At k = 5 both regions still fit in page
 cache and never touched the disk during the solve.
+
+Those times are what the k = 6 run cost when it was made, and the table above
+records it. **A re-solve would not pay them**: the solver now writes the
+compressed format directly, so the dtc region is never built and the value
+region is never copied — 11 GB of output in place of 1.54 TB. The times for
+k ≤ 4 are unchanged (measured: k = 4 still solves in 1 m 52 s on the
+12-core desktop, ~4.5 s of it writing the `.ctb`).
 
 Findings so far:
 
@@ -177,23 +184,26 @@ Thud_Endgames show   <dir> <side> <piece...>
   (Bellman + DTC recurrence + behavioural playout) at k ≤ 2.
   `THUD_FULL=1` adds a full-index k=2 solve and fold cross-check.
 - **`solve <max_k> <dir>`** — solves k = 0..max_k in order (each table feeds
-  the next) and writes `<dir>/thud_1vK_<k>.tb`. `THUD_REUSE=1` adopts a class
+  the next) and writes `<dir>/thud_1vK_<k>.ctb` in the compressed format
+  directly, straight out of the finished solve. `THUD_REUSE=1` adopts a class
   that is already on disk rather than re-solving it, in either format; it is
-  off by default so a plain `solve` always regenerates, which is what the
-  byte-exactness gate depends on. When both formats are present it takes the
-  uncompressed one — see *Compression* for why the solver is the one consumer
-  that prefers it.
+  off by default so a plain `solve` always regenerates. When both formats are
+  present it takes the uncompressed one — see *Compression* for why the solver
+  is the one consumer that prefers it.
 - **`verify <dir> <k> [samples]`** — independent verification of a solved
   table; `samples = 0` sweeps every position, default is 5,000,000 random
   ones. Exit code 0/1. See *Verification* below.
-- **`compress <dir> <k> [level]`** — converts a solved `.tb` to the compressed
-  `.ctb` format described under *Compression* below. One streaming pass on a
-  thread gang; the `.tb` is left alone.
+- **`compress <dir> <k> [level]`** — converts an uncompressed `.tb` to `.ctb`.
+  One streaming pass on a thread gang; the `.tb` is left alone. Nothing
+  produces `.tb` any more, so this is for the tables solved before the
+  compressed format existed.
 - **`compare <dir> <k> [samples]`** — the content-identity gate: every position
   of `.ctb` must decode to exactly what `.tb` holds. `samples = 0` (the
   default) sweeps everything; a sample strides rather than randomizes so the
   scan stays sequential. A full sweep also checks the stored record count
-  against the DTC ≥ 2 positions it finds. Exit code 0/1.
+  against the DTC ≥ 2 positions it finds. Exit code 0/1. Needs both formats
+  present, so it applies to the pre-compression tables that still have a
+  `.tb` — which is exactly the corpus worth keeping one for.
 - **`probe <dir> <max_k>`** — histograms, the forced-but-not-immediate
   captures, and the deepest position of class max_k. Single-threaded, and it
   unranks every caught troll-to-move position, so it is for the small classes
@@ -219,7 +229,7 @@ Environment variables:
 | variable | effect |
 |---|---|
 | `THUD_TIMING=1` | per-phase timing, op counters, and RSS/peak-RSS for the solver |
-| `THUD_THREADS=n` | thread count for `verify`, `deepest`, `compress` and `compare` (default: hardware concurrency) |
+| `THUD_THREADS=n` | thread count for the solver's gang and for `verify`, `deepest`, `compress` and `compare` (default: hardware concurrency) |
 | `THUD_FULL=1` | enables the slow parts of `test` |
 | `THUD_CACHE_BLOCKS=n` | decompressed blocks cached per thread per compressed table (default 64, 64 KB each) |
 | `THUD_REUSE=1` | `solve` adopts classes already on disk instead of re-solving them |
@@ -233,8 +243,8 @@ Environment variables:
 | `index.h/.cpp` | compile-time geometry and binomial tables; `EndgameIndex` — plain combinatorial rank/unrank of (dwarf square, troll set, side to move), no symmetry |
 | `sym_index.h/.cpp` | `SymIndex` — the D4-folded index the solver runs on (~6.3× smaller), including `rank_all` for twin slots and `sym_transform` |
 | `solver.h` | `solve_endgame_retro` — the graph-free retrograde solver described below — plus its packed-storage primitives (`Pack2`, `Bit1`, `ValueView`) |
-| `tablebase.h/.cpp` | binary table format (v4: header, packed 2-bit value codes, `uint8 dtc[]`), the `TableFileWriter` mapped-output writer the solver fills in place, the `TableMap` read-only mapping every consumer probes tables through — v4 or v5, chosen from the header — and the `Tablebase` probe API for arbitrary boards |
-| `ctable.h/.cpp` | the v5 compressed format: block-compressed values, derived DTC with a stored exception list, and the `compress_table` writer |
+| `tablebase.h/.cpp` | the uncompressed v4 format (header, packed 2-bit value codes, `uint8 dtc[]`) — read-only now that solves write v5 — the `TableMap` mapping every consumer probes tables through, v4 or v5 chosen from the header, and the `Tablebase` probe API for arbitrary boards |
+| `ctable.h/.cpp` | the v5 compressed format: block-compressed values, derived DTC with a stored exception list, `write_ctable` (straight from a solve) and `compress_table` (from a v4 file) |
 | `main.cpp` | test suite, CLI commands, and the independent verifier |
 
 ## How the solver works
@@ -276,9 +286,10 @@ The solve then runs in phases:
    converter's best immediate capture on demand, since by now `val` is
    ambiguous (pass 2 spread −4k to capture-less nodes, the up-pass may have
    raised a node above its capture); DTC-1 nodes are globally minimal and are
-   published as final without ever entering a frontier. Every slot is written
-   once and never read back, which is why `dtc[]` need not live in RAM at all:
-   the solver writes it straight into the memory-mapped output file.
+   published as final without ever entering a frontier. Every slot settles
+   once and is never read back, which is why there need be no `dtc[]` at all:
+   each settle appends a record to its thread's buffer, and those records are
+   the pass's whole output (see *Writing it straight from the solve*).
 
 Two mechanisms make this fast and correct:
 
@@ -376,19 +387,50 @@ is byte-identical. `THUD_REUSE=1` is what adopts an existing class rather than
 re-solving it; the uncompressed file still wins when both are present, since it
 needs no decompression pass and its pages are evictable page cache.
 
-The solver still writes v4 — it emits dtc in BFS order, not index order — so
-v4 remains the byte-exact reference the solver is gated on, and the two formats
-coexist in a directory. libzstd is the one dependency this adds beyond the
-standard library.
+### Writing it straight from the solve
+
+The solver emits this format directly: no `.tb` is written and no dtc region
+exists at any point. Both halves of a table come out of the solve as they
+already are — the writer compresses the working 2-bit value array where it
+lies, and the DTC pass hands over its **exception records** rather than an
+array, since it settles each position exactly once and never reads one back.
+At k = 6 that is 309 GB of value copy and 1.23 TB of dtc writing (99.89% of it
+the constant 1) that simply do not happen, along with the read of that region
+back for conversion.
+
+The one thing standing between the two is ordering: the DTC pass settles in
+BFS order and the format wants index order. Records are packed one to a
+`uint64` — position in the high bits, dtc in the low 8 — so putting them in
+index order is a plain sort of those words, parallel over the gang. Positions
+are unique, so the order is total: **re-solving a class writes a byte-identical
+file** regardless of how the threads interleaved, which the test suite checks
+at k = 1.
+
+Dropping the dtc region also drops the check that used to come with it.
+`compress` proved `DTC_INF ⇔ value == M` position by position while converting,
+because it had a stored dtc to read; a direct write has nothing to read, so the
+solver proves the same partition by **counting** — seeds plus settles plus
+M-positions must account for every position, and the three sets provably cannot
+overlap. A mismatch throws rather than writing a table whose DTC cannot be
+reconstructed.
+
+`compress` remains for the tables solved before the format existed, so the two
+formats still coexist in a directory. libzstd is the one dependency this adds
+beyond the standard library.
 
 ## Verification
 
 Tables for k ≤ 3 were originally verified **byte-exact** against an
 independent reference solver (since retired), and each format migration is
 checked content-identical against the previously verified tables through an
-independent decoder — that is what `compare` does for the compressed format,
-and every solver change since is gated on reproducing `~/thud_tb`
-byte-for-byte. The live correctness anchor is the verify trio:
+independent decoder — that is what `compare` does for the compressed format.
+Solver changes were long gated on reproducing `~/thud_tb` byte-for-byte; now
+that solves emit `.ctb` and nothing emits `.tb`, that corpus is a fixed
+reference to `compare` new output against rather than something a solve
+reproduces directly. Little is lost, because a full-sweep `verify` is the
+stronger statement of the two: two runs agreeing says only that they agree,
+and the fixpoint is unique, so a race cannot produce a different-but-correct
+table. The live correctness anchor is the verify trio:
 **Bellman consistency alone cannot certify a table** (draw cycles admit
 consistent phantom fixpoints), but combined with the DTC recurrence and the
 behavioural playout it is grounded in real captures. The test suite runs the
@@ -477,11 +519,6 @@ is going to be, so what remains is about the tables that exist:
   whole table in RAM — but it is not sufficient on its own: scattered probes
   into a compressed table cost a block decompression each, so the lookups
   still have to be sorted.
-- **Have the solver emit the DTC exceptions directly** instead of writing a
-  dtc region that `compress` immediately discards. It already knows every
-  settle, so this deletes the ~2 h 55 min k = 6 spent writing 1.23 TB and the
-  read of it afterwards. It touches the DTC pass, which is why it waited for
-  the format to prove itself.
 - **Compress the frontier bitmap during propagation.** Of the two bitmaps only
   the one being *swept* can be: the other receives scattered mark bits, and a
   compressed block cannot take a random write. That still takes the working set
@@ -495,6 +532,8 @@ is going to be, so what remains is about the tables that exist:
   to make k = 6 comfortable, nowhere near the ~25x k = 7 would need.
 
 Done since: the tables are compressed (see *Compression* and *Results*), every
-class `compare`d against its v4 file, and `deepest` has been run at k = 6 —
-the DTC-61 position is in the findings above. `deepest` at k = 5, whose 43
-positions at DTC 37 nobody has looked at either, is a two-second run away.
+class `compare`d against its v4 file, `deepest` has been run at k = 6 — the
+DTC-61 position is in the findings above — and the solver now writes the
+compressed format directly, so no dtc region is built at all. `deepest` at
+k = 5, whose 43 positions at DTC 37 nobody has looked at either, is a
+two-second run away.

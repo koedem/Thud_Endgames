@@ -598,29 +598,44 @@ static int run_tests() {
             std::ifstream f(p, std::ios::binary);
             return std::string(std::istreambuf_iterator<char>(f), {});
         };
+        // The emitting solve is the production path: it never builds either
+        // dense array, so what it writes has to be checked against the in-RAM
+        // solve that does. Both classes go through it, k=1 because it is the
+        // first with any decided position at all.
         Table w0, w1;
+        auto solve_to_ctb = [&](int k, ValueView prev) {
+            return solve_endgame_retro<SymIndex>(
+                k, prev,
+                [&](const std::uint64_t* words, std::uint64_t,
+                    const std::vector<std::uint64_t>& recs) {
+                    write_ctable(ctable_path(dir, k), k, SymIndex(k).size(), words, recs);
+                });
+        };
+        w0 = solve_to_ctb(0, ValueView{});
+        std::vector<std::uint64_t> prev0; // v5 values reach the solver decompressed
         {
-            TableFileWriter w(table_path(dir, 0) + ".mmap", 0, SymIndex(0).size());
-            w0 = solve_endgame_retro<SymIndex>(0, ValueView{}, w.dtc(), w.values());
-            w.finish();
+            TableMap pm(ctable_path(dir, 0));
+            pm.decompress_values(prev0);
         }
-        {
-            TableMap        pm(table_path(dir, 0) + ".mmap");
-            TableFileWriter w(table_path(dir, 1) + ".mmap", 1, SymIndex(1).size());
-            w1 = solve_endgame_retro<SymIndex>(1, pm.value_view(), w.dtc(), w.values());
-            w.finish();
-        }
+        w1 = solve_to_ctb(1, ValueView(prev0.data(), 0));
         check(w0.value.empty() && w0.dtc.empty() &&
               w1.value.empty() && w1.dtc.empty(),
-              "file-backed solve keeps Table storage external");
-        save_table(s0, table_path(dir, 0));
+              "emitting solve keeps Table storage external");
+        {
+            TableMap c1(ctable_path(dir, 1));
+            bool     same = c1.size() == s1.value.size();
+            for (std::uint64_t p = 0; same && p < c1.size(); ++p)
+                same = c1.value[p] == s1.value[p] && c1.dtc[p] == s1.dtc[p];
+            check(same, "emitted .ctb decodes to the in-RAM solve (k=1)");
+        }
+        // Determinism: the records are sorted, so the file is a function of
+        // the class alone -- not of how the gang happened to interleave.
+        const std::string ref1 = file_bytes(ctable_path(dir, 1));
+        solve_to_ctb(1, ValueView(prev0.data(), 0));
+        check(!ref1.empty() && ref1 == file_bytes(ctable_path(dir, 1)),
+              "re-solving writes a byte-identical .ctb (k=1)");
         save_table(s1, table_path(dir, 1));
-        const std::string ref0 = file_bytes(table_path(dir, 0));
-        check(!ref0.empty() &&
-              ref0 == file_bytes(table_path(dir, 0) + ".mmap") &&
-              file_bytes(table_path(dir, 1)) == file_bytes(table_path(dir, 1) + ".mmap"),
-              "file-backed solve writes byte-identical v4 tables (k=0,1)");
-        Table l1 = load_table(table_path(dir, 1) + ".mmap");
+        Table l1 = load_table(table_path(dir, 1));
         check(l1.value == s1.value && l1.dtc == s1.dtc,
               "v4 pack/unpack round-trips through load_table (k=1)");
     }
@@ -703,14 +718,13 @@ static int run_tests() {
 // Solve classes k = 0..max_k on the folded index and write them to `dir`.
 static int cmd_solve(int max_k, const std::string& dir) {
     std::filesystem::create_directories(dir);
-    // The solver fills the mapped output file in place -- values
-    // as one packed word copy at the end, DTCs write-once during the BFS --
-    // so neither array is ever materialized in anonymous RAM. The previous
-    // class's values are read back through a read-only mapping of its
-    // finished file (demand-paged, evictable), so they stay off the heap too.
-    // THUD_REUSE=1 adopts a class that is already on disk instead of solving
-    // it, in either format. Off by default so a plain `solve` always
-    // regenerates -- which is what the byte-exactness gate depends on.
+    // Each class is compressed straight out of the finished solve: the writer
+    // reads the working value array where it lies and takes the DTC records
+    // the pass emitted, so nothing is copied and no dtc region exists at any
+    // point. The previous class's values are read back through a read-only
+    // mapping of its finished file (demand-paged, evictable), decompressed
+    // once up front. THUD_REUSE=1 adopts a class that is already on disk
+    // instead of solving it; off by default so a plain `solve` regenerates.
     const bool reuse = [] {
         const char* e = std::getenv("THUD_REUSE");
         return e && *e == '1';
@@ -758,15 +772,18 @@ static int cmd_solve(int max_k, const std::string& dir) {
             std::cout << "k=" << k << ": reusing " << have << '\n';
             continue;
         }
-        {
-            TableFileWriter w(table_path(dir, k), k, S);
-            solve_endgame_retro<SymIndex>(
-                k, k == 0 ? ValueView{} : prev_view, w.dtc(), w.values());
-            w.finish();
-        }
-        adopt(table_path(dir, k));
+        CompressStats st;
+        solve_endgame_retro<SymIndex>(
+            k, k == 0 ? ValueView{} : prev_view,
+            [&](const std::uint64_t* words, std::uint64_t,
+                const std::vector<std::uint64_t>& recs) {
+                st = write_ctable(ctable_path(dir, k), k, S, words, recs);
+            });
+        adopt(ctable_path(dir, k));
         std::cout << "k=" << k << ": " << S << " entries, " << ms_since(start)
-                  << " ms -> " << table_path(dir, k) << '\n';
+                  << " ms -> " << ctable_path(dir, k) << " (" << st.out_bytes
+                  << " bytes, " << st.exc_count << " dtc records, "
+                  << st.ms << " ms to write)\n";
     }
     return 0;
 }
