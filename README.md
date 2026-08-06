@@ -61,9 +61,9 @@ Class sizes are after D4 symmetry folding (~6.3× smaller than the raw index):
 | 1 | 8,476 | 3 ms | — | 11 KB | 286 B |
 | 2 | 686,556 | 40 ms | ~7 MB | 0.9 MB | 11 KB |
 | 3 | 36,845,172 | 2.1 s | 0.07 GB | 46 MB | 222 KB |
-| 4 | 1,473,806,880 | 2.0 min | 2.5 GB | 1.85 GB | 9.3 MB |
-| 5 | 46,867,058,784 | 16.7 min | 78 GB | 58.6 GB | 337 MB |
-| 6 | 1,234,165,881,312 | 11 h 41 min | 1,016 GB | 1.54 TB | **11 GB** |
+| 4 | 1,473,806,880 | 1.9 min | 1.1 GB | 1.85 GB | 9.3 MB |
+| 5 | 46,867,058,784 | 15.0 min | 34 GB | 58.6 GB | 337 MB |
+| 6 | 1,234,165,881,312 | **8 h 39 min** | 904 GB | 1.54 TB | **11 GB** |
 
 The compressed column is the v5 format described under *Compression*, each
 one checked position-by-position against its v4 file (`compare`). The ratio
@@ -74,24 +74,27 @@ a twelfth of the v4 file. Only k = 0 grows, its 72-byte header outweighing a
 
 k ≤ 4 was solved on a 12-core desktop with 32 GB of RAM (k = 4 takes 18.7 min
 single-threaded), k = 5 and k = 6 on a 128-thread server with 1.06 TB, where
-k = 4 takes 22 s. Peak RSS counts the resident pages of the memory-mapped
-output file, which are evictable page cache rather than anonymous RAM; the
-real ceiling is 6 bits/position, so k = 6's ~0.93 TB fits 1.06 TB only because
-the file's share can be reclaimed under pressure.
+k = 4 takes 20 s. Peak RSS is now all anonymous: no output file is mapped, so
+the ceiling is exactly the working set of 6 bits per position. It used to
+include the mapped file's resident pages, which is most of why every figure
+above fell — k = 6 from 1,016 GB, k = 5 from 78 GB, k = 4 from 2.5 GB.
 
-At k = 6, pass 2 accounts for 6 h 51 min of the 11 h 41 min and stays
+At k = 6, pass 2 accounts for 6 h 44 min of the 8 h 39 min and stays
 compute-bound — its operation count grew 25x from k = 5 against 26.3x more
-positions. Most of the remainder was disk rather than algorithm: DTC init and
-the final value flush spent ~2 h 55 min writing the 1.23 TB dtc region and the
-309 GB value region at ~200 MB/s. At k = 5 both regions still fit in page
-cache and never touched the disk during the solve.
+positions. What used to be the rest of the story is simply gone: the first
+k = 6 run spent ~2 h 55 min writing the 1.23 TB dtc region and the 309 GB
+value region at ~200 MB/s, and neither is built at all now. The whole DTC pass
+costs 16 min (12 min 40 s init, 3 min 34 s propagation, and **4.8 s to sort
+554 million exception records**), writing the 10.7 GiB `.ctb` — which means
+compressing 309 GB of values at level 19 — takes 14 min 09 s, and reading the
+k = 5 values back costs 2 min 07 s. Against the original 11 h 41 min that is
+**3 hours saved**, on output 140x smaller.
 
-Those times are what the k = 6 run cost when it was made, and the table above
-records it. **A re-solve would not pay them**: the solver now writes the
-compressed format directly, so the dtc region is never built and the value
-region is never copied — 11 GB of output in place of 1.54 TB. The times for
-k ≤ 4 are unchanged (measured: k = 4 still solves in 1 m 52 s on the
-12-core desktop, ~4.5 s of it writing the `.ctb`).
+Peak RSS has moved with it. Pass 2 finishes at 747 GB; the high-water mark of
+904 GB is now set by the **DTC pass**, where `val`, the two published-state
+bitmaps and the two frontiers coexist. The reason it and not pass 2 sets the
+peak is density: `bcast` covers every decided position, while pass 2's
+frontiers hold ~0.6% marks and most of their pages are never faulted in.
 
 Findings so far:
 
@@ -396,7 +399,7 @@ lies, and the DTC pass hands over its **exception records** rather than an
 array, since it settles each position exactly once and never reads one back.
 At k = 6 that is 309 GB of value copy and 1.23 TB of dtc writing (99.89% of it
 the constant 1) that simply do not happen, along with the read of that region
-back for conversion.
+back for conversion — three hours of the run, and 112 GB off its peak RSS.
 
 The one thing standing between the two is ordering: the DTC pass settles in
 BFS order and the format wants index order. Records are packed one to a
@@ -404,7 +407,10 @@ BFS order and the format wants index order. Records are packed one to a
 index order is a plain sort of those words, parallel over the gang. Positions
 are unique, so the order is total: **re-solving a class writes a byte-identical
 file** regardless of how the threads interleaved, which the test suite checks
-at k = 1.
+at k = 1 and the k = 6 re-solve confirmed against the tables the old path had
+produced. The sort is not the bottleneck anyone expects it to be — 554 million
+records at k = 6 order in **4.8 seconds** on 128 threads, against 16 minutes
+for the DTC pass that generated them.
 
 Dropping the dtc region also drops the check that used to come with it.
 `compress` proved `DTC_INF ⇔ value == M` position by position while converting,
@@ -519,21 +525,32 @@ is going to be, so what remains is about the tables that exist:
   whole table in RAM — but it is not sufficient on its own: scattered probes
   into a compressed table cost a block decompression each, so the lookups
   still have to be sorted.
-- **Compress the frontier bitmap during propagation.** Of the two bitmaps only
-  the one being *swept* can be: the other receives scattered mark bits, and a
-  compressed block cannot take a random write. That still takes the working set
-  from 6 bits per position to about 5 — roughly 146 GB off k = 6's peak — for
-  around a minute of zstd-1 across pass 2's 6 h 51 min. Two cautions: free the
-  swept generation's compressed buffer *before* compressing the newly marked
-  one, or the transition holds more than it saves; and the payoff is set by the
-  densest generation rather than the ~0.6% average, so measure the
-  per-generation mark density first. `val` and the `lastv` shadow are four of
-  those six bits and are scattered-access, so 17% is the ceiling here — enough
-  to make k = 6 comfortable, nowhere near the ~25x k = 7 would need.
+- **Compress the swept frontier bitmap.** Of any pass's two frontiers only the
+  one being *swept* can be compressed: the other receives scattered mark bits,
+  and a compressed block cannot take a random write. That takes the working set
+  from 6 bits per position to about 5, roughly 150 GB off k = 6's peak, for
+  around a minute of zstd-1. `val` and the shadow beside it are four of those
+  six bits and are scattered-access, so **17% is the ceiling** — enough to make
+  k = 6 comfortable, nowhere near the ~25x k = 7 would need.
+
+  **Aim it at the DTC pass, not pass 2.** The obvious target is pass 2, since
+  it is 6 h 44 min of the run, but pass 2 tops out at 747 GB and the peak is
+  the DTC pass's 904 GB — so compressing pass 2 alone would buy no headroom at
+  all. In the DTC pass `bcast` is read at arbitrary children and
+  `newly_settled` is written at arbitrary positions, leaving the swept frontier
+  as the one compressible array there too, and the pass is 16 min rather than
+  6 h 44 min, so the zstd cost is smaller still. Two cautions carry over: free
+  the swept generation's compressed buffer *before* compressing the newly
+  marked one, or the transition holds more than it saves; and the payoff is set
+  by the densest generation rather than the average, so measure per-generation
+  mark density first. That measurement is the actual next step, and k = 5 is
+  the right place to take it — same shape, 25x cheaper.
 
 Done since: the tables are compressed (see *Compression* and *Results*), every
 class `compare`d against its v4 file, `deepest` has been run at k = 6 — the
 DTC-61 position is in the findings above — and the solver now writes the
-compressed format directly, so no dtc region is built at all. `deepest` at
-k = 5, whose 43 positions at DTC 37 nobody has looked at either, is a
-two-second run away.
+compressed format directly, so no dtc region is built at all. That last change
+has been re-run end to end: k = 0..6 solved fresh on the server produce files
+**byte-identical** to the ones the old solve-then-convert path made, in 8 h 39
+min instead of 11 h 41 min. `deepest` at k = 5, whose 43 positions at DTC 37
+nobody has looked at either, is a two-second run away.

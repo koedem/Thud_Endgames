@@ -1,0 +1,68 @@
+  [retro k=1] pass1             8 ms | rss      5 MB (peak      5 MB)
+  [retro k=1] up-pass          19 ms | rss      6 MB (peak      6 MB)
+  [retro k=1] up ops: pops=187 rescan=0 succ_rank=0 max_upd=0 mark=0 raised=0 gens=1
+  [retro k=1] pass2            21 ms | rss      6 MB (peak      6 MB)
+  [retro k=1] pass2 ops: pops=3911 recompute=3388 succ_rank=119791 min_upd=0 mark=19269 gens=2 threads=128
+  [retro k=1] dtc-init         18 ms | rss      6 MB (peak      6 MB)
+  [retro k=1] dtc-prop          0 ms | rss      6 MB (peak      6 MB)
+  [retro k=1] dtc ops: settles=0 rescans=0 layers=1
+  [retro k=1] dtc-sort          0 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] pass1            10 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] up-pass          19 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] up ops: pops=29695 rescan=0 succ_rank=0 max_upd=0 mark=0 raised=0 gens=1
+  [retro k=2] pass2            52 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] pass2 ops: pops=383059 recompute=303064 succ_rank=10439477 min_upd=0 mark=2803687 gens=2 threads=128
+  [retro k=2] dtc-init         18 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] dtc-prop          0 ms | rss      6 MB (peak      6 MB)
+  [retro k=2] dtc ops: settles=0 rescans=0 layers=1
+  [retro k=2] dtc-sort          0 ms | rss      6 MB (peak      6 MB)
+  [retro k=3] pass1            51 ms | rss     24 MB (peak     24 MB)
+  [retro k=3] up-pass          35 ms | rss     24 MB (peak     24 MB)
+  [retro k=3] up ops: pops=2343343 rescan=0 succ_rank=0 max_upd=0 mark=0 raised=0 gens=1
+  [retro k=3] pass2           329 ms | rss     29 MB (peak     29 MB)
+  [retro k=3] pass2 ops: pops=22032349 recompute=15949422 succ_rank=537888979 min_upd=2518 mark=201606743 gens=4 threads=128
+  [retro k=3] dtc-init         29 ms | rss     33 MB (peak     33 MB)
+  [retro k=3] dtc-prop         10 ms | rss     33 MB (peak     33 MB)
+  [retro k=3] dtc ops: settles=149 rescans=72 layers=3
+  [retro k=3] dtc-sort          0 ms | rss     24 MB (peak     24 MB)
+  [retro k=4] pass1          2046 ms | rss    895 MB (peak    895 MB)
+  [retro k=4] up-pass        1115 ms | rss    895 MB (peak   1006 MB)
+  [retro k=4] up ops: pops=122524205 rescan=1 succ_rank=13 max_upd=0 mark=13 raised=1 gens=2
+  [retro k=4] pass2         14644 ms | rss   1071 MB (peak   1071 MB)
+  [retro k=4] pass2 ops: pops=919981465 recompute=613344949 succ_rank=20282932767 min_upd=809691 mark=9594927545 gens=22 threads=128
+  [retro k=4] dtc-init        579 ms | rss   1247 MB (peak   1247 MB)
+  [retro k=4] dtc-prop        143 ms | rss   1247 MB (peak   1247 MB)
+  [retro k=4] dtc ops: settles=43277 rescans=18676 layers=21
+  [retro k=4] dtc-sort          0 ms | rss    896 MB (peak   1191 MB)
+  [retro k=5] pass1         76845 ms | rss  22926 MB (peak  22926 MB)
+  [retro k=5] up-pass       59002 ms | rss  22926 MB (peak  28438 MB)
+  [retro k=5] up ops: pops=4775047404 rescan=163 succ_rank=3245 max_upd=0 mark=3245 raised=163 gens=2
+  [retro k=5] pass2        702632 ms | rss  28513 MB (peak  28513 MB)
+  [retro k=5] pass2 ops: pops=30221774443 recompute=18692401101 succ_rank=606394159972 min_upd=132350705 mark=340428916533 gens=38 threads=128
+  [retro k=5] dtc-init      22912 ms | rss  34116 MB (peak  34116 MB)
+  [retro k=5] dtc-prop       4733 ms | rss  34147 MB (peak  34147 MB)
+  [retro k=5] dtc ops: settles=5974851 rescans=2777817 layers=37
+  [retro k=5] dtc-sort         47 ms | rss  23008 MB (peak  34074 MB)
+  [retro k=6] pass1        2296650 ms | rss 600252 MB (peak 600252 MB)
+  [retro k=6] up-pass      2557604 ms | rss 600252 MB (peak 747246 MB)
+  [retro k=6] up ops: pops=147950177968 rescan=13193 succ_rank=352684 max_upd=0 mark=356176 raised=13193 gens=2
+  [retro k=6] pass2        24224185 ms | rss 747376 MB (peak 747376 MB)
+  [retro k=6] pass2 ops: pops=818342379569 recompute=473347292246 succ_rank=15061849495203 min_upd=14564311558 mark=9607824007698 gens=62 threads=128
+  [retro k=6] dtc-init     759822 ms | rss 898454 MB (peak 898454 MB)
+  [retro k=6] dtc-prop     214305 ms | rss 902577 MB (peak 903686 MB)
+  [retro k=6] dtc ops: settles=554577112 rescans=300255303 layers=61
+  [retro k=6] dtc-sort       4788 ms | rss 608329 MB (peak 903686 MB)
+  decompressed 16 bytes of k=0 values in 0 ms
+k=0: 52 entries, 10 ms -> /Thud_TB/new_tables/thud_1vK_0.ctb (120 bytes, 0 dtc records, 9 ms to write)
+  decompressed 2120 bytes of k=1 values in 0 ms
+k=1: 8476 entries, 79 ms -> /Thud_TB/new_tables/thud_1vK_1.ctb (286 bytes, 0 dtc records, 10 ms to write)
+  decompressed 171640 bytes of k=2 values in 0 ms
+k=2: 686556 entries, 135 ms -> /Thud_TB/new_tables/thud_1vK_2.ctb (11408 bytes, 0 dtc records, 33 ms to write)
+  decompressed 9211296 bytes of k=3 values in 12 ms
+k=3: 36845172 entries, 523 ms -> /Thud_TB/new_tables/thud_1vK_3.ctb (221487 bytes, 149 dtc records, 33 ms to write)
+  decompressed 368451720 bytes of k=4 values in 149 ms
+k=4: 1473806880 entries, 19645 ms -> /Thud_TB/new_tables/thud_1vK_4.ctb (9700217 bytes, 43277 dtc records, 789 ms to write)
+  decompressed 11716764696 bytes of k=5 values in 3689 ms
+k=5: 46867058784 entries, 902692 ms -> /Thud_TB/new_tables/thud_1vK_5.ctb (352644881 bytes, 5974851 dtc records, 29253 ms to write)
+  decompressed 308541470328 bytes of k=6 values in 126980 ms
+k=6: 1234165881312 entries, 31122400 ms -> /Thud_TB/new_tables/thud_1vK_6.ctb (11451549374 bytes, 554577112 dtc records, 848505 ms to write)
