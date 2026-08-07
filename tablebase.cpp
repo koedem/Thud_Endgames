@@ -204,6 +204,7 @@ TableMap::TableMap(const std::string& path) {
         ::close(fd); // the mapping keeps the file alive
         if (m == MAP_FAILED) throw std::runtime_error("cannot mmap: " + path);
         map_   = static_cast<char*>(m);
+        vflat_ = true; // v4 stores the packed region flat; probes read it in place
         words_ = reinterpret_cast<const std::uint64_t*>(map_ + sizeof(Header));
         dtcb_  = reinterpret_cast<const Dtc*>(map_ + sizeof(Header) +
                                               words_n_ * sizeof(std::uint64_t));
@@ -251,6 +252,7 @@ TableMap::TableMap(const std::string& path) {
 
 TableMap::~TableMap() {
     if (map_) ::munmap(map_, bytes_);
+    if (vmat_) ::munmap(vmat_, vmat_bytes_);
 }
 
 const std::uint64_t* TableMap::packed_values() const {
@@ -268,8 +270,45 @@ ValueView TableMap::value_view() const {
 
 void TableMap::decompress_values(std::vector<std::uint64_t>& out, unsigned threads) const {
     out.resize(words_n_);
-    if (!compressed_) {
-        std::memcpy(out.data(), words_, words_n_ * sizeof(std::uint64_t));
+    decompress_into(out.data(), threads);
+}
+
+void TableMap::materialize_values(unsigned threads) {
+    if (vflat_) return; // v4, or already materialized
+
+    const std::uint64_t bytes = words_n_ * sizeof(std::uint64_t);
+    // Anonymous rather than a vector: the vector would zero the whole region
+    // before the decompression overwrote it, and at k=6 that is a wasted
+    // 287 GiB pass. MAP_NORESERVE because every byte is written immediately
+    // anyway, so the commit accounting buys nothing.
+    void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED)
+        throw std::runtime_error("cannot allocate " + std::to_string(bytes) +
+                                 " bytes for the decompressed value region");
+#ifdef MADV_HUGEPAGE
+    ::madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+    try {
+        decompress_into(static_cast<std::uint64_t*>(p), threads);
+    } catch (...) {
+        ::munmap(p, bytes);
+        throw;
+    }
+
+    vmat_       = static_cast<std::uint64_t*>(p);
+    vmat_bytes_ = bytes;
+    words_      = vmat_;
+    vflat_      = true;
+    // block() is unreachable now, so the per-thread LRU sets are dead weight:
+    // 64 ways x 64 KB per thread is 512 MB across 128 threads.
+    slots_.clear();
+    slots_.shrink_to_fit();
+}
+
+void TableMap::decompress_into(std::uint64_t* out, unsigned threads) const {
+    if (vflat_ || !compressed_) {
+        std::memcpy(out, words_, words_n_ * sizeof(std::uint64_t));
         return;
     }
 
@@ -299,7 +338,7 @@ void TableMap::decompress_values(std::vector<std::uint64_t>& out, unsigned threa
                                        sizeof(std::uint64_t);
             const std::uint64_t len = dir_[b + 1] - dir_[b];
             const char*         src = map_ + dir_[b];
-            std::uint64_t*      dst = out.data() + w0;
+            std::uint64_t*      dst = out + w0;
             if (len == rawn) {
                 std::memcpy(dst, src, rawn);
             } else if (const std::size_t got = ZSTD_decompressDCtx(d, dst, rawn, src, len);
@@ -383,12 +422,10 @@ const std::uint64_t* TableMap::block(std::uint64_t b) const {
 }
 
 int TableMap::value_at(std::uint64_t i) const {
-    const std::uint64_t* w = words_;
-    std::uint64_t        j = i;
-    if (compressed_) {
-        w = block(i >> CT_BLOCK_SHIFT);
-        j = i & (CT_BLOCK_POS - 1);
-    }
+    if (vflat_) // v4, or a v5 table whose values have been materialized
+        return m_ + VAL_DEC[(words_[i >> 5] >> ((i & 31) << 1)) & 3u];
+    const std::uint64_t* w = block(i >> CT_BLOCK_SHIFT);
+    const std::uint64_t  j = i & (CT_BLOCK_POS - 1);
     return m_ + VAL_DEC[(w[j >> 5] >> ((j & 31) << 1)) & 3u];
 }
 

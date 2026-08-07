@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -788,6 +790,142 @@ static int cmd_solve(int max_k, const std::string& dir) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Full-sweep verify checkpointing.
+//
+// A k=6 sweep is a multi-day run, so its progress is written out periodically
+// and picked up again on the next start. Nothing about that makes the verify
+// faster; it makes a reboot on day six cost minutes instead of six days.
+//
+// Progress is a WATERMARK over chunks, not the hand-out cursor: chunks are
+// taken from an atomic and retire out of order, so the only thing safe to skip
+// on resume is the longest completed prefix. At most one chunk per thread is
+// ever in flight, so the out-of-order set holds at most `threads` entries.
+//
+// A checkpoint is only adopted if its stamp matches -- the table file (size and
+// mtime) AND the verifier binary itself. The binary is in there deliberately:
+// the verifier is the artifact being trusted, so a rebuilt one has to re-earn
+// its result rather than inherit a prefix that some earlier code signed off on.
+struct VerifyCkpt {
+    std::uint64_t chunks     = 0; // completed prefix, in chunks of BLOCK
+    std::uint64_t bell       = 0, drec = 0, sim = 0, twin = 0;
+    std::uint64_t first_bell = ~0ULL, first_drec = ~0ULL,
+                  first_sim  = ~0ULL, first_twin = ~0ULL;
+    bool          scans_done = false; // the full-scan invariants already ran
+    bool          range_ok = true, below_ok = true, fin_ok = true;
+};
+
+static std::string verify_ckpt_path(const std::string& dir, int k) {
+    if (const char* e = std::getenv("THUD_VERIFY_CKPT")) return e;
+    return dir + "/verify_k" + std::to_string(k) + ".ckpt";
+}
+
+// size:mtime of a file, or "?" if it cannot be stated.
+static std::string file_stamp(const std::string& path) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (ec) return "?";
+    const auto tm = std::filesystem::last_write_time(path, ec);
+    if (ec) return "?";
+    return std::to_string(sz) + ":" +
+           std::to_string(tm.time_since_epoch().count());
+}
+
+static std::string verify_stamp(const std::string& table_path, int k,
+                                std::uint64_t S, std::uint64_t block) {
+    std::error_code ec;
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return "k" + std::to_string(k) + " S" + std::to_string(S) +
+           " B" + std::to_string(block) + " t" + file_stamp(table_path) +
+           " v" + (ec ? std::string("?") : file_stamp(self.string()));
+}
+
+// Rewrites the checkpoint atomically: a torn file read back as a valid prefix
+// would be the one way this could turn a crash into a wrong answer.
+static void verify_ckpt_save(const std::string& path, const std::string& stamp,
+                             const VerifyCkpt& c) {
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return; // a checkpoint we cannot write is not worth aborting for
+        f << "version 1\n" << "stamp " << stamp << "\n"
+          << "chunks " << c.chunks << "\n"
+          << "scans " << int(c.scans_done) << " " << int(c.range_ok) << " "
+          << int(c.below_ok) << " " << int(c.fin_ok) << "\n"
+          << "bell " << c.bell << " " << c.first_bell << "\n"
+          << "drec " << c.drec << " " << c.first_drec << "\n"
+          << "sim "  << c.sim  << " " << c.first_sim  << "\n"
+          << "twin " << c.twin << " " << c.first_twin << "\n";
+        if (!f) return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+}
+
+// Reads a checkpoint back, returning false unless it is complete and its stamp
+// matches -- in which case the sweep simply starts from zero.
+static bool verify_ckpt_load(const std::string& path, const std::string& stamp,
+                             VerifyCkpt& c) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::string line, key;
+    bool ok_stamp = false, ok_chunks = false;
+    while (std::getline(f, line)) {
+        std::istringstream in(line);
+        in >> key;
+        if (key == "version") { int v = 0; in >> v; if (v != 1) return false; }
+        else if (key == "stamp") {
+            std::string rest;
+            std::getline(in, rest);
+            if (!rest.empty() && rest.front() == ' ') rest.erase(0, 1);
+            if (rest != stamp) return false;
+            ok_stamp = true;
+        }
+        else if (key == "chunks") { in >> c.chunks; ok_chunks = true; }
+        else if (key == "scans") {
+            int s = 0, r = 0, b = 0, fi = 0;
+            in >> s >> r >> b >> fi;
+            c.scans_done = s; c.range_ok = r; c.below_ok = b; c.fin_ok = fi;
+        }
+        else if (key == "bell") in >> c.bell >> c.first_bell;
+        else if (key == "drec") in >> c.drec >> c.first_drec;
+        else if (key == "sim")  in >> c.sim  >> c.first_sim;
+        else if (key == "twin") in >> c.twin >> c.first_twin;
+        if (!in && key != "stamp") return false;
+    }
+    return ok_stamp && ok_chunks;
+}
+
+// "3 d 4 h" / "2 h 11 min" / "48 s" -- a duration a multi-day ETA can be read
+// off at a glance.
+static std::string human_secs(double s) {
+    if (!(s >= 0) || s > 1e12) return "?";
+    const long t = static_cast<long>(s);
+    if (t >= 86400) return std::to_string(t / 86400) + " d " +
+                           std::to_string((t % 86400) / 3600) + " h";
+    if (t >= 3600)  return std::to_string(t / 3600) + " h " +
+                           std::to_string((t % 3600) / 60) + " min";
+    if (t >= 60)    return std::to_string(t / 60) + " min " +
+                           std::to_string(t % 60) + " s";
+    return std::to_string(t) + " s";
+}
+
+// One mismatch class: a count and the lowest position that showed it.
+struct Mismatch {
+    std::atomic<std::uint64_t> n{0};
+    std::atomic<std::uint64_t> first{~0ULL};
+    void hit(std::uint64_t p) {
+        n.fetch_add(1, std::memory_order_relaxed);
+        std::uint64_t cur = first.load(std::memory_order_relaxed);
+        while (p < cur &&
+               !first.compare_exchange_weak(cur, p, std::memory_order_relaxed)) {}
+    }
+    void seed(std::uint64_t count, std::uint64_t at) {
+        n.store(count, std::memory_order_relaxed);
+        first.store(at, std::memory_order_relaxed);
+    }
+};
+
 // Independent verification of solved tables on disk. This is the trust anchor
 // for k >= 4, where no reference solve fits in memory: full-scan structural
 // invariants, (sampled or full) Bellman and DTC recurrences, behavioural DTC
@@ -799,14 +937,49 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     if (k < 1) { std::cerr << "verify: need k >= 1\n"; return 2; }
     // Mapped, not loaded: nothing is decoded into RAM, so tables far larger
     // than memory verify fine (the working set is evictable page cache).
-    const TableMap prev(open_table_path(dir, k - 1));
-    const TableMap tab(open_table_path(dir, k));
+    const std::string tab_path = open_table_path(dir, k);
+    TableMap prev(open_table_path(dir, k - 1));
+    TableMap tab(tab_path);
     SymIndex idx(k), prev_idx(k - 1);
     const std::uint64_t S = idx.size();
     const int M = 1 - 4 * k;
     if (tab.k() != k || prev.k() != k - 1)
         throw std::runtime_error("table k does not match its file name");
-    std::cout << "verifying " << open_table_path(dir, k) << " (" << S << " positions)\n";
+    std::cout << "verifying " << tab_path << " (" << S << " positions)\n";
+
+    // The per-position checks probe successors that scatter across the whole
+    // index, which is the one access pattern block probing is worst at -- a
+    // 64 KB decompression per cold probe. Where the decompressed values fit in
+    // RAM, paying for them once up front turns every one of those into an
+    // array read. It costs 2 bits per position of BOTH classes, so it is
+    // opt-in: 287 GiB at k=6, 10.9 at k=5, 0.37 at k=4.
+    unsigned nt = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* e = std::getenv("THUD_THREADS"))
+        if (const long v = std::strtol(e, nullptr, 10); v > 0)
+            nt = std::clamp(unsigned(v), 1u, 1024u);
+    if (const char* e = std::getenv("THUD_MATERIALIZE");
+        e && std::strtol(e, nullptr, 10) > 0) {
+        const auto t = sclock::now();
+        const std::uint64_t bytes = S / 4 + prev.size() / 4; // 2 bits per position
+        std::cout << "  materializing both value regions ("
+                  << std::llround(double(bytes) / (1024.0 * 1024 * 102.4)) / 10.0
+                  << " GiB) ...\n" << std::flush;
+        tab.materialize_values(nt);
+        prev.materialize_values(nt); // only prev.value is ever read, never prev.dtc
+        std::cout << "  materialized in " << ms_since(t) << " ms\n";
+    }
+
+    const std::string ck_path  = verify_ckpt_path(dir, k);
+    constexpr std::uint64_t BLOCK = 1 << 18;
+    const std::string ck_stamp = verify_stamp(tab_path, k, S, BLOCK);
+    VerifyCkpt ck;
+    const bool resumed = (samples == 0) && verify_ckpt_load(ck_path, ck_stamp, ck) &&
+                         ck.chunks > 0;
+    if (resumed)
+        std::cout << "  resuming from " << ck_path << ": " << ck.chunks * BLOCK
+                  << " / " << S << " positions already swept\n";
+    else
+        ck = VerifyCkpt{};
 
     int bad = 0;
     auto require = [&](bool ok, const std::string& what) {
@@ -814,27 +987,71 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
         if (!ok) ++bad;
     };
 
-    // Full-scan structural invariants (no unranking, cheap).
-    bool range_ok = true, below_ok = true, fin_ok = true;
-    for (std::uint64_t p = 0; p < S; ++p) {
-        const int v = tab.value[p];
-        if (v < -4 * k || v > 1) range_ok = false;
-        if (v < M && v != -4 * k) below_ok = false; // no partial credit below M
-        if ((tab.dtc[p] != DTC_INF) != (v != M)) fin_ok = false;
-    }
-    require(range_ok, "values in [-4k, +1]");
-    require(below_ok, "every value below M is exactly -4k");
-    require(fin_ok, "DTC finite iff value != M");
-    histogram(tab, S, "k=" + std::to_string(k));
-    {
-        std::map<int, std::uint64_t> h;
+    // Full-scan pass: the structural invariants and both histograms, fused
+    // into one parallel sweep. As three separate single-threaded loops this
+    // measured 17.0 s at k=4, and k=6 is 837x the positions -- ~4 hours before
+    // the per-position sweep even starts, with every other thread idle. Both
+    // value and dtc are uint8-wide, so the histograms are flat arrays rather
+    // than a map lookup per position. A resumed run inherits the verdict.
+    if (!ck.scans_done) {
+        struct Scan {
+            bool range_ok = true, below_ok = true, fin_ok = true;
+            std::array<std::uint64_t, 256> vh{}; // by value + 128
+            std::array<std::uint64_t, 256> dh{}; // by raw dtc; [DTC_INF] is the draws
+        };
+        std::vector<Scan>          sc(nt);
+        std::atomic<std::uint64_t> at{0};
+        constexpr std::uint64_t    SBLOCK = 1 << 22;
+        const auto ts = sclock::now();
+        auto scan = [&](unsigned tid) {
+            Scan& s = sc[tid];
+            for (;;) {
+                const std::uint64_t lo = at.fetch_add(SBLOCK, std::memory_order_relaxed);
+                if (lo >= S) break;
+                const std::uint64_t hi = std::min(S, lo + SBLOCK);
+                for (std::uint64_t p = lo; p < hi; ++p) {
+                    const int v = tab.value[p];
+                    const Dtc d = tab.dtc[p];
+                    if (v < -4 * k || v > 1) s.range_ok = false;
+                    if (v < M && v != -4 * k) s.below_ok = false; // no partial credit below M
+                    if ((d != DTC_INF) != (v != M)) s.fin_ok = false;
+                    ++s.vh[unsigned(v + 128) & 255u];
+                    ++s.dh[d];
+                }
+            }
+        };
+        {
+            std::vector<std::jthread> pool;
+            pool.reserve(nt - 1);
+            for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(scan, tid);
+            scan(0);
+        }
+        std::array<std::uint64_t, 256> vh{}, dh{};
+        for (const Scan& s : sc) {
+            ck.range_ok = ck.range_ok && s.range_ok;
+            ck.below_ok = ck.below_ok && s.below_ok;
+            ck.fin_ok   = ck.fin_ok && s.fin_ok;
+            for (int i = 0; i < 256; ++i) { vh[i] += s.vh[i]; dh[i] += s.dh[i]; }
+        }
+        ck.scans_done = true;
+        // Banked before the sweep starts: the first sweep checkpoint is a
+        // minute away, and at k=6 this pass is not a minute's work.
+        if (samples == 0) verify_ckpt_save(ck_path, ck_stamp, ck);
+
+        std::cout << "  full scan in " << ms_since(ts) << " ms (" << nt
+                  << " threads)\n  k=" << k << " value histogram:";
+        for (int i = 0; i < 256; ++i)
+            if (vh[i]) std::cout << "  " << i - 128 << ":" << vh[i];
+        std::cout << "\n  DTC (finite) histogram:";
         int mx = 0;
-        for (std::uint64_t p = 0; p < S; ++p)
-            if (const Dtc d = tab.dtc[p]; d != DTC_INF) { ++h[d]; mx = std::max(mx, int(d)); }
-        std::cout << "  DTC (finite) histogram:";
-        for (auto [d, cnt] : h) std::cout << " " << d << ":" << cnt;
+        for (int d = 0; d < DTC_INF; ++d)
+            if (dh[d]) { std::cout << " " << d << ":" << dh[d]; mx = d; }
         std::cout << "\n  max DTC = " << mx << '\n';
     }
+    const std::string scanned = resumed ? " (from checkpoint)" : "";
+    require(ck.range_ok, "values in [-4k, +1]" + scanned);
+    require(ck.below_ok, "every value below M is exactly -4k" + scanned);
+    require(ck.fin_ok, "DTC finite iff value != M" + scanned);
 
     // Corner-enclosure witnesses: dwarf on a square with exactly four
     // neighbours, all four occupied by trolls, troll to move. The trolls have
@@ -877,51 +1094,84 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     // its own RNG stream. THUD_THREADS overrides the thread count.
     const bool          full = (samples == 0);
     const std::uint64_t n    = full ? S : samples;
-    unsigned nt = std::max(1u, std::thread::hardware_concurrency());
-    if (const char* e = std::getenv("THUD_THREADS"))
-        if (const long v = std::strtol(e, nullptr, 10); v > 0)
-            nt = std::clamp(unsigned(v), 1u, 1024u);
 
-    struct Tally {
-        std::uint64_t bell = 0, drec = 0, sim = 0, twin = 0;
-        std::uint64_t first_bell = ~0ULL, first_drec = ~0ULL,
-                      first_sim  = ~0ULL, first_twin = ~0ULL;
-    };
-    std::vector<Tally>         tally(nt);
-    std::atomic<std::uint64_t> cursor{0}, checked{0};
-    constexpr std::uint64_t    BLOCK = 1 << 18;
+    Mismatch bell_m, drec_m, sim_m, twin_m;
+    bell_m.seed(ck.bell, ck.first_bell);
+    drec_m.seed(ck.drec, ck.first_drec);
+    sim_m.seed(ck.sim, ck.first_sim);
+    twin_m.seed(ck.twin, ck.first_twin);
+
+    const std::uint64_t nchunks = (n + BLOCK - 1) / BLOCK;
+    // Only a full sweep is resumable: in sampled mode a chunk index says
+    // nothing about which positions were looked at.
+    // A completed sweep deletes its checkpoint, so a prefix that covers the
+    // whole class is a corrupt one; redo the work rather than pass on it.
+    const std::uint64_t start_chunk =
+        (full && ck.chunks < nchunks) ? ck.chunks : 0;
+    std::atomic<std::uint64_t> cursor{start_chunk};
+
+    // Retirement bookkeeping: `wm` is the completed prefix, `retired` the
+    // chunks finished ahead of it. Both live under one mutex, taken once per
+    // 262,144 positions, so the contention is nil.
+    std::mutex              ck_mu;
+    std::set<std::uint64_t> retired;
+    std::uint64_t           wm = start_chunk;
+    constexpr long          REPORT_MS = 60'000;
+    long                    next_report = 10'000; // then every REPORT_MS
     const auto t0 = sclock::now();
 
+    auto report = [&](long elapsed_ms) { // call with ck_mu held
+        const std::uint64_t done = std::min(n, wm * BLOCK);
+        const std::uint64_t fresh = done - std::min(done, start_chunk * BLOCK);
+        const double rate = fresh * 1000.0 / std::max(1L, elapsed_ms);
+        std::cout << "  ... " << done << " / " << n << " checked ("
+                  << std::llround(100.0 * double(done) / double(n)) << "%), "
+                  << std::llround(rate) << " pos/s on " << nt << " threads, ETA "
+                  << (rate > 0 ? human_secs(double(n - done) / rate) : "?") << '\n'
+                  << std::flush;
+        if (!full) return;
+        ck.chunks = wm;
+        ck.bell = bell_m.n.load(); ck.first_bell = bell_m.first.load();
+        ck.drec = drec_m.n.load(); ck.first_drec = drec_m.first.load();
+        ck.sim  = sim_m.n.load();  ck.first_sim  = sim_m.first.load();
+        ck.twin = twin_m.n.load(); ck.first_twin = twin_m.first.load();
+        verify_ckpt_save(ck_path, ck_stamp, ck);
+    };
+
     auto worker = [&](unsigned tid) {
-        Tally& tl = tally[tid];
         std::mt19937_64 rng((0xBE11 + k) * 0x9E3779B97F4A7C15ULL + tid);
         std::uniform_int_distribution<std::uint64_t> pick(0, S - 1);
         for (;;) {
-            const std::uint64_t lo = cursor.fetch_add(BLOCK, std::memory_order_relaxed);
-            if (lo >= n) break;
-            const std::uint64_t hi = std::min(n, lo + BLOCK);
+            const std::uint64_t c = cursor.fetch_add(1, std::memory_order_relaxed);
+            if (c >= nchunks) break;
+            const std::uint64_t lo = c * BLOCK, hi = std::min(n, lo + BLOCK);
             for (std::uint64_t i = lo; i < hi; ++i) {
                 const std::uint64_t p = full ? i : pick(rng);
                 if (bellman(idx, prev_idx, prev, tab, k, p) != tab.value[p])
-                    if (tl.bell++ == 0) tl.first_bell = p;
+                    bell_m.hit(p);
                 if (dtc_recompute(idx, prev_idx, prev, tab, k, p) != tab.dtc[p])
-                    if (tl.drec++ == 0) tl.first_drec = p;
+                    drec_m.hit(p);
                 if (!dtc_simulate(idx, prev_idx, prev, tab, k, p))
-                    if (tl.sim++ == 0) tl.first_sim = p;
+                    sim_m.hit(p);
                 const auto pos = idx.unrank(p);
                 for (int t = 0; t < 8; ++t) {
                     const std::uint64_t q = idx.rank(sym_transform(pos.first, t), pos.second);
                     if (tab.value[q] != tab.value[p] || tab.dtc[q] != tab.dtc[p]) {
-                        if (tl.twin++ == 0) tl.first_twin = p;
+                        twin_m.hit(p);
                         break;
                     }
                 }
             }
-            const std::uint64_t d =
-                checked.fetch_add(hi - lo, std::memory_order_relaxed) + (hi - lo);
-            if (tid == 0)
-                std::cout << "  ... " << d << " / " << n << " checked, "
-                          << ms_since(t0) << " ms (" << nt << " threads)\n";
+            const std::lock_guard lk(ck_mu);
+            retired.insert(c);
+            while (!retired.empty() && *retired.begin() == wm) {
+                retired.erase(retired.begin());
+                ++wm;
+            }
+            if (const long el = ms_since(t0); el >= next_report) {
+                next_report = el + REPORT_MS;
+                report(el);
+            }
         }
     };
     {
@@ -931,23 +1181,30 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
         worker(0);
     }
 
-    std::uint64_t bell_bad = 0, drec_bad = 0, sim_bad = 0, twin_bad = 0;
-    std::uint64_t bell_at = ~0ULL, drec_at = ~0ULL, sim_at = ~0ULL, twin_at = ~0ULL;
-    for (const Tally& tl : tally) {
-        bell_bad += tl.bell;  bell_at = std::min(bell_at, tl.first_bell);
-        drec_bad += tl.drec;  drec_at = std::min(drec_at, tl.first_drec);
-        sim_bad  += tl.sim;   sim_at  = std::min(sim_at,  tl.first_sim);
-        twin_bad += tl.twin;  twin_at = std::min(twin_at, tl.first_twin);
-    }
+    const std::uint64_t bell_bad = bell_m.n.load(), bell_at = bell_m.first.load();
+    const std::uint64_t drec_bad = drec_m.n.load(), drec_at = drec_m.first.load();
+    const std::uint64_t sim_bad  = sim_m.n.load(),  sim_at  = sim_m.first.load();
+    const std::uint64_t twin_bad = twin_m.n.load(), twin_at = twin_m.first.load();
     if (bell_bad) std::cout << "  Bellman mismatch e.g. at code "  << bell_at << '\n';
     if (drec_bad) std::cout << "  DTC mismatch e.g. at code "      << drec_at << '\n';
     if (sim_bad)  std::cout << "  playout failure e.g. at code "   << sim_at  << '\n';
     if (twin_bad) std::cout << "  twin mismatch e.g. at code "     << twin_at << '\n';
-    const std::string scope = full ? "full sweep" : std::to_string(n) + " samples";
+    // Say so when the sweep spanned more than this process: the result covers
+    // every position, but not every position was looked at just now.
+    const std::string scope = full ? (start_chunk ? "full sweep, resumed"
+                                                  : "full sweep")
+                                   : std::to_string(n) + " samples";
     require(bell_bad == 0, "Bellman fixed point (" + scope + ")");
     require(drec_bad == 0, "DTC recurrence (" + scope + ")");
     require(sim_bad == 0, "DTC playout lands a capture at exactly DTC plies (" + scope + ")");
     require(twin_bad == 0, "all 8 transforms share value+DTC (" + scope + ")");
+
+    // The sweep ran to the end, so the checkpoint has nothing left to offer --
+    // and leaving it behind would let a later run inherit a finished prefix.
+    if (full) {
+        std::error_code ec;
+        std::filesystem::remove(ck_path, ec);
+    }
 
     std::cout << (bad == 0 ? "VERIFY PASSED\n" : "VERIFY FAILED\n");
     return bad == 0 ? 0 : 1;

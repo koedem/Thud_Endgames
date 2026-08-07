@@ -33,7 +33,8 @@ struct DtcException {
 // Read-only mapping of a finished table file, v4 or v5 — the format is taken
 // from the header, and every consumer probes both the same way.
 //
-// Neither format is decoded into RAM. For v4, `value[i]` unpacks the 2-bit
+// Neither format is decoded into RAM by default (materialize_values() is the
+// opt-in exception, for scattered probing). For v4, `value[i]` unpacks the 2-bit
 // region and `dtc[i]` reads the uint8 region in place, so the resident
 // footprint is demand-paged, evictable page cache. For v5, `value[i]`
 // decompresses the containing block into a per-thread cache (one block, kept
@@ -93,6 +94,29 @@ public:
     // only; a compressed table is fed to a solve through decompress_values().
     ValueView value_view() const;
 
+    // Decompresses the value region once into anonymous RAM and probes it
+    // there afterwards, so `value[i]` becomes a single array read and no block
+    // is ever decompressed again. `dtc[i]` is unaffected: it keeps deriving
+    // DTC_INF from the value and binary-searching the mapped exception
+    // records, which were never compressed to begin with.
+    //
+    // This is what makes a full-sweep verify of a large class possible. The
+    // verifier's successor probes scatter across the whole index by nature --
+    // that is the point of a Bellman recomputation -- and under block probing
+    // each one costs a whole 64 KB decompression (10.5 us measured cold),
+    // which is what held the k=6 sweep to 22,292 positions/s against a
+    // compute-bound rate three orders of magnitude higher. Materialized, a
+    // successor probe costs about what computing its index does.
+    //
+    // The cost is 2 bits per position of anonymous memory -- 287 GiB at k=6,
+    // 10.9 at k=5 -- so it is for machines that have it, not a default. The
+    // region is backed by MADV_HUGEPAGE: at k=6 it spans 75 million 4 KiB
+    // pages, and random probing into that many is a TLB problem before it is a
+    // bandwidth one. No-op for a v4 table, which is already flat, and
+    // idempotent. Not thread-safe against concurrent probes -- call it before
+    // fanning out.
+    void materialize_values(unsigned threads = 0);
+
     // Decompresses the whole value region into `out` (resized to the packed
     // word count), reproducing exactly the words a v4 file stores, so the
     // result can be read as a plain packed region at full speed.
@@ -113,6 +137,9 @@ private:
     Dtc  dtc_at(std::uint64_t i) const;
     // Decompresses block b into this thread's cache unless it is already there.
     const std::uint64_t* block(std::uint64_t b) const;
+    // Shared body of decompress_values() and materialize_values(): writes
+    // words_n_ packed words to `out` on a thread gang.
+    void decompress_into(std::uint64_t* out, unsigned threads) const;
 
     std::uint64_t bytes_       = 0; // mapped length (whole file)
     std::uint64_t size_        = 0; // positions
@@ -121,9 +148,15 @@ private:
     int           m_           = 0; // the no-progress margin, 1 - 4k
     char*         map_         = nullptr;
     bool          compressed_  = false;
+    // Whether value probes can read words_ directly: true for v4, and for a
+    // v5 table once materialize_values() has run. False means block probing.
+    bool          vflat_       = false;
 
-    const std::uint64_t* words_ = nullptr; // v4: packed value region
+    const std::uint64_t* words_ = nullptr; // packed value region, flat
     const Dtc*           dtcb_  = nullptr; // v4: dtc region
+
+    std::uint64_t* vmat_       = nullptr;  // materialized value region, if any
+    std::uint64_t  vmat_bytes_ = 0;
 
     std::uint64_t        exc_n_   = 0;     // v5
     std::uint64_t        nblocks_ = 0;

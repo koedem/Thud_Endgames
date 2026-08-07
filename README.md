@@ -202,7 +202,10 @@ Thud_Endgames show   <dir> <side> <piece...>
   is the one consumer that prefers it.
 - **`verify <dir> <k> [samples]`** — independent verification of a solved
   table; `samples = 0` sweeps every position, default is 5,000,000 random
-  ones. Exit code 0/1. See *Verification* below.
+  ones. Exit code 0/1. A full sweep checkpoints itself and resumes where it
+  left off; `THUD_MATERIALIZE=1` decompresses both value regions into RAM
+  first, which is what makes a large full sweep practical. See *Verification*
+  below.
 - **`compress <dir> <k> [level]`** — converts an uncompressed `.tb` to `.ctb`.
   One streaming pass on a thread gang; the `.tb` is left alone. Nothing
   produces `.tb` any more, so this is for the tables solved before the
@@ -242,6 +245,8 @@ Environment variables:
 | `THUD_THREADS=n` | thread count for the solver's gang and for `verify`, `deepest`, `compress` and `compare` (default: hardware concurrency) |
 | `THUD_FULL=1` | enables the slow parts of `test` |
 | `THUD_CACHE_BLOCKS=n` | decompressed blocks cached per thread per compressed table (default 64, 64 KiB each) |
+| `THUD_MATERIALIZE=1` | `verify` decompresses both value regions into RAM up front instead of probing blocks — 2 bits per position of each class (0.37 GiB at k = 4, 10.9 at k = 5, 287 at k = 6) |
+| `THUD_VERIFY_CKPT=path` | where a full-sweep `verify` keeps its checkpoint (default `<dir>/verify_k<k>.ckpt`) |
 | `THUD_REUSE=1` | `solve` adopts classes already on disk instead of re-solving them |
 
 ## Source layout
@@ -510,7 +515,11 @@ canonical ranking) — none of the solver's fast paths can validate themselves �
 and checks:
 
 - full-scan invariants: value range, "below M is exactly −4k", DTC finite ⟺
-  value ≠ M;
+  value ≠ M — fused with both histograms into a single parallel sweep, since
+  as three single-threaded loops they cost 17.0 s at k = 4 and k = 6 has 837x
+  the positions (0.75 s on 12 threads after fusing, a 22.6x cut off a pass
+  that would otherwise have spent ~4 hours ahead of the k = 6 sweep with every
+  other thread idle);
 - per position (sampled or full sweep, multi-threaded): a one-ply **Bellman
   recomputation** of the value, the **DTC recurrence**, a **behavioural
   playout** (walk an optimal line and confirm the capture lands at exactly DTC
@@ -520,8 +529,10 @@ and checks:
 
 A deliberately corrupted table (one value flipped) fails four independent
 checks. The full 1.47-billion-position k = 4 sweep passed in ~22 minutes on
-24 threads; the full 46.9-billion-position k = 5 sweep passed on the 128-thread
-server.
+24 threads against the uncompressed table, and in **19.6 minutes on 12
+threads** against the compressed one with the values materialized (1.27 M
+positions/s, 381 MB resident); the full 46.9-billion-position k = 5 sweep
+passed on the 128-thread server.
 
 Two solver counters double as **independent predictions about the finished
 table**, since they come from the propagation's own bookkeeping while the
@@ -546,26 +557,68 @@ For a v4 file, values are unpacked per access from the mapped 2-bit words and
 DTCs are read in place, so the resident footprint is evictable page cache and
 the 58.6 GB k = 5 table stays verifiable on a 31.3 GiB machine. For a compressed
 one, values come from a per-thread cache of decompressed blocks and DTCs are
-derived — which costs a block decompression per scattered probe, so v4 remains
-the faster choice wherever it still fits in memory (see *Compression*).
+derived.
 
-**At k = 6 a full sweep is out of reach, and the reason is random I/O rather
-than compute.** The full-scan invariants and both histograms still cover all
-1.234 T positions for the price of a streaming read (1.43 h), but the
-per-position trio jumps to scattered successor slots across a 1.54 TB file.
-The 309 GB value region caches comfortably; the 1.23 TB dtc region does not,
-so DTC lookups miss and threads sit blocked on major faults — 128 of them
-sustained only 22,292 positions/s, about three busy cores' worth. A
-500-million sample (0.04% of the class) took 7.7 hours, which puts a full
-sweep near 640 days.
+### Materializing the values
 
-Compression has since removed the memory half of that problem — the whole k = 6
-table is 11.45 GB and fits in RAM on any of these machines — but not the access
-pattern, which was always the real obstacle. Scattered probes into a compressed
-table cost a block decompression apiece, so what remains is the same fix as
-before: batching the successor lookups and sorting them by index turns the
-random walk back into streaming passes. `compare` is the existence proof, doing
-1.47 billion index-ordered probes at k = 4 in 1.8 s.
+The per-position trio is the one workload this mapping is worst at. Sweeping
+positions in index order is perfectly sequential, but a Bellman recomputation
+probes *successors*, and those scatter across the whole index by construction —
+the dwarf square is the slowest-varying index coordinate, so a position's
+children live nowhere near it. Under block probing each cold successor costs a
+whole 64 KiB decompression (10.5 µs measured); under a v4 mapping at k = 6 it
+cost a major fault. **That access pattern, not compute, is what held the k = 6
+sweep to 22,292 positions/s across 128 threads — about three busy cores'
+worth.** A 500-million sample (0.04% of the class) took 7.7 hours, which put a
+full sweep near 640 days.
+
+`THUD_MATERIALIZE=1` removes it. Both value regions are decompressed once into
+anonymous RAM up front, after which `value[i]` is a single array read and no
+block is ever decompressed again. The DTC side needs nothing: it derives
+`DTC_INF` from the value and binary-searches the block's exception records,
+which are stored uncompressed and read straight out of the mapping — 118
+records per block on average at k = 6, so about 470 bytes to search. It was
+never the compressed part.
+
+The cost is 2 bits per position of *both* classes, and the region is backed by
+`MADV_HUGEPAGE` because at k = 6 it spans 75 million 4 KiB pages and random
+probing into that many is a TLB problem before it is a bandwidth one:
+
+| k | values, k−1 + k | measured effect |
+|---|---|---|
+| 4 | 0.38 GiB | 5 M samples on 12 threads: **167.3 s → 24.6 s (6.8x)**, 112 → 381 MB resident |
+| 5 | 11.3 GiB | fits the 31.3 GiB desktop |
+| 6 | 298.3 GiB | fits either server with better than 2x headroom |
+
+Threads are worth measuring rather than assuming: on the desktop's 12 physical
+cores, 20 M scattered samples ran **15% faster on 12 threads than on 24**
+(613 k vs 532 k positions/s). The trio is latency-bound on scattered probes,
+which is not what SMT helps with.
+
+At ~300 GiB for k = 6, the 768 GB server's decimal-vs-binary ambiguity — which
+decided whether the *solve* fit — stops mattering. And with successor probes
+costing a DRAM access rather than a decompression, the batched index-sorted
+verifier that was previously the plan is no longer needed: a probe now costs
+about what computing its index does, so sorting the batches would be fighting
+for a small factor at the cost of exactly the independence from the solver's
+fast paths that makes `verify` worth trusting.
+
+### Checkpointing
+
+A full sweep of a large class is a multi-day run, so `verify` writes its
+progress out every minute and resumes from it on the next start. Progress is a
+**watermark** over 2¹⁸-position chunks rather than the hand-out cursor: chunks
+are taken from an atomic and retire out of order, so the only thing safe to
+skip is the longest completed prefix. The full-scan invariant pass is banked
+too — at k = 6 it is a 1.43 h streaming read on its own, and a resumed run
+inherits its verdict rather than repeating it.
+
+A checkpoint is adopted only if its stamp matches: the table file's size and
+mtime, **and the verifier binary's**. The binary is in there deliberately — the
+verifier is the artifact being trusted, so a rebuilt one has to re-earn its
+result rather than inherit a prefix some earlier code signed off on. A
+completed sweep deletes its checkpoint, so a finished prefix cannot be
+inherited either.
 
 ## Status / roadmap
 
@@ -585,12 +638,12 @@ hundred GB and the dtc region does not exist. The memory is the wall, and the
 compute (~25x an 8 h 39 min run) is a month. The family is computed as far as
 it is going to be, so what remains is about the tables that exist:
 
-- **Full per-position verification of k = 6**, which needs the batched,
-  index-sorted lookups described above to turn the verifier's random walk into
-  streaming passes. Compression is what makes this reachable — it puts the
-  whole table in RAM — but it is not sufficient on its own: scattered probes
-  into a compressed table cost a block decompression each, so the lookups
-  still have to be sorted.
+- **Full per-position verification of k = 6.** The machinery is in place:
+  `THUD_MATERIALIZE=1` puts both value regions in RAM (~300 GiB, comfortable on
+  either server) so successor probes cost a DRAM access instead of a block
+  decompression, and the sweep checkpoints itself so a reboot costs minutes
+  rather than the run. What is left is the run itself, and a k = 5 full sweep
+  first to measure the rate that k = 6 has to be extrapolated from.
 ### Shrinking the working set further — possible, not planned
 
 **No longer urgent, and deliberately parked.** k = 5 fits a 32 GB desktop and
