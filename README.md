@@ -335,14 +335,24 @@ is 143.7 GiB. Only `val` and the two frontiers live for the whole solve:
 | array | bits/pos | live during |
 |---|--:|---|
 | `val` | 2 | everything |
-| `cur`, `nxt` frontiers | 1 + 1 | everything (pass 1 never uses them) |
+| `cur`, `nxt` frontiers | 1 + 1 | up-pass through the DTC pass |
 | `lastv_up` / `lastv` shadow | 1 | up-pass / pass 2 — never both |
 | `bcast` | 1 | DTC pass |
 
-So pass 1 runs at 4 bits, the up-pass and pass 2 at 5, and the DTC pass at 6,
-plus the previous class's values (10.9 GiB at k = 6, held throughout — pass 1
-and the DTC init both probe it) and the DTC records. Summed against the k = 6
-log this model lands within 1% at every phase.
+So pass 1 runs at 2 bits and everything after it at 4, plus the previous
+class's values (10.9 GiB at k = 6, held throughout — pass 1 and the DTC init
+both probe it) and the DTC records. Summed against the k = 6 log this model
+lands within 1% at every phase.
+
+Two of those scopes are narrower than they look, and both were widened for no
+reason until measurement said otherwise. Pass 1 queues nothing — every pass
+finds its own seeds by scanning `val` — so the frontiers are allocated after
+it and released after the DTC pass, the last thing that propagates. They are
+2 bits per position, 287 GiB at k = 6, and `Bit1` first-touches every page at
+construction (deliberately, to stripe them across the NUMA nodes), so held
+early they are not merely reserved but resident. Releasing them at the end
+also means the record sort claims its merge buffers, and the writer its block
+buffers, against `val` alone.
 
 There used to be a second DTC-pass bitmap, `newly_settled`, holding the layer
 being settled until it was merged into `bcast` at the generation boundary —
@@ -354,6 +364,19 @@ That removed a full bit per position and, with it, 61 merge-and-clear sweeps
 over two class-sized arrays per k = 6 solve, replaced by one atomic set per
 settle. At k = 4 the DTC pass's peak fell by exactly one bit per position and
 `dtc-prop` got 6.8x faster; the pass no longer exceeds pass 2.
+
+Measured at k = 4 and projected from the validated model (the k = 6 numbers
+were taken before either change, and neither has been re-run at scale):
+
+| phase | k = 4 | k = 5 | k = 6 |
+|---|--:|--:|--:|
+| pass 1 | 400 MiB | ~11.4 GiB | ~299 GiB |
+| up-pass / pass 2 | 927 MiB | ~27.8 GiB | ~730 GiB |
+| DTC | 927 MiB | ~27.9 GiB | ~739 GiB |
+| *peak before* | *1,103 MiB* | *33.3 GiB* | *882.5 GiB* |
+
+The profile is now flat above pass 1: the DTC pass leads only by the width of
+its records, 9 GiB at k = 6 and a dead heat at k = 5.
 
 Everything on the hot path works on piece lists (dwarf square + sorted troll
 squares) rather than boards: ranking, unranking (binary search over a binomial
@@ -561,13 +584,13 @@ is going to be, so what remains is about the tables that exist:
   six bits and are scattered-access, so **17% is the ceiling** — enough to make
   k = 6 comfortable, nowhere near the ~25x k = 7 would need.
 
-  **It has to be done in both passes now.** Before `newly_settled` was
-  removed the DTC pass was the clear peak at 904 GB against pass 2's 747 GB;
-  deleting that array takes ~144 GB off the DTC pass and leaves the two within
-  about 10 GB of each other. So whichever one is compressed alone, the other
-  becomes the peak immediately and the gain stops at that ~10 GB. In both,
-  the compressible array is the swept frontier and only that: pass 2's shadow
-  is scattered-access, and in the DTC pass `bcast` is read at arbitrary
+  **It has to be done in all three propagation phases.** The DTC pass used to
+  be the clear peak; with `newly_settled` gone the up-pass, pass 2 and the DTC
+  pass all sit at 4 bits per position, within ~10 GB of each other at k = 6.
+  Compress the swept frontier in one and the next becomes the peak, for a gain
+  of that ~10 GB; compress it in all three and they fall together to 3 bits,
+  about 443 GB. In each the swept frontier is the only candidate — pass 2's
+  shadow is scattered-access, and in the DTC pass `bcast` is read at arbitrary
   children. Two cautions: free the swept generation's compressed buffer
   *before* compressing the newly marked one, or the transition holds more than
   it saves; and the payoff is set by the densest generation rather than the

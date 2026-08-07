@@ -285,6 +285,7 @@ public:
     std::uint64_t* raw() { return w_.get(); }
     std::uint64_t  word_count() const { return nw_; }
     void swap(Bit1& o) noexcept { w_.swap(o.w_); std::swap(nw_, o.nw_); }
+    void free() { w_.reset(); nw_ = 0; }
     // OR the set bits of words [lo, hi) into dst and clear them here
     // (publish-and-reset). Range-based so the gang can stripe it: each word
     // is read-modify-written by exactly one stripe.
@@ -398,7 +399,13 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
     // order. A position changed after its slot in the current sweep is
     // processed again next generation with nothing new to broadcast; the
     // published-shadow guards at the top of each handler make that a no-op.
-    Bit1 cur(S), nxt(S);
+    //
+    // Declared empty and allocated only once pass 1 is done. Pass 1 seeds
+    // nothing (the passes below find their seeds by scanning val), so holding
+    // 2 bits per position across it is 287 GiB of untouched zeros at k=6 --
+    // untouched but resident, since Bit1's constructor first-touches every
+    // page on purpose, to stripe them across the NUMA nodes.
+    Bit1 cur, nxt;
     bool nxt_any = false;
 
     // Parallel generation sweep: a gang of threads drains word-ranges of cur
@@ -561,6 +568,12 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
         }
     });
     report("pass1", t_phase);
+
+    // The frontiers are needed from here on. Allocating them now rather than
+    // up front keeps pass 1 -- the phase that never queues anything -- at
+    // val plus the previous class, 2 bits per position instead of 4.
+    cur = Bit1(S);
+    nxt = Bit1(S);
 
     // Twin rule for every propagation handler below: every event goes to
     // EVERY slot of a predecessor's class (rank_all): a class whose dwarf sits
@@ -1115,6 +1128,11 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
                      "  [retro k=%d] dtc ops: settles=%llu rescans=%llu layers=%u\n",
                      k, (unsigned long long)c_dtc_settle, (unsigned long long)c_dtc_rescan,
                      max_layer);
+
+    // Nothing propagates after the DTC pass, so the frontiers go back before
+    // the sort claims its merge buffers and the writer its block buffers.
+    cur.free();
+    nxt.free();
 
     // BFS order -> index order. Sorting is the whole of the conversion: a
     // position settles once, so it appears in exactly one record and the
