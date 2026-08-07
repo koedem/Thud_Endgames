@@ -132,6 +132,20 @@ Findings so far:
 - **Depth keeps growing, but slowly.** Max DTC by class: 1, 1, 3, 21, 37, 61
   for k = 0..6 — increments of +18, +16, +24 over the last three classes.
 
+- **k = 5's deepest wins are mostly a commute.** All 43 positions at DTC 37
+  are troll to move, and the dwarf stands on just three squares between them —
+  h15, g15, e14, all in the top point of the octagon. The trolls split into
+  two groups: three already forming the cage (e11, g12, h13, h14, f11 …) and
+  two stragglers far away on the mid-line (m8/n9/l7 on one side, a8/b9/c8 on
+  the other). So the dwarf is caught from the first move and most of the 37
+  plies are the two distant trolls walking across the board to make the
+  capture legal — the same motif as k = 4's DTC-21 win, where a nine-step
+  staircase did the same job, rather than a longer chase.
+
+  ```
+  ./Thud_Endgames show <dir> t Dg15 Tj14 Tg12 Te11 Ta8 Tm8
+  ```
+
 - **The hardest win in the family** is a single k = 6 position at DTC 61 —
   one folded slot out of 1.23 trillion. Troll to move, and the trolls need
   61 plies to land the capture against best defence:
@@ -159,8 +173,7 @@ roughly geometrically with a strong odd-depth skew — forcing the *defender*
 into zugzwang is the rare step — and stays thin to the very bottom: at k = 6,
 DTC 59 holds 53 positions, DTC 60 holds 7, and a single position sits at
 DTC 61 — the position listed above, now that `deepest` answers off a
-compressed table in seconds. The 43 positions at DTC 37 in k = 5 have still
-not been looked at.
+compressed table in seconds.
 
 ## Building
 
