@@ -75,9 +75,10 @@ a twelfth of the v4 file. Only k = 0 grows, its 72-byte header outweighing a
 k ≤ 4 was solved on a 12-core desktop with 32 GB of RAM (k = 4 takes 18.7 min
 single-threaded), k = 5 and k = 6 on a 128-thread server with 1.06 TB, where
 k = 4 takes 20 s. Peak RSS is now all anonymous: no output file is mapped, so
-the ceiling is exactly the working set of 6 bits per position. It used to
-include the mapped file's resident pages, which is most of why every figure
-above fell — k = 6 from 1,016 GB, k = 5 from 78 GB, k = 4 from 2.5 GB.
+the ceiling is exactly the working set — 6 bits per position on the run these
+figures come from, 5 since (see *The working set*). It used to include the
+mapped file's resident pages, which is most of why every figure above fell —
+k = 6 from 1,016 GB, k = 5 from 78 GB, k = 4 from 2.5 GB.
 
 At k = 6, pass 2 accounts for 6 h 44 min of the 8 h 39 min and stays
 compute-bound — its operation count grew 25x from k = 5 against 26.3x more
@@ -339,7 +340,7 @@ is 143.7 GiB. Only `val` and the two frontiers live for the whole solve:
 | `lastv_up` / `lastv` shadow | 1 | up-pass / pass 2 — never both |
 | `bcast` | 1 | DTC pass |
 
-So pass 1 runs at 2 bits and everything after it at 4, plus the previous
+So pass 1 runs at 2 bits and every pass after it at 5, plus the previous
 class's values (10.9 GiB at k = 6, held throughout — pass 1 and the DTC init
 both probe it) and the DTC records. Summed against the k = 6 log this model
 lands within 1% at every phase.
@@ -368,12 +369,12 @@ settle. At k = 4 the DTC pass's peak fell by exactly one bit per position and
 Measured at k = 4 and projected from the validated model (the k = 6 numbers
 were taken before either change, and neither has been re-run at scale):
 
-| phase | k = 4 | k = 5 | k = 6 |
-|---|--:|--:|--:|
-| pass 1 | 400 MiB | ~11.4 GiB | ~299 GiB |
-| up-pass / pass 2 | 927 MiB | ~27.8 GiB | ~730 GiB |
-| DTC | 927 MiB | ~27.9 GiB | ~739 GiB |
-| *peak before* | *1,103 MiB* | *33.3 GiB* | *882.5 GiB* |
+| phase | bits/pos | k = 4 | k = 5 | k = 6 |
+|---|--:|--:|--:|--:|
+| pass 1 | 2 | 400 MiB | ~11.4 GiB | ~299 GiB |
+| up-pass / pass 2 | 5 | 927 MiB | ~27.8 GiB | ~730 GiB |
+| DTC | 5 + records | 927 MiB | ~27.9 GiB | ~739 GiB |
+| *peak before* | *6* | *1,103 MiB* | *33.3 GiB* | *882.5 GiB* |
 
 The profile is now flat above pass 1: the DTC pass leads only by the width of
 its records, 9 GiB at k = 6 and a dead heat at k = 5.
@@ -586,10 +587,10 @@ is going to be, so what remains is about the tables that exist:
 
   **It has to be done in all three propagation phases.** The DTC pass used to
   be the clear peak; with `newly_settled` gone the up-pass, pass 2 and the DTC
-  pass all sit at 4 bits per position, within ~10 GB of each other at k = 6.
+  pass all sit at 5 bits per position, within ~10 GB of each other at k = 6.
   Compress the swept frontier in one and the next becomes the peak, for a gain
-  of that ~10 GB; compress it in all three and they fall together to 3 bits,
-  about 443 GB. In each the swept frontier is the only candidate — pass 2's
+  of that ~10 GB; compress it in all three and they fall together to 4 bits,
+  about 586 GB. In each the swept frontier is the only candidate — pass 2's
   shadow is scattered-access, and in the DTC pass `bcast` is read at arbitrary
   children. Two cautions: free the swept generation's compressed buffer
   *before* compressing the newly marked one, or the transition holds more than
