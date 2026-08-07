@@ -317,6 +317,10 @@ struct alignas(64) SweepScratch {
     // Thread-local so settling stays a push with no synchronization; the
     // buffers are concatenated and sorted once the pass is over.
     std::vector<std::uint64_t> recs;
+    // How much of recs has been published into bcast. Everything above it is
+    // exactly what this thread settled in the current generation, which is
+    // what the DTC pass publishes at each layer boundary.
+    std::size_t published = 0;
 };
 
 // Graph-free retrograde solver for class (1 dwarf, k trolls) over the given
@@ -404,12 +408,14 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
     // order-independent -- but process(scratch, p, any) may touch shared
     // state ONLY through the atomic Pack2/Bit1 ops: 32 codes / 64 bits share
     // a word, so even "owned" writes race with neighbors. `any` must be set
-    // when the handler pushed into nxt. gen_end(lo, hi) runs ON THE WHOLE
+    // when the handler pushed into nxt. gen_end(s, lo, hi) runs ON THE WHOLE
     // GANG at every generation boundary (including after the last one),
-    // striped over the frontier's word range between two barriers -- the DTC
-    // pass distributes its layer merges there; drains have finished when it
-    // runs, and the swap happens after. Returns the per-thread scratch for
-    // counter reduction and reports the generation count via gens_out.
+    // between two barriers: it gets the calling thread's scratch plus its
+    // stripe [lo, hi) of the frontier's word range, so a hook can publish
+    // either from what the thread recorded or from a share of the bitmaps --
+    // the DTC pass publishes its layer from the records. Drains have finished
+    // when it runs, and the swap happens after. Returns the per-thread
+    // scratch for counter reduction and reports the generation count.
     // (A theorem-guard throw inside a worker terminates the process: louder
     // than the sequential exception, but still impossible to miss.)
     const int n_threads = solver_threads();
@@ -464,7 +470,7 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
                         }
                         if (any) more.store(true, std::memory_order_relaxed);
                         mid.arrive_and_wait(); // all drains done; frontier words final
-                        gen_end(lo, hi);
+                        gen_end(s, lo, hi);
                         bar.arrive_and_wait(); // gen_end done; swap + cursor reset
                     }
                 });
@@ -666,7 +672,7 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
                     }
                 }
             }
-        }, up_gens, [](std::uint64_t, std::uint64_t) noexcept {});
+        }, up_gens, [](SweepScratch&, std::uint64_t, std::uint64_t) noexcept {});
         for (const SweepScratch& s : sc) {
             c_up_pops += s.pops; c_up_rescan += s.rescan; c_up_rank += s.rank;
             c_up_max += s.upd; c_up_mark += s.mark; c_up_raised += s.raised;
@@ -788,7 +794,7 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
                     }
                 }
             }
-        }, p2_gens, [](std::uint64_t, std::uint64_t) noexcept {});
+        }, p2_gens, [](SweepScratch&, std::uint64_t, std::uint64_t) noexcept {});
         for (const SweepScratch& s : sc) {
             c_pops += s.pops; c_recompute += s.rescan; c_succ_rank += s.rank;
             c_min_update += s.upd; c_mark += s.mark;
@@ -843,14 +849,29 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
         }
     };
     {
-        // bcast: the node's settlement is visible to rescans. Settles land in
-        // newly_settled first and merge into bcast only at GENERATION END: a
-        // node settled earlier in the same generation has not broadcast yet,
-        // and counting it settled would cut a defender one layer short. bcast
-        // also doubles as the "already settled" guard on dirty nodes. Seeds
-        // are the exception -- they never queue (their events are the init
-        // scans below), so they are published into bcast directly.
-        Bit1 bcast(S), newly_settled(S);
+        // bcast: the node's settlement is visible to rescans. A settle enters
+        // bcast only at GENERATION END -- a node settled earlier in the same
+        // generation has not broadcast yet, and counting it settled would cut
+        // a defender one layer short. bcast also doubles as the "already
+        // settled" guard on dirty nodes. Seeds are the exception: they never
+        // queue (their events are the init scans below), so they go into
+        // bcast directly.
+        //
+        // Deferral needs no second bitmap. The settles of a generation are
+        // precisely the records each thread appended during it, so publishing
+        // is a walk over `recs` above the thread's watermark. That is what the
+        // old `newly_settled` array held -- one bit per position, 144 GiB at
+        // k=6, and the pass's high-water mark -- and it also replaces 61 full
+        // sweeps of merge-and-clear over two S-bit arrays with 554 M scattered
+        // sets, one per settle.
+        Bit1 bcast(S);
+        // Publish this thread's share of the current layer. Scattered, so the
+        // set must be atomic (the old merge striped whole words per thread).
+        auto publish = [&](SweepScratch& s) {
+            for (std::size_t i = s.published; i < s.recs.size(); ++i)
+                bcast.set_atomic(dtc_rec_pos(s.recs[i]));
+            s.published = s.recs.size();
+        };
 
         auto is_converter = [&](std::uint64_t q, int v) {
             return (q < half) ? !(v < M) : (v < M);
@@ -895,14 +916,13 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
         // makes converter settling O(1) at drain time: dirty already implies
         // a settled vp successor. settle unranks into s.trolls/s.tsq; the
         // rescan lambdas below own s.trolls2/s.tsq2, so nothing is clobbered
-        // when they call settle. The record push and newly_settled stay
-        // unsynchronized: the buffer is this thread's alone, and q's frontier
-        // word (and its 64-position block in the init scans) has one owner.
+        // when they call settle. The record push needs no synchronization:
+        // the buffer is this thread's alone, and it is also the deferral --
+        // nothing is published until publish() runs at the layer boundary.
         auto settle = [&](SweepScratch& s, std::uint64_t q, std::uint32_t d, bool& any) {
             if (d >= std::uint32_t(DTC_INF))
                 throw std::runtime_error("DTC overflow: uint8 storage saturated");
             s.recs.push_back(dtc_rec(q, d));
-            newly_settled.set(q);
             if (d > s.max_layer) s.max_layer = d;
             ++s.raised; // settles
             const int vq = vget(q);
@@ -1029,10 +1049,10 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
         // EVERY vp successor is a seed, and otherwise stores nothing -- its
         // next look happens when a further successor settles and marks it
         // dirty. The rescans here correctly see only seeds as published:
-        // sweep-2 settles sit in newly_settled until the merge below (bcast
-        // is read-only during the scan, so the parallel blocks stay
-        // consistent). The layer-2 settles mark their predecessors dirty, so
-        // the BFS below starts with the layer-3 candidates.
+        // sweep-2 settles sit in the threads' record buffers until the
+        // publish below (bcast is read-only during the scan, so the parallel
+        // blocks stay consistent). The layer-2 settles mark their predecessors
+        // dirty, so the BFS below starts with the layer-3 candidates.
         {
             auto sc = par_scan(0, S, [&](SweepScratch& s, std::uint64_t p) {
                 const int v = vget(p);
@@ -1052,19 +1072,22 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
             }
             harvest(sc);
         }
-        par_stripes(newly_settled.word_count(), // publish layer 2
-                    [&](std::uint64_t lo, std::uint64_t hi) {
-                        newly_settled.merge_into(bcast, lo, hi);
-                    });
+        // Publish layer 2. `recs` was empty before this sweep, so it now holds
+        // exactly the layer-2 settles and the whole of it is this layer --
+        // no watermark needed, and the gang can stripe it by record.
+        par_stripes(recs.size(), [&](std::uint64_t lo, std::uint64_t hi) {
+            for (std::uint64_t i = lo; i < hi; ++i)
+                bcast.set_atomic(dtc_rec_pos(recs[i]));
+        });
         report("dtc-init", t_phase);
 
         // BFS over dirty candidates: the frontier drained on iteration g
         // holds the candidates for layer g (preds of layer g-1 settles), so
         // gen counts up from 2 and the loop runs one trailing iteration past
         // the max layer (its settles mark preds that all turn out settled).
-        // PARALLEL drain; the layer merge is the gen_end hook, so rescans
-        // within a generation see exactly the previous layers -- the BFS
-        // layering (and therefore every settle) stays exact.
+        // PARALLEL drain; publishing the layer is the gen_end hook, so
+        // rescans within a generation see exactly the previous layers -- the
+        // BFS layering (and therefore every settle) stays exact.
         t_phase = now();
         std::uint32_t gen = 3; // first drained generation holds layer-3 candidates
         std::uint64_t dtc_gens = 0;
@@ -1075,8 +1098,8 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
                     settle(s, q, gen, any); // first dirty generation == min + 1 == final
                 else
                     rescan_defender(s, q, gen, any);
-            }, dtc_gens, [&](std::uint64_t lo, std::uint64_t hi) noexcept {
-                newly_settled.merge_into(bcast, lo, hi); // publish this layer
+            }, dtc_gens, [&](SweepScratch& s, std::uint64_t lo, std::uint64_t) noexcept {
+                publish(s);         // this thread's share of the layer
                 if (lo == 0) ++gen; // exactly one stripe owns the layer count
             });
             for (const SweepScratch& s : sc) {
@@ -1086,7 +1109,7 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
             harvest(sc);
         }
         report("dtc-prop", t_phase);
-    } // DTC scratch (bcast + newly_settled) freed here
+    } // DTC scratch (bcast) freed here
     if (timing)
         std::fprintf(stderr,
                      "  [retro k=%d] dtc ops: settles=%llu rescans=%llu layers=%u\n",

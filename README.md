@@ -90,11 +90,11 @@ compressing 309 GB of values at level 19 — takes 14 min 09 s, and reading the
 k = 5 values back costs 2 min 07 s. Against the original 11 h 41 min that is
 **3 hours saved**, on output 140x smaller.
 
-Peak RSS has moved with it. Pass 2 finishes at 747 GB; the high-water mark of
-904 GB is now set by the **DTC pass**, where `val`, the two published-state
-bitmaps and the two frontiers coexist. The reason it and not pass 2 sets the
-peak is density: `bcast` covers every decided position, while pass 2's
-frontiers hold ~0.6% marks and most of their pages are never faulted in.
+Peak RSS moved with it, to the **DTC pass** — 904 GB against pass 2's 747 GB,
+because it was the one phase holding four full bit-arrays at once. One of them
+has since been deleted (see *The working set*), which should bring the two
+phases within ~10 GB of each other; the 904 GB in the table is what the last
+full k = 6 run measured, and the reduction is so far confirmed only at k = 4.
 
 Findings so far:
 
@@ -327,6 +327,34 @@ change the result — which caps the scratch at a fixed 2 bits per position and
 is faster besides, since index-ordered sweeps are kinder to the cache than
 LIFO popping. No byte-wide scratch remains anywhere.
 
+### The working set
+
+Every array is sized in bits per position of the full class; at k = 6 one bit
+is 143.7 GiB. Only `val` and the two frontiers live for the whole solve:
+
+| array | bits/pos | live during |
+|---|--:|---|
+| `val` | 2 | everything |
+| `cur`, `nxt` frontiers | 1 + 1 | everything (pass 1 never uses them) |
+| `lastv_up` / `lastv` shadow | 1 | up-pass / pass 2 — never both |
+| `bcast` | 1 | DTC pass |
+
+So pass 1 runs at 4 bits, the up-pass and pass 2 at 5, and the DTC pass at 6,
+plus the previous class's values (10.9 GiB at k = 6, held throughout — pass 1
+and the DTC init both probe it) and the DTC records. Summed against the k = 6
+log this model lands within 1% at every phase.
+
+There used to be a second DTC-pass bitmap, `newly_settled`, holding the layer
+being settled until it was merged into `bcast` at the generation boundary —
+settlements have to be deferred, or a defender settling in the same generation
+as its last successor would be cut a layer short. It is gone: the settles of a
+generation are exactly the records each thread appended during it, so each
+thread publishes its own slice at the boundary and the deferral costs nothing.
+That removed a full bit per position and, with it, 61 merge-and-clear sweeps
+over two class-sized arrays per k = 6 solve, replaced by one atomic set per
+settle. At k = 4 the DTC pass's peak fell by exactly one bit per position and
+`dtc-prop` got 6.8x faster; the pass no longer exceeds pass 2.
+
 Everything on the hot path works on piece lists (dwarf square + sorted troll
 squares) rather than boards: ranking, unranking (binary search over a binomial
 column), move/un-move enumeration, and adjacency tests are a handful of
@@ -533,18 +561,19 @@ is going to be, so what remains is about the tables that exist:
   six bits and are scattered-access, so **17% is the ceiling** — enough to make
   k = 6 comfortable, nowhere near the ~25x k = 7 would need.
 
-  **Aim it at the DTC pass, not pass 2.** The obvious target is pass 2, since
-  it is 6 h 44 min of the run, but pass 2 tops out at 747 GB and the peak is
-  the DTC pass's 904 GB — so compressing pass 2 alone would buy no headroom at
-  all. In the DTC pass `bcast` is read at arbitrary children and
-  `newly_settled` is written at arbitrary positions, leaving the swept frontier
-  as the one compressible array there too, and the pass is 16 min rather than
-  6 h 44 min, so the zstd cost is smaller still. Two cautions carry over: free
-  the swept generation's compressed buffer *before* compressing the newly
-  marked one, or the transition holds more than it saves; and the payoff is set
-  by the densest generation rather than the average, so measure per-generation
-  mark density first. That measurement is the actual next step, and k = 5 is
-  the right place to take it — same shape, 25x cheaper.
+  **It has to be done in both passes now.** Before `newly_settled` was
+  removed the DTC pass was the clear peak at 904 GB against pass 2's 747 GB;
+  deleting that array takes ~144 GB off the DTC pass and leaves the two within
+  about 10 GB of each other. So whichever one is compressed alone, the other
+  becomes the peak immediately and the gain stops at that ~10 GB. In both,
+  the compressible array is the swept frontier and only that: pass 2's shadow
+  is scattered-access, and in the DTC pass `bcast` is read at arbitrary
+  children. Two cautions: free the swept generation's compressed buffer
+  *before* compressing the newly marked one, or the transition holds more than
+  it saves; and the payoff is set by the densest generation rather than the
+  average, so measure per-generation mark density first. That measurement is
+  the actual next step, and k = 5 is the right place to take it — same shape,
+  25x cheaper.
 
 Done since: the tables are compressed (see *Compression* and *Results*), every
 class `compare`d against its v4 file, `deepest` has been run at k = 6 — the
