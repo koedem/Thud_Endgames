@@ -156,8 +156,26 @@ Findings so far:
 
   Finding it used to mean streaming the whole 1.23 TB dtc region; on the
   compressed table `deepest` reads the stored DTC ≥ 2 records instead and
-  answers in 2 seconds. What the line actually looks like — whether it is the
-  same caging motif as k = 4's DTC-21 win, scaled up — is still unexamined.
+  answers in 2 seconds.
+
+  The line is the k = 4 caging motif run **twice**, with an escape in between.
+  For 31 plies the dwarf shuttles a three-square cycle in the top left
+  (f14→f15→e14→…) while the troll from k7 marches to g12 — and it marches in a
+  strict three-move cycle, diagonal back then up then up, netting *one
+  diagonal square per three moves*, in lockstep with the dwarf's three-square
+  shuttle. Ply 31 (i13–h13) closes the cage, and the dwarf immediately runs:
+  `f15 → a10`, five squares diagonally to the far side of the board. Then the
+  whole construction is rebuilt around a10, the dwarf shuttling a10↔b11↔b10
+  while the troll from h4 marches g4→…→c8 in the same rhythm, until c8–c10
+  captures at b11 on ply 61.
+
+  Of the six trolls, **two never move at all** (f10, c7), two move exactly
+  once (d10–e11, i13–h13), and two do all the marching. So six trolls do not
+  build a better cage than four; they are needed because the dwarf can make
+  them build it twice, and the spare material is what covers the second
+  corner's escape lines so there is no third flight. That reads the depth
+  growth back as structure rather than scale: k = 4 is one staircase, k = 5 is
+  one cage plus a commute, k = 6 is two staircases and the flight between them.
 
 - **The hunt gets steadily more decisive.** The share of positions where the
   dwarf is caught under best play climbs 21% → 24.6% → 28.0% over k = 4, 5, 6,
