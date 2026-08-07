@@ -62,7 +62,7 @@ Class sizes are after D4 symmetry folding (~6.3× smaller than the raw index):
 | 2 | 686,556 | 40 ms | ~7 MB | 0.9 MB | 11 KB |
 | 3 | 36,845,172 | 2.1 s | 0.07 GB | 46 MB | 222 KB |
 | 4 | 1,473,806,880 | 1.9 min | 1.1 GB | 1.85 GB | 9.3 MB |
-| 5 | 46,867,058,784 | 15.0 min | 34 GB | 58.6 GB | 337 MB |
+| 5 | 46,867,058,784 | 15.0 min | 27.7 GB | 58.6 GB | 337 MB |
 | 6 | 1,234,165,881,312 | **8 h 39 min** | 904 GB | 1.54 TB | **11 GB** |
 
 The compressed column is the v5 format described under *Compression*, each
@@ -72,13 +72,16 @@ grow; the k = 6 table fits in RAM on the 32 GB desktop that cannot hold even
 a twelfth of the v4 file. Only k = 0 grows, its 72-byte header outweighing a
 52-position table.
 
-k ≤ 4 was solved on a 12-core desktop with 32 GB of RAM (k = 4 takes 18.7 min
-single-threaded), k = 5 and k = 6 on a 128-thread server with 1.06 TB, where
-k = 4 takes 20 s. Peak RSS is now all anonymous: no output file is mapped, so
-the ceiling is exactly the working set — 6 bits per position on the run these
-figures come from, 5 since (see *The working set*). It used to include the
-mapped file's resident pages, which is most of why every figure above fell —
-k = 6 from 1,016 GB, k = 5 from 78 GB, k = 4 from 2.5 GB.
+The solve times are the 128-thread server's for k ≥ 5 and the 12-core desktop's
+below that; peak RSS depends only on the class, so it is whichever run measured
+it last — post-shrink for k ≤ 5, still the pre-shrink figure for k = 6.
+
+**k = 5 now solves on the desktop**: 27.7 GB of a 32 GB machine, in 1 h 33 min
+against the server's 15. Only k = 6 still needs the big machine. Peak RSS is
+all anonymous now — no output file is mapped, so the ceiling is exactly the
+working set, 5 bits per position (see *The working set*). It used to include
+the mapped file's resident pages, which is much of why every figure above fell:
+k = 6 from 1,016 GB, k = 5 from 78, k = 4 from 2.5.
 
 At k = 6, pass 2 accounts for 6 h 44 min of the 8 h 39 min and stays
 compute-bound — its operation count grew 25x from k = 5 against 26.3x more
@@ -366,18 +369,22 @@ over two class-sized arrays per k = 6 solve, replaced by one atomic set per
 settle. At k = 4 the DTC pass's peak fell by exactly one bit per position and
 `dtc-prop` got 6.8x faster; the pass no longer exceeds pass 2.
 
-Measured at k = 4 and projected from the validated model (the k = 6 numbers
-were taken before either change, and neither has been re-run at scale):
+Measured at k = 4 and k = 5; k = 6 is projected from the same model, its last
+run predating both changes:
 
 | phase | bits/pos | k = 4 | k = 5 | k = 6 |
 |---|--:|--:|--:|--:|
-| pass 1 | 2 | 400 MiB | ~11.4 GiB | ~299 GiB |
-| up-pass / pass 2 | 5 | 927 MiB | ~27.8 GiB | ~730 GiB |
-| DTC | 5 + records | 927 MiB | ~27.9 GiB | ~739 GiB |
+| pass 1 | 2 | 400 MiB | 11.3 GiB | ~299 GiB |
+| up-pass | 5 | 927 MiB | **27.7 GiB** | ~730 GiB |
+| pass 2 | 5 | 927 MiB | 27.1 GiB | ~730 GiB |
+| DTC | 5 + records | 927 MiB | 27.6 GiB | ~739 GiB |
 | *peak before* | *6* | *1,103 MiB* | *33.3 GiB* | *882.5 GiB* |
 
-The profile is now flat above pass 1: the DTC pass leads only by the width of
-its records, 9 GiB at k = 6 and a dead heat at k = 5.
+The profile is flat above pass 1, and at k = 5 measurably so: the three
+propagation phases land within 0.6 GiB of each other, and it is the **up-pass**
+that peaks, not pass 2 or the DTC pass. Which of the three leads is close to
+arbitrary — they hold the same five bits, differing only in the records and in
+how much of the frontiers each has faulted in.
 
 Everything on the hot path works on piece lists (dwarf square + sorted troll
 squares) rather than boards: ranking, unranking (binary search over a binomial
@@ -587,10 +594,11 @@ is going to be, so what remains is about the tables that exist:
 
   **It has to be done in all three propagation phases.** The DTC pass used to
   be the clear peak; with `newly_settled` gone the up-pass, pass 2 and the DTC
-  pass all sit at 5 bits per position, within ~10 GB of each other at k = 6.
-  Compress the swept frontier in one and the next becomes the peak, for a gain
-  of that ~10 GB; compress it in all three and they fall together to 4 bits,
-  about 586 GB. In each the swept frontier is the only candidate — pass 2's
+  pass all sit at 5 bits per position — measured at k = 5, within 0.6 GiB of
+  each other, and it is the up-pass that comes out on top. Compress the swept
+  frontier in one and the next becomes the peak, for a gain of that fraction;
+  compress it in all three and they fall together to 4 bits, about 586 GB at
+  k = 6. In each the swept frontier is the only candidate — pass 2's
   shadow is scattered-access, and in the DTC pass `bcast` is read at arbitrary
   children. Two cautions: free the swept generation's compressed buffer
   *before* compressing the newly marked one, or the transition holds more than
