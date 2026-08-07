@@ -465,11 +465,13 @@ BFS order and the format wants index order. Records are packed one to a
 `uint64` — position in the high bits, dtc in the low 8 — so putting them in
 index order is a plain sort of those words, parallel over the gang. Positions
 are unique, so the order is total: **re-solving a class writes a byte-identical
-file** regardless of how the threads interleaved, which the test suite checks
-at k = 1 and the k = 6 re-solve confirmed against the tables the old path had
-produced. The sort is not the bottleneck anyone expects it to be — 554 million
-records at k = 6 order in **4.8 seconds** on 128 threads, against 16 minutes
-for the DTC pass that generated them.
+file** regardless of how the threads interleaved. The test suite checks that at
+k = 1, the k = 6 re-solve confirmed it against the tables the old path had
+produced, and k = 5 has now been solved on both machines — 12 threads and 128 —
+for the same SHA-256 over 352,644,881 bytes and 5,974,851 records. Thread count
+is not a variable in the output. The sort is also not the bottleneck anyone
+expects it to be: 554 million records at k = 6 order in **4.8 seconds** on 128
+threads, against 16 minutes for the DTC pass that generated them.
 
 Dropping the dtc region also drops the check that used to come with it.
 `compress` proved `DTC_INF ⇔ value == M` position by position while converting,
