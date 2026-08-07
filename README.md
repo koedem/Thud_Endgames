@@ -53,35 +53,36 @@ the defender delays it. `DTC = ∞` iff the value is exactly M.
 
 ## Results
 
-Class sizes are after D4 symmetry folding (~6.3× smaller than the raw index):
+Class sizes are after D4 symmetry folding (~6.3× smaller than the raw index).
+Memory is in binary units (1 GiB = 2³⁰ B), file sizes in decimal (1 GB = 10⁹ B):
 
-| k | folded positions | solve time | peak RSS | v4 on disk | compressed |
-|--:|-----------------:|-----------:|---------:|-----------:|-----------:|
-| 0 | 52 | — | — | 92 B | 120 B |
-| 1 | 8,476 | 3 ms | — | 11 KB | 286 B |
-| 2 | 686,556 | 40 ms | ~7 MB | 0.9 MB | 11 KB |
-| 3 | 36,845,172 | 2.1 s | 0.07 GB | 46 MB | 222 KB |
-| 4 | 1,473,806,880 | 1.9 min | 1.1 GB | 1.85 GB | 9.3 MB |
-| 5 | 46,867,058,784 | 15.0 min | 27.7 GB | 58.6 GB | 337 MB |
-| 6 | 1,234,165,881,312 | **8 h 39 min** | 904 GB | 1.54 TB | **11 GB** |
+| k | folded positions | solve time | peak RSS | v4 on disk | compressed | ratio |
+|--:|-----------------:|-----------:|---------:|-----------:|-----------:|------:|
+| 0 | 52 | — | — | 92 B | 120 B | 0.8x |
+| 1 | 8,476 | 3 ms | 5 MiB | 10.6 kB | 286 B | 37x |
+| 2 | 686,556 | 40 ms | 6 MiB | 858 kB | 11.4 kB | 75x |
+| 3 | 36,845,172 | 2.1 s | 27 MiB | 46.1 MB | 221 kB | 208x |
+| 4 | 1,473,806,880 | 1.9 min | 0.91 GiB | 1.84 GB | 9.70 MB | 190x |
+| 5 | 46,867,058,784 | 15.0 min | 27.7 GiB | 58.6 GB | 353 MB | 166x |
+| 6 | 1,234,165,881,312 | **8 h 39 min** | 882 GiB | 1.54 TB | **11.45 GB** | 135x |
 
 The compressed column is the v5 format described under *Compression*, each
 one checked position-by-position against its v4 file (`compare`). The ratio
-runs ~190x at k = 4 and eases to ~135x at k = 6 as the stored DTC exceptions
-grow; the k = 6 table fits in RAM on the 32 GB desktop that cannot hold even
-a twelfth of the v4 file. Only k = 0 grows, its 72-byte header outweighing a
-52-position table.
+peaks around k = 3 and eases to 135x at k = 6 as the stored DTC exceptions
+grow; the k = 6 table fits in RAM on the 31.3 GiB desktop, which would need
+46 times its memory to hold the v4 file. Only k = 0 shrinks the wrong way, its
+72-byte header outweighing a 52-position table.
 
 The solve times are the 128-thread server's for k ≥ 5 and the 12-core desktop's
 below that; peak RSS depends only on the class, so it is whichever run measured
 it last — post-shrink for k ≤ 5, still the pre-shrink figure for k = 6.
 
-**k = 5 now solves on the desktop**: 27.7 GB of a 32 GB machine, in 1 h 33 min
-against the server's 15. Only k = 6 still needs the big machine. Peak RSS is
-all anonymous now — no output file is mapped, so the ceiling is exactly the
-working set, 5 bits per position (see *The working set*). It used to include
-the mapped file's resident pages, which is much of why every figure above fell:
-k = 6 from 1,016 GB, k = 5 from 78, k = 4 from 2.5.
+**k = 5 now solves on the desktop**: 27.7 GiB of a 31.3 GiB machine, in
+1 h 33 min against the server's 15. Only k = 6 still needs the big machine.
+Peak RSS is all anonymous now — no output file is mapped, so the ceiling is
+exactly the working set, 5 bits per position (see *The working set*). It used
+to include the mapped file's resident pages, which is much of why every figure
+above fell: k = 6 from 1,016 GiB, k = 5 from 33.3, k = 4 from 2.4.
 
 At k = 6, pass 2 accounts for 6 h 44 min of the 8 h 39 min and stays
 compute-bound — its operation count grew 25x from k = 5 against 26.3x more
@@ -89,16 +90,18 @@ positions. What used to be the rest of the story is simply gone: the first
 k = 6 run spent ~2 h 55 min writing the 1.23 TB dtc region and the 309 GB
 value region at ~200 MB/s, and neither is built at all now. The whole DTC pass
 costs 16 min (12 min 40 s init, 3 min 34 s propagation, and **4.8 s to sort
-554 million exception records**), writing the 10.7 GiB `.ctb` — which means
+554 million exception records**), writing the 11.45 GB `.ctb` — which means
 compressing 309 GB of values at level 19 — takes 14 min 09 s, and reading the
 k = 5 values back costs 2 min 07 s. Against the original 11 h 41 min that is
-**3 hours saved**, on output 140x smaller.
+**3 hours saved**, on output 135x smaller.
 
-Peak RSS moved with it, to the **DTC pass** — 904 GB against pass 2's 747 GB,
-because it was the one phase holding four full bit-arrays at once. One of them
-has since been deleted (see *The working set*), which should bring the two
-phases within ~10 GB of each other; the 904 GB in the table is what the last
-full k = 6 run measured, and the reduction is so far confirmed only at k = 4.
+Peak RSS moved with it, to the **DTC pass** — 882 GiB against pass 2's 730,
+because it was the one phase holding four full bit-arrays at once. That drop,
+1,016 GiB to 882, was page cache rather than working set: both runs held the
+same 6 bits per position, and the newer one simply stopped mapping an output
+file whose resident pages had been counted. The first change to touch the
+working set itself came *after* this run (see *The working set*) and should
+take the DTC pass to ~739 GiB.
 
 Findings so far:
 
@@ -222,7 +225,7 @@ Thud_Endgames show   <dir> <side> <piece...>
   nothing held resident. On a compressed one it reads the stored DTC ≥ 2
   records instead and decompresses nothing at all, which is the whole table's
   worth of information about deep positions in a few MB: k = 4 drops from
-  192 ms and 1.44 GB resident to under a millisecond and 8.8 MB.
+  192 ms and 1.44 GiB resident to under a millisecond and 8.8 MiB.
   `show_max` (default 64) caps how many are printed, which matters at
   k ≤ 2 where the deepest DTC is 1 and shared by thousands.
 - **`demo <dir> <max_k>`** — picks a DTC-3 position and prints the optimal line.
@@ -238,7 +241,7 @@ Environment variables:
 | `THUD_TIMING=1` | per-phase timing, op counters, and RSS/peak-RSS for the solver |
 | `THUD_THREADS=n` | thread count for the solver's gang and for `verify`, `deepest`, `compress` and `compare` (default: hardware concurrency) |
 | `THUD_FULL=1` | enables the slow parts of `test` |
-| `THUD_CACHE_BLOCKS=n` | decompressed blocks cached per thread per compressed table (default 64, 64 KB each) |
+| `THUD_CACHE_BLOCKS=n` | decompressed blocks cached per thread per compressed table (default 64, 64 KiB each) |
 | `THUD_REUSE=1` | `solve` adopts classes already on disk instead of re-solving them |
 
 ## Source layout
@@ -394,22 +397,22 @@ accessors compile to inline array loads.
 
 (Historical note: an independent reference solver — full CSR successor graph
 plus value iteration — anchored the k ≤ 3 tables byte-exact and has since
-been retired; its graph for k = 4 would have needed ~150 GB, which is what
-motivated the retrograde design at ~2.5 GB peak. Its correctness role is now
+been retired; its graph for k = 4 would have needed ~150 GiB, which is what
+motivated the retrograde design at ~2.4 GiB peak. Its correctness role is now
 carried by the full-sweep verify trio in the test suite and by `verify`.)
 
 ## Compression
 
 `compress` converts a solved table to a v5 `.ctb`, which every consumer probes
 through the same `TableMap`. k = 4 goes from **1.84 GB to 9.70 MB (190x)** and
-k = 6 from **1.54 TB to 11 GB (~135x)**, against the ~10x the filesystem
+k = 6 from **1.54 TB to 11.45 GB (135x)**, against the ~10x the filesystem
 manages. The two regions want opposite
 treatment, and both choices were measured rather than assumed:
 
 - **Values are block-compressed.** Runs average only 9.6 positions at k = 4, so
   run-length coding wins a mere 2.2x; the redundancy is long-range repetition —
   whole troll-rank stretches recur across dwarf slots — which zstd over
-  independent 64 KB blocks (2¹⁸ positions) turns into 39x. The block holding
+  independent 64 KiB blocks (2¹⁸ positions) turns into 39x. The block holding
   position *i* is `i >> 18`, so there is no search and no cross-block state.
   Block size is the largest whose ratio reproduces across classes (k = 3 42.0x,
   k = 4 38.9x); bigger blocks measured better but not consistently, and cost
@@ -426,7 +429,7 @@ block. A per-thread LRU set of decompressed blocks absorbs that
 (`THUD_CACHE_BLOCKS`, default 64), which is enough to bring the k = 3 full
 verify sweep to 22.2 s against v4's 21.3 s — but only while the working set
 fits. **Where the v4 file still fits in RAM, v4 stays faster**: sampled k = 4
-verification is 93 s at 83 MB resident against 17 s at 1.81 GB. The trade only
+verification is 93 s at 83 MiB resident against 17 s at 1.81 GiB. The trade only
 turns over at k = 6, where v4's 1.23 TB dtc region cannot cache and every probe
 falls back to a major fault.
 
@@ -442,8 +445,8 @@ previous class block by block costs 6x in pass 1 and 20x in DTC init once the
 cache no longer covers it. So a compressed previous class is **decompressed
 once, up front**, into the same packed layout a v4 mapping would have handed
 over, and the solve proceeds at full speed. Only the value region is
-materialized, since the solver never reads a previous class's DTCs: 11.7 GB
-against the 58.6 GB v4 file it stands in for at k = 5, at roughly 1.4 GB/s.
+materialized, since the solver never reads a previous class's DTCs: 10.9 GiB
+in RAM against the 58.6 GB v4 file it stands in for at k = 5, at ~1.4 GB/s.
 A k = 4 solve off a compressed k = 3 matches the v4 timing to within noise and
 is byte-identical. `THUD_REUSE=1` is what adopts an existing class rather than
 re-solving it; the uncompressed file still wins when both are present, since it
@@ -458,7 +461,7 @@ lies, and the DTC pass hands over its **exception records** rather than an
 array, since it settles each position exactly once and never reads one back.
 At k = 6 that is 309 GB of value copy and 1.23 TB of dtc writing (99.89% of it
 the constant 1) that simply do not happen, along with the read of that region
-back for conversion — three hours of the run, and 112 GB off its peak RSS.
+back for conversion — three hours of the run, and 134 GiB off its peak RSS.
 
 The one thing standing between the two is ordering: the DTC pass settles in
 BFS order and the format wants index order. Records are packed one to a
@@ -541,7 +544,7 @@ k-generic code swept in full at k ≤ 5.
 mapping (`TableMap`), in either format and without loading either into RAM.
 For a v4 file, values are unpacked per access from the mapped 2-bit words and
 DTCs are read in place, so the resident footprint is evictable page cache and
-the 58.6 GB k = 5 table stays verifiable on a 32 GB machine. For a compressed
+the 58.6 GB k = 5 table stays verifiable on a 31.3 GiB machine. For a compressed
 one, values come from a per-thread cache of decompressed blocks and DTCs are
 derived — which costs a block decompression per scattered probe, so v4 remains
 the faster choice wherever it still fits in memory (see *Compression*).
@@ -557,7 +560,7 @@ sustained only 22,292 positions/s, about three busy cores' worth. A
 sweep near 640 days.
 
 Compression has since removed the memory half of that problem — the whole k = 6
-table is 11 GB and fits in RAM on any of these machines — but not the access
+table is 11.45 GB and fits in RAM on any of these machines — but not the access
 pattern, which was always the real obstacle. Scattered probes into a compressed
 table cost a block decompression apiece, so what remains is the same fix as
 before: batching the successor lookups and sorting them by index turns the
@@ -575,10 +578,12 @@ cannot change the fixpoint, and the output stays byte-identical to the
 sequential solver. k = 4 solves 9.6x faster on 12 threads and 51x faster
 on 128.
 
-**k = 7 is not a matter of patience.** At roughly 2.9 × 10¹³ folded positions
-it would need a ~24 TB anonymous working set and a ~36 TB table — about 25x
-the k = 6 run in every dimension at once. The family is computed as far as it
-is going to be, so what remains is about the tables that exist:
+**k = 7 is not a matter of patience.** At roughly 2.9 × 10¹³ folded positions —
+23x k = 6 — it would need a **~17 TiB anonymous working set**. Storage is no
+longer what stops it: the v4 table would have been ~36 TB, but v5 writes a few
+hundred GB and the dtc region does not exist. The memory is the wall, and the
+compute (~25x an 8 h 39 min run) is a month. The family is computed as far as
+it is going to be, so what remains is about the tables that exist:
 
 - **Full per-position verification of k = 6**, which needs the batched,
   index-sorted lookups described above to turn the verifier's random walk into
@@ -589,7 +594,7 @@ is going to be, so what remains is about the tables that exist:
 - **Compress the swept frontier bitmap.** Of any pass's two frontiers only the
   one being *swept* can be compressed: the other receives scattered mark bits,
   and a compressed block cannot take a random write. That takes the working set
-  from 6 bits per position to about 5, roughly 150 GB off k = 6's peak, for
+  from 5 bits per position to 4, roughly 144 GiB off k = 6's peak, for
   around a minute of zstd-1. `val` and the shadow beside it are four of those
   six bits and are scattered-access, so **17% is the ceiling** — enough to make
   k = 6 comfortable, nowhere near the ~25x k = 7 would need.
@@ -599,7 +604,7 @@ is going to be, so what remains is about the tables that exist:
   pass all sit at 5 bits per position — measured at k = 5, within 0.6 GiB of
   each other, and it is the up-pass that comes out on top. Compress the swept
   frontier in one and the next becomes the peak, for a gain of that fraction;
-  compress it in all three and they fall together to 4 bits, about 586 GB at
+  compress it in all three and they fall together to 4 bits, about 586 GiB at
   k = 6. In each the swept frontier is the only candidate — pass 2's
   shadow is scattered-access, and in the DTC pass `bcast` is read at arbitrary
   children. Two cautions: free the swept generation's compressed buffer
