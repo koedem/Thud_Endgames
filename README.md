@@ -591,34 +591,42 @@ it is going to be, so what remains is about the tables that exist:
   whole table in RAM — but it is not sufficient on its own: scattered probes
   into a compressed table cost a block decompression each, so the lookups
   still have to be sorted.
-- **Compress the swept frontier bitmap.** Of any pass's two frontiers only the
-  one being *swept* can be compressed: the other receives scattered mark bits,
-  and a compressed block cannot take a random write. That takes the working set
-  from 5 bits per position to 4, roughly 144 GiB off k = 6's peak, for
-  around a minute of zstd-1. `val` and the shadow beside it are four of those
-  six bits and are scattered-access, so **17% is the ceiling** — enough to make
-  k = 6 comfortable, nowhere near the ~25x k = 7 would need.
+### Shrinking the working set further — possible, not planned
 
-  **It has to be done in all three propagation phases.** The DTC pass used to
-  be the clear peak; with `newly_settled` gone the up-pass, pass 2 and the DTC
-  pass all sit at 5 bits per position — measured at k = 5, within 0.6 GiB of
-  each other, and it is the up-pass that comes out on top. Compress the swept
-  frontier in one and the next becomes the peak, for a gain of that fraction;
-  compress it in all three and they fall together to 4 bits, about 586 GiB at
-  k = 6. In each the swept frontier is the only candidate — pass 2's
-  shadow is scattered-access, and in the DTC pass `bcast` is read at arbitrary
-  children. Two cautions: free the swept generation's compressed buffer
-  *before* compressing the newly marked one, or the transition holds more than
-  it saves; and the payoff is set by the densest generation rather than the
-  average, so measure per-generation mark density first. That measurement is
-  the actual next step, and k = 5 is the right place to take it — same shape,
-  25x cheaper.
+**No longer urgent, and deliberately parked.** k = 5 fits a 32 GB desktop and
+k = 6 fits the big machines with room to spare; k = 7 is out of reach by 20x,
+which no bit-per-position saving closes. Nothing is waiting on this. Recorded
+here because the analysis is done and would otherwise have to be redone.
 
-Done since: the tables are compressed (see *Compression* and *Results*), every
-class `compare`d against its v4 file, `deepest` has been run at k = 6 — the
-DTC-61 position is in the findings above — and the solver now writes the
-compressed format directly, so no dtc region is built at all. That last change
-has been re-run end to end: k = 0..6 solved fresh on the server produce files
-**byte-identical** to the ones the old solve-then-convert path made, in 8 h 39
-min instead of 11 h 41 min. `deepest` at k = 5, whose 43 positions at DTC 37
-nobody has looked at either, is a two-second run away.
+The one compressible array is the **swept frontier**: of any pass's two, the
+other receives scattered mark bits, and a compressed block cannot take a random
+write. That would take the working set from 5 bits per position to 4 — about
+586 GiB at k = 6, roughly 144 GiB off the peak — for around a minute of
+zstd-1. `val` and the shadow beside it are three of the five bits and are
+scattered-access, so **that 20% is the ceiling**.
+
+It would have to be done in **all three propagation phases**. With
+`newly_settled` gone the up-pass, pass 2 and the DTC pass sit at 5 bits each,
+measured at k = 5 to be within 0.6 GiB of one another — compress one and the
+next becomes the peak, for a gain of that fraction. Two cautions if it is ever
+picked up: free the swept generation's compressed buffer *before* compressing
+the newly marked one, or the transition holds more than it saves; and the
+payoff is set by the densest generation rather than the average, so measure
+per-generation mark density first, at k = 5 rather than k = 6.
+
+A smaller one alongside it: `lastv` holds 2 bits over half the class, and pass
+2's values are nearly binary, so 1 bit may do — worth ~72 GiB, if the shadow
+turns out not to need the above-M states the up-pass writes. Unchecked.
+
+So the open work is verification, and the generation side is finished: the
+tables are compressed (see *Compression* and *Results*), every class
+`compare`d against its v4 file, the solver writes the compressed format
+directly with no dtc region built at all, and that path has been re-run end to
+end — k = 0..6 solved fresh produce files **byte-identical** to the ones
+solve-then-convert made, in 8 h 39 min instead of 11 h 41. The two working-set
+reductions since are confirmed byte-identical through k = 5 but have not been
+run at k = 6, so its 882 GiB row is the last figure taken and ~739 GiB the
+expectation.
+
+`deepest` at k = 5, whose 43 positions at DTC 37 nobody has looked at, is a
+two-second run away, and the k = 6 DTC-61 line above is still unexamined.
