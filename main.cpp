@@ -1557,6 +1557,7 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " deepest <dir> <k> [show_max]   (max-DTC positions; default shows 64)\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"
-                 "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show /tmp/thud_tb t D05 T18 T32 T35\n";
+                 "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show tables t Dh15 Tf12 Tf11 Ta10 Tm10\n"
+                 "                                                 (pieces are D/T plus a file a..o and a rank 1..15)\n";
     return 2;
 }
