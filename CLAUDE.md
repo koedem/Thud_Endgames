@@ -1,0 +1,497 @@
+# Working notes
+
+Everything about *how* this program works and *why* it is built this way. The
+README is the summary; this file is the record. If a design choice here looks
+arbitrary, it was measured — the numbers are kept so nobody has to re-derive
+them.
+
+## Build, run, and the checks that gate a change
+
+```
+cmake -DCMAKE_BUILD_TYPE=Release -B build && cmake --build build -j
+```
+
+Release matters: an unoptimized k=5 solve is hours, not minutes, so a bare
+`cmake -B build` defaults to Release rather than to no optimization.
+
+Three gates, cheapest first. Run them after any change to the solver, the
+writer, the reader, or the index:
+
+1. `./build/Thud_Endgames test` — the full self-test suite (~22 s). It solves
+   k = 0..2 both in RAM and to disk and runs the full-sweep verify trio at
+   k ≤ 2. `THUD_FULL=1` adds a full-index k=2 solve and fold cross-check.
+2. **Byte-identity**: `solve 3 <scratch>` must reproduce `tables/*.ctb`
+   exactly (`cmp`). The output is a function of the class alone — not of
+   thread count, not of interleaving — so any difference is a real defect.
+   This is the fastest way to catch a writer or solver regression.
+3. `verify <dir> <k> [samples]` — independent verification through the spec
+   code paths, exit code 0/1. Sampled is fine for a spot check (the default is
+   5,000,000 random positions); `samples = 0` is the full sweep, which
+   checkpoints itself and resumes.
+
+The committed `tables/` directory holds k = 0..5 for exactly this purpose.
+`deepest_6.txt` is the k=6 DTC-61 playout, and `*_solve_k6.log` are the solve
+logs — `newer_solve_k6.log` is the current one (peak 756,617 MB); the others
+are superseded runs, so do not quote numbers from them.
+
+## Conventions
+
+- **Units**: memory in binary (1 GiB = 2³⁰ B), file sizes in decimal
+  (1 GB = 10⁹ B). The two get mixed up easily — 287 GiB of k=6 values is
+  309 GB on disk, and both numbers appear.
+- **One table format.** v4 (packed values + a `uint8` dtc region) was deleted
+  along with its converter and comparison commands; the header rejects
+  anything but version 5. Do not reintroduce a second format without a reason
+  the README can state in one sentence.
+- Comments explain *why*, with the measurement that decided it. The codebase
+  is heavily commented by design; match that density.
+
+## Source layout
+
+| file | contents |
+|---|---|
+| `board.h/.cpp` | the octagonal board as a 225-byte array (`Void`/`Empty`/`Dwarf`/`Troll`/`Stone`), compile-time empty-board template, coordinate helpers, ASCII rendering |
+| `moves.h/.cpp` | the **spec** move generator (`generate_moves`), quiet un-move generator (`generate_unmoves`), and validated 1-dwarf fast paths used by the solver (`troll_can_capture_1d`, `quiet_moves_1d`, `quiet_unmoves_1d`); perft |
+| `index.h/.cpp` | compile-time geometry and binomial tables; `EndgameIndex` — plain combinatorial rank/unrank of (dwarf square, troll set, side to move), no symmetry |
+| `sym_index.h/.cpp` | `SymIndex` — the D4-folded index the solver runs on (~6.3× smaller), including `rank_all` for twin slots and `sym_transform` |
+| `solver.h` | `solve_endgame_retro` — the graph-free retrograde solver — plus its packed-storage primitives (`Pack2`, `Bit1`, `ValueView`) and `par_sort`/`par_sweep` |
+| `ctable.h/.cpp` | the table format: block-compressed values, derived DTC with a stored exception list, and `write_ctable`, which the solver hands its finished arrays to |
+| `tablebase.h/.cpp` | `TableMap`, the read-only mapping every consumer probes a table through, and the `Tablebase` probe API for arbitrary boards |
+| `main.cpp` | test suite, CLI commands, and the independent verifier |
+
+Environment variables:
+
+| variable | effect |
+|---|---|
+| `THUD_TIMING=1` | per-phase timing, op counters, and RSS/peak-RSS for the solver |
+| `THUD_THREADS=n` | thread count for the solver's gang — including the table writer and the previous-class decompression — and for `verify` and `deepest` (default: hardware concurrency) |
+| `THUD_FULL=1` | enables the slow parts of `test` |
+| `THUD_CACHE_BLOCKS=n` | decompressed blocks cached per thread per table (default 64, 64 KiB each) |
+| `THUD_MATERIALIZE=1` | `verify` decompresses both value regions into RAM up front instead of probing blocks — 2 bits per position of each class (0.34 GiB at k = 4, 10.9 at k = 5, 287 at k = 6) |
+| `THUD_VERIFY_CKPT=path` | where a full-sweep `verify` keeps its checkpoint (default `<dir>/verify_k<k>.ckpt`) |
+| `THUD_REUSE=1` | `solve` adopts classes already on disk instead of re-solving them |
+
+## The four-value theorem, and why everything is 2 bits
+
+Each position stores the optimal score margin from the dwarfs' point of view,
+a troll being worth 4 dwarfs. With `M = 1 − 4k` the no-progress value:
+
+- values **below** M are exactly `−4k` — the dwarf was caught without
+  converting. Any hurl first would put the line above M, because
+  `−4(k−1) = M + 3`;
+- values **above** M mean the dwarf forces a hurl and the game converts into
+  the solved 1-vs-(k−1) table.
+
+So every position of the class is worth one of `M−1`, `M`, `M+3`, `M+4`: a
+converting hurl can never be followed by a second conversion, because a troll
+landing next to the dwarf captures it in the same move, so no wall can ever
+close around a live dwarf. Every value-like array — the working array, the
+published-value shadows, the stored value region — is 2-bit codes indexing
+`VAL_DEC`. `value_code()` is the inverse and **throws** rather than
+mis-encode, so a value outside the set would disprove the theorem loudly
+instead of silently corrupting a table.
+
+DTC (distance to capture, in plies) rides alongside: the converting side
+drives toward the nearest value-preserving capture, the defender delays it,
+and `DTC = ∞` exactly when the value is M.
+
+## Solver
+
+`solve_endgame_retro` never stores the game graph. While solving class (1, k),
+**capturing moves never change value**: a troll capture ends the game (`−4k`)
+and a dwarf hurl converts into the already-solved (1, k−1) table. Only *quiet*
+moves stay inside the class, so backward propagation needs only the quiet
+un-move generator, and no capture array is stored at all — captures are
+grounded into the value array once at the start, and the one late consumer
+recomputes them on demand.
+
+1. **Pass 1** — ground every immediate capture directly in `val`, from local
+   piece-list tests (no move generation): can a troll step/shove next to the
+   dwarf (→ −4k), can the dwarf hurl onto an adjacent troll (→ best child
+   value from the k−1 table; every dwarf capture beats M, so the write also
+   marks the node). Afterwards each pass finds its seeds by scanning `val`
+   for entries off M.
+2. **Upward pass** — monotone-increasing propagation of the region *above* M
+   (dwarf converts). Seeds are `val > M` dwarf nodes; dwarf (max) predecessors
+   take an O(1) max-rule, troll (min) predecessors rise only when *all* quiet
+   children rose — detected by dirty-bit rescans against the published-value
+   shadow, not by counting. Empty for k ≤ 3; real from k = 4 (the corner
+   enclosures).
+3. **Pass 2** — monotone-decreasing propagation of the region *below* M
+   (dwarf caught), the mirror image and the bulk of the runtime: troll (min)
+   predecessors take an O(1) min-rule, dwarf (max) predecessors are
+   dirty-marked and rescanned. Because below-M values are binary (−4k or not),
+   every node changes value at most once.
+4. **DTC pass** — a second retrograde over value-preserving edges only, which
+   under generation order is an exact **BFS layering**: a node settles in the
+   generation matching its DTC. Converters (who minimize) settle the first
+   time any successor settles; defenders (who maximize) settle one layer after
+   the last of theirs, which is why settlements publish into a "broadcast"
+   bitmap only at generation end — a defender that saw a same-generation
+   settle would land one layer short. The deferral is free: the settles of a
+   generation are exactly the records each thread appended during it, so each
+   thread publishes its own slice at the boundary. The init sweep re-derives
+   each converter's best immediate capture on demand, since by now `val` is
+   ambiguous (pass 2 spread −4k to capture-less nodes, the up-pass may have
+   raised a node above its capture); DTC-1 nodes are globally minimal and are
+   published as final without ever entering a frontier.
+
+Two mechanisms make this fast and correct:
+
+- **Dirty-bit rescans.** In every pass the side whose bound moves *toward* the
+  incoming event needs no bookkeeping at all (an O(1) min-/max-rule update in
+  place), while the opposing side — which may only move once its *entire*
+  support has moved — is marked dirty in the next frontier and re-derives its
+  state from ground truth when drained. No per-node counters exist anywhere,
+  so a redundant mark is a no-op. Two things keep rescan volume in check:
+  marks are filtered through a 2-bit published-value shadow per changing side
+  (`lastv`, `lastv_up`), so a node is dirtied only when the changing child
+  actually sat on its min/max; and the frontier bitmap dedups marks within a
+  generation, while the propagation wave moves outward in layers, so a node's
+  supporters overwhelmingly change in the same one. At k = 4, pass 2's 9.6 G
+  mark events collapse into 613 M rescans — one per touched node plus ~zero
+  repeats.
+- **The twin-slot rule.** `SymIndex` deliberately does not dedup the residual
+  axis reflection, so a class whose dwarf sits on a mirror axis occupies *two*
+  slot codes. Every retro event must be delivered to **every** slot of the
+  predecessor's class (`rank_all`), never just the canonical one —
+  under-delivery starves a twin and wedges the fixpoint (a bug class the k=3
+  cross-check caught); over-delivery is self-healing.
+
+Propagation runs on a pair of frontier bitmaps swept in alternating
+generations rather than an explicit worklist. The passes are monotone
+fixpoints, so processing order cannot change the result; the bitmaps cap the
+scratch at a fixed 2 bits per position and are faster besides, since
+index-ordered sweeps are kinder to the cache than LIFO popping. No byte-wide
+scratch remains anywhere. Everything on the hot path works on piece lists
+(dwarf square + sorted troll squares) rather than boards: ranking, unranking
+(binary search over a binomial column), move/un-move enumeration and adjacency
+tests are a handful of coordinate compares, and the geometry and binomial
+tables are `constexpr`.
+
+Because all shared writes are monotone min/max updates or idempotent dirty
+marks, races cannot change the fixpoint — which is what makes the output
+byte-identical whatever the thread count. k = 4 solves 9.6x faster on 12
+threads and 51x faster on 128.
+
+The alternative does not fit, which is the whole reason for this design: an
+explicit successor graph with value iteration (it anchored the k ≤ 3 tables
+byte-exact before being retired) would have needed ~150 GiB at k = 4, against
+this solver's 0.91.
+
+### The working set
+
+Every array is sized in bits per position of the full class; at k = 6 one bit
+is 143.7 GiB. Only `val` and the two frontiers live for the whole solve:
+
+| array | bits/pos | live during |
+|---|--:|---|
+| `val` | 2 | everything |
+| `cur`, `nxt` frontiers | 1 + 1 | up-pass through the DTC pass |
+| `lastv_up` / `lastv` shadow | 1 | up-pass / pass 2 — never both |
+| `bcast` | 1 | DTC pass |
+
+Pass 1 runs at 2 bits and every pass after it at 5, plus the previous class's
+values (10.9 GiB at k = 6, held throughout — pass 1 and the DTC init both
+probe it) and the DTC records.
+
+Two of those scopes are narrower than they look, and both were widened for no
+reason until measurement said otherwise. Pass 1 queues nothing — every pass
+finds its own seeds by scanning `val` — so the frontiers are allocated after
+it and released after the DTC pass, the last thing that propagates. They are
+2 bits per position, 287 GiB at k = 6, and `Bit1` first-touches every page at
+construction (deliberately, to stripe them across the NUMA nodes), so held
+early they are not merely reserved but resident. Releasing them at the end
+also means the record sort claims its merge buffers, and the writer its block
+buffers, against `val` alone.
+
+The k = 6 column stood as a projection from this model until a re-solve
+measured it — the model's only out-of-sample test at scale, and the reason to
+read the bits/pos column as a description rather than a summary:
+
+| phase | bits/pos | k = 4 | k = 5 | k = 6 projected | k = 6 measured |
+|---|--:|--:|--:|--:|--:|
+| pass 1 | 2 | 400 MiB | 11.3 GiB | ~299 GiB | **298.9 GiB** |
+| up-pass | 5 | 927 MiB | **27.7 GiB** | ~730 GiB | **729.8 GiB** |
+| pass 2 | 5 | 927 MiB | 27.1 GiB | ~730 GiB | **729.9 GiB** |
+| DTC | 5 + records | 927 MiB | 27.6 GiB | ~739 GiB | **738.9 GiB** |
+
+Four phases, four projections, none off by more than 0.1 GiB. The profile is
+flat above pass 1 at both scales: the three propagation phases land within
+0.6 GiB of each other at k = 5, where the **up-pass** peaks, and within
+9.0 GiB at k = 6, where the DTC pass does by roughly the width of its 4.13 GiB
+of exception records. Which of the three leads is close to arbitrary.
+
+### k = 6 phase profile (`newer_solve_k6.log`)
+
+Total 8 h 34 min 54 s on 128 threads. pass 1 36 m 44 s | up-pass 43 m 10 s |
+**pass 2 6 h 43 m 41 s** | dtc-init 12 m 22 s | dtc-prop 1 m 14 s | dtc-sort
+4.7 s | table write 14 m 10 s | reading the k = 5 values back 3.6 s. Pass 2
+stays compute-bound: its operation count grew 25x from k = 5 against 26.3x
+more positions.
+
+## Table format
+
+Two measured properties of a solved table drive the layout, and both choices
+were measured rather than assumed:
+
+- **Values are block-compressed.** Runs average only 9.6 positions at k = 4,
+  so run-length coding wins a mere 2.2x; the redundancy is long-range
+  repetition — whole troll-rank stretches recur across dwarf slots — which
+  zstd over independent 64 KiB blocks (2¹⁸ positions) turns into 39x. The
+  block holding position *i* is `i >> 18`, so there is no search and no
+  cross-block state. Block size is the largest whose ratio reproduces across
+  classes (k = 3 42.0x, k = 4 38.9x); bigger blocks measured better but not
+  consistently, and cost proportionally more per cold probe. Level 19: the
+  format is written once and read many times.
+- **DTC is not stored at all.** `DTC = ∞` is exactly the `value == M` case the
+  value region already records, and of the remainder 99.9% are DTC 1. Only
+  DTC ≥ 2 is written out, as fixed-width 4-byte per-block records that can be
+  binary searched in place — 43,277 of them standing in for k = 4's 1.47
+  billion dtc bytes, a 14,000x reduction on that region. A packed 3-byte
+  record would save ~0.5 GB at k = 6 but caps DTC at 65 against an observed
+  maximum of 61 — too tight to build a format on. The record count equals the
+  solver's `settles` counter, so it doubles as a cross-check.
+
+The cost is that zstd has no partial decode: one cold probe costs a whole
+block (10.5 µs measured). A per-thread LRU set of decompressed blocks absorbs
+that (`THUD_CACHE_BLOCKS`, default 64) as long as the working set fits —
+enough for a k = 3 full verify sweep in 22.2 s, not enough for scattered
+probing of a large class, which is what `THUD_MATERIALIZE` is for. Index-
+ordered access is the case the format is built for: each block is decompressed
+once instead of once per probe, so streaming a whole class back is a
+seconds-scale operation on the gang (11.7 GB of k = 5 values in 3.6 s on 128
+threads).
+
+The solver would probe badly and sidesteps the question entirely. Its probes
+rank a k−1 position with the dwarf moved onto the captured troll's square, and
+the dwarf is the slowest-varying index coordinate, so consecutive sweep
+positions land in unrelated blocks — probing block by block costs 6x in pass 1
+and 20x in DTC init once the cache no longer covers it. So the previous class
+is **decompressed once, up front**, into a flat packed region. Only the value
+region is materialized, since the solver never reads a previous class's DTCs.
+The last class solved skips even that: nothing goes on to read those values,
+and at k = 6 the pass costs 287 GiB and 2 min 10 s. (`solve` still maps the
+finished file, so the header check still read-backs what it just wrote.)
+
+### Writing it straight from the solve
+
+The solver emits the format directly and no dtc region exists at any point.
+Both halves come out of the solve as they already are — the writer compresses
+the working 2-bit value array where it lies, and the DTC pass hands over its
+**exception records** rather than an array, since it settles each position
+exactly once and never reads one back. At k = 6 that is 309 GB of value copy
+and 1.23 TB of dtc writing (99.89% of it the constant 1) that simply do not
+happen: three hours of the run and 134 GiB off its peak RSS.
+
+The one thing standing between the two is ordering: the DTC pass settles in
+BFS order and the format wants index order. Records are packed one to a
+`uint64` — position in the high bits, dtc in the low 8 — so putting them in
+index order is a plain sort of those words, parallel over the gang
+(`par_sort`). Positions are unique, so the order is total: **re-solving a
+class writes a byte-identical file** regardless of how the threads
+interleaved. The suite checks it at k = 1; k = 5 has been solved on both
+machines, 12 threads and 128, for the same SHA-256 over 352,644,881 bytes and
+5,974,851 records. The sort is not the bottleneck anyone expects: 554 million
+records at k = 6 order in 4.7 s, against the 13 min 40 s DTC pass that
+generated them.
+
+With no dtc region to read back, the derived-DTC contract is proved by
+**counting**: seeds plus settles plus M-positions must account for every
+position, and the three sets provably cannot overlap (a seed never queues, a
+settled node is bcast-guarded). A mismatch throws rather than writing a table
+whose DTC cannot be reconstructed.
+
+## Verification
+
+**Bellman consistency alone cannot certify a table** — draw cycles admit
+consistent phantom fixpoints — but combined with the DTC recurrence and a
+behavioural playout it is grounded in real captures. That trio is the live
+correctness anchor. It deliberately uses only the spec paths
+(`generate_moves`, board-based canonical ranking), since none of the solver's
+fast paths can validate themselves. `verify` checks:
+
+- full-scan invariants: value range, "below M is exactly −4k", DTC finite ⟺
+  value ≠ M — fused with both histograms into one parallel sweep, since as
+  three single-threaded loops they cost 17.0 s at k = 4 and k = 6 has 837x the
+  positions (0.75 s on 12 threads after fusing, a 22.6x cut off a pass that
+  would otherwise have spent ~4 hours ahead of the k = 6 sweep with every
+  other thread idle);
+- per position (sampled or full sweep, multi-threaded): a one-ply **Bellman
+  recomputation**, the **DTC recurrence**, a **behavioural playout** (walk an
+  optimal line and confirm the capture lands at exactly DTC plies), and **twin
+  consistency** (all 8 symmetry transforms rank to slots with identical data);
+- the eight **corner-enclosure witnesses** at k = 4 (must be valued above M).
+
+A deliberately corrupted table (one value flipped) fails four independent
+checks. Every class has passed a full sweep, k = 6 included: all
+1,234,165,881,312 folded positions in a little over a day on 128 threads. k =
+4 passes in 19.6 minutes on 12 desktop threads with values materialized
+(1.27 M positions/s, 381 MB resident).
+
+The k = 6 sweep held ~15 M positions/s through the first half and ~11–12 M
+through the second, finishing at 25–26 hours. That shape is the index, not
+fatigue: `SymIndex` lays the dwarf-to-move half below the troll-to-move half,
+and a troll-to-move position generates far more moves — six trolls with shoves
+against one dwarf — so an index-ordered sweep gets steadily more expensive as
+it crosses the boundary.
+
+### The counters are predictions
+
+Two solver counters come from the propagation's own bookkeeping while the
+histograms come from the verifier's spec-path rescan, so they are independent
+statements about the finished table:
+
+- the up-pass `pops` count equals the number of positions valued above M;
+- the DTC `settles` count equals the number of positions with DTC ≥ 2.
+
+Both held exactly at k = 4 and k = 5, and were then used as genuine
+*predictions* for k = 6, stated from the solve log before the table was read
+back — 147,950,177,968 positions above M = −23, exactly 554,577,112 with
+DTC ≥ 2, and a maximum DTC of 61. The verifier's rescan reproduced all three.
+Agreement is strong evidence that every value landed in the slot it belonged
+in, since it would break under any ranking, packing, or 64-bit-index defect.
+It says nothing about the game logic, which a propagation flaw would corrupt
+in counter and table alike; that rests on the per-position trio, k-generic
+code, now swept in full at every k.
+
+### Materializing the values
+
+The per-position trio is the one workload the mapping is worst at. Sweeping in
+index order is perfectly sequential, but a Bellman recomputation probes
+*successors*, and those scatter across the whole index by construction — the
+dwarf square is the slowest-varying index coordinate, so a position's children
+live nowhere near it. Under block probing each cold successor costs a whole
+64 KiB decompression. **That access pattern, not compute, held the k = 6 sweep
+to 22,292 positions/s across 128 threads — about three busy cores' worth**,
+which put a full sweep near 640 days and was for a long time the reason k = 6
+had no full verification.
+
+`THUD_MATERIALIZE=1` removes it: both value regions are decompressed once into
+anonymous RAM, after which `value[i]` is a single array read. The DTC side
+needs nothing — it derives `DTC_INF` from the value and binary-searches the
+block's exception records, which are stored uncompressed and read straight out
+of the mapping (118 records per block on average at k = 6, about 470 bytes to
+search). It was never the compressed part.
+
+The region is backed by `MADV_HUGEPAGE` because at k = 6 it spans 75 million
+4 KiB pages and random probing into that many is a TLB problem before it is a
+bandwidth one. It is anonymous `mmap` rather than a vector, because a vector
+would zero 287 GiB before the decompression overwrote it.
+
+| k | values, k−1 + k | measured effect |
+|---|---|---|
+| 4 | 0.35 GiB | 5 M samples on 12 threads: **167.3 s → 24.6 s (6.8x)**, 112 → 381 MB resident |
+| 5 | 11.3 GiB | fits the 31.3 GiB desktop |
+| 6 | 298.3 GiB | the full sweep, on a 756 GiB server — 15 M positions/s |
+
+**22,292 positions/s became ~15 M** at k = 6, a ~670x change from a table that
+decodes identically either way. The extrapolation from k = 4 was pessimistic
+and instructively so: the guess was 3–6 days, on the theory that k = 4's
+0.35 GiB value array fits a big server's L3 while k = 6's 287 GiB cannot, so
+probe latency would dominate. It did not happen. The trio is dominated by move
+generation and ranking, not probe latency, once `MADV_HUGEPAGE` absorbs the
+TLB pressure — which is also why adding SMT threads does not help, and why
+sorting the probes into batches would be fighting for a small factor at the
+cost of exactly the independence from the solver's fast paths that makes
+`verify` worth trusting.
+
+Threads are worth measuring rather than assuming: on the desktop's 12 physical
+cores, 20 M scattered samples ran **15% faster on 12 threads than on 24**
+(613 k vs 532 k positions/s) — a workload already saturating its execution
+units gains nothing from a second thread per core and pays for it in cache
+pressure. On the server, where 128 threads *are* 128 physical cores, per-core
+throughput matched the desktop's almost exactly (117 k vs 106 k positions/s).
+
+### Checkpointing
+
+A full sweep of a large class is a multi-day run, so `verify` writes progress
+every minute and resumes from it. Progress is a **watermark** over
+2¹⁸-position chunks rather than the hand-out cursor: chunks are taken from an
+atomic and retire out of order, so the only thing safe to skip is the longest
+completed prefix. The full-scan invariant pass is banked too — at k = 6 it is
+a 1.43 h streaming read on its own.
+
+A checkpoint is adopted only if its stamp matches: the table file's size and
+mtime, **and the verifier binary's**. The binary is in there deliberately —
+the verifier is the artifact being trusted, so a rebuilt one has to re-earn
+its result rather than inherit a prefix some earlier code signed off on. A
+completed sweep deletes its checkpoint, so a finished prefix cannot be
+inherited either.
+
+## Results in detail
+
+Value histogram at k = 6 (M = −23): `−24: 345,218,517,161 | −23:
+740,997,186,183 | −20: 64,309,614,202 | −19: 83,640,563,766`, summing exactly
+to the class size. In every class the DTC histogram thins roughly
+geometrically with a strong odd-depth skew — forcing the *defender* into
+zugzwang is the rare step — and stays thin to the bottom: at k = 6, DTC 59
+holds 53 positions, DTC 60 holds 7, and a single position sits at DTC 61.
+
+- **One or two trolls can never catch a lone dwarf.** Every k ≤ 2 capture is
+  immediate; there are zero forced-but-not-immediate positions.
+- **Three trolls can**: 77 folded troll-to-move positions, max DTC 3.
+- **Four trolls hunt in earnest**: 25,445 such positions, max DTC 21. The
+  deepest is a pure caging pattern — `show <dir> t Dh15 Tf12 Tf11 Ta10 Tm10`.
+  One preparatory move (f12–g12) seals a two-square cage, the dwarf can only
+  shuttle f15↔g15, then the far troll marches a nine-step staircase from m10
+  to h13 while two trolls never move at all, and h13–g14 captures.
+- **k = 4 is the first class with an "upward" region**: positions above M that
+  are not direct conversion seeds. The minimal witnesses are the eight corner
+  squares with exactly four neighbours — four trolls occupying all four have
+  no capture but must vacate one, giving the dwarf a hurl. Three trolls can
+  never enclose this way, which is why k ≤ 3 has no such region. `verify`
+  checks these witnesses explicitly.
+- **k = 5's 43 deepest positions (DTC 37) are mostly a commute.** All are
+  troll to move and the dwarf stands on just three squares between them (h15,
+  g15, e14). Three trolls already form the cage; two stragglers walk across
+  the board to make the capture legal. `show <dir> t Dg15 Tj14 Tg12 Te11 Ta8
+  Tm8`.
+- **The hardest win in the family**, one folded slot out of 1.23 trillion:
+  `show <dir> t De13 Ti13 Td10 Tf10 Tc7 Tk7 Th4`, DTC 61, full playout in
+  `deepest_6.txt`. It is the k = 4 caging motif run **twice**. For 31 plies
+  the dwarf shuttles a three-square cycle in the top left while the troll from
+  k7 marches to g12 in a strict three-move cycle — one diagonal square per
+  three moves, in lockstep with the shuttle. Ply 31 (i13–h13) closes the cage
+  and the dwarf runs `f15 → a10`, five squares to the far side. The whole
+  construction is then rebuilt around a10 while the troll from h4 marches
+  g4→…→c8, until c8–c10 captures at b11 on ply 61. Two trolls never move at
+  all (f10, c7) and two move exactly once. Six trolls do not build a better
+  cage than four; they are needed because the dwarf can make them build it
+  twice, and the spare material covers the second corner's escape lines so
+  there is no third flight.
+- **The hunt gets steadily more decisive.** Caught-under-best-play climbs
+  21% → 24.6% → 28.0% over k = 4, 5, 6; the perpetual-draw share shrinks
+  71% → 65.2% → 60.0%; conversion via a hurl creeps up 8% → 10.2% → 12.0%.
+  Captures stay overwhelmingly immediate: 99.89% of the 493 billion decided
+  k = 6 positions have DTC = 1.
+
+## Status and non-goals
+
+The family is computed as far as it is going to be and every class is verified
+in full. **k = 7 is out of reach on memory alone**: ~2.9 × 10¹³ folded
+positions, 23x k = 6, needing a ~17 TiB anonymous working set. Storage is not
+the problem (a few hundred GB, no dtc region) and neither is compute (~25x an
+8 h 35 min run, about nine days) — there is simply no machine.
+
+One open *question* is cheap rather than large: the conjecture that **7 trolls
+may be the critical number that covers the whole board**, making the class
+near-constant-value with DTC carrying all the information. Settling it does
+not need the class solved — fix seven troll squares and search only the
+reachable subgraph. Evidence points the other way: the drawn share falls only
+~5 points per class (so ~55% at k = 7), and in k = 6's deepest line two of the
+six trolls never move while two more move once, which suggests marginal trolls
+buy coverage rather than a qualitatively better cage.
+
+One efficiency idea is recorded so the analysis need not be redone, though
+nothing waits on it: the **swept frontier** of each propagation phase could be
+held compressed (the other frontier takes scattered mark bits and cannot),
+taking the working set from 5 bits per position to 4 — roughly 144 GiB off the
+k = 6 peak — for about a minute of zstd-1. It would have to be done in all
+three propagation phases, since they sit within 9 GiB of each other and
+compressing one just makes the next the peak. Two traps: free the swept
+generation's compressed buffer *before* compressing the newly marked one, or
+the transition holds more than it saves; and the payoff is set by the densest
+generation rather than the average, so measure per-generation mark density
+first, at k = 5 rather than k = 6. `val` and its shadow are three of the five
+bits and are scattered-access, so ~20% is this idea's ceiling.
