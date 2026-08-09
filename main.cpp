@@ -590,11 +590,11 @@ static int run_tests() {
     verify_dtc(s1, s0, 1);
     verify_dtc(s2, s1, 2);
 
-    // ---- File-backed output: the writer path (solve straight into a mapped
-    // v4 table file, chaining prev through the previous file's packed value
-    // region) must produce byte-for-byte what save_table writes. ----
+    // ---- File-backed output: the emitting solve (which writes the table file
+    // straight out of the finished solve, chaining prev through the previous
+    // file's decompressed value region) must reproduce the in-RAM solve. ----
+    const std::string dir = scratch_dir() + "/thud_tb_selftest";
     {
-        const std::string dir = scratch_dir() + "/thud_tb_selftest";
         std::filesystem::create_directories(dir);
         auto file_bytes = [](const std::string& p) {
             std::ifstream f(p, std::ios::binary);
@@ -602,24 +602,25 @@ static int run_tests() {
         };
         // The emitting solve is the production path: it never builds either
         // dense array, so what it writes has to be checked against the in-RAM
-        // solve that does. Both classes go through it, k=1 because it is the
-        // first with any decided position at all.
-        Table w0, w1;
-        auto solve_to_ctb = [&](int k, ValueView prev) {
-            return solve_endgame_retro<SymIndex>(
-                k, prev,
+        // solve that does. k=0..2 all go through it -- k=1 is the first class
+        // with any decided position at all, and k=2 leaves a family on disk
+        // for the persistence checks below.
+        std::vector<std::uint64_t> prev; // values reach the solver decompressed
+        auto solve_to_ctb = [&](int k, ValueView pv) {
+            Table t = solve_endgame_retro<SymIndex>(
+                k, pv,
                 [&](const std::uint64_t* words, std::uint64_t,
                     const std::vector<std::uint64_t>& recs) {
                     write_ctable(ctable_path(dir, k), k, SymIndex(k).size(), words, recs);
                 });
+            TableMap(ctable_path(dir, k)).decompress_values(prev);
+            return t;
         };
-        w0 = solve_to_ctb(0, ValueView{});
-        std::vector<std::uint64_t> prev0; // v5 values reach the solver decompressed
-        {
-            TableMap pm(ctable_path(dir, 0));
-            pm.decompress_values(prev0);
-        }
-        w1 = solve_to_ctb(1, ValueView(prev0.data(), 0));
+        const Table w0 = solve_to_ctb(0, ValueView{});
+        const std::vector<std::uint64_t> prev0 = prev;
+        const Table w1 = solve_to_ctb(1, ValueView(prev0.data(), 0));
+        const std::vector<std::uint64_t> prev1 = prev;
+        solve_to_ctb(2, ValueView(prev1.data(), 1));
         check(w0.value.empty() && w0.dtc.empty() &&
               w1.value.empty() && w1.dtc.empty(),
               "emitting solve keeps Table storage external");
@@ -636,10 +637,6 @@ static int run_tests() {
         solve_to_ctb(1, ValueView(prev0.data(), 0));
         check(!ref1.empty() && ref1 == file_bytes(ctable_path(dir, 1)),
               "re-solving writes a byte-identical .ctb (k=1)");
-        save_table(s1, table_path(dir, 1));
-        Table l1 = load_table(table_path(dir, 1));
-        check(l1.value == s1.value && l1.dtc == s1.dtc,
-              "v4 pack/unpack round-trips through load_table (k=1)");
     }
 
     // Optional: the full (unfolded) k=2 solve + fold cross-check at k=2.
@@ -664,14 +661,8 @@ static int run_tests() {
         check(m2, "k=2: sym solver matches full solver (500k sample)");
     }
 
-    // Persistence + probe round-trip.
+    // Persistence + probe round-trip, over the k=0..2 files written above.
     {
-        const std::string dir = scratch_dir() + "/thud_tb_selftest";
-        std::filesystem::create_directories(dir);
-        save_table(s0, table_path(dir, 0));
-        save_table(s1, table_path(dir, 1));
-        save_table(s2, table_path(dir, 2));
-
         Tablebase tb;
         tb.load(dir, 2);
         bool map_ok = tb.table(2).size() == s2.value.size();
@@ -723,32 +714,25 @@ static int cmd_solve(int max_k, const std::string& dir) {
     // Each class is compressed straight out of the finished solve: the writer
     // reads the working value array where it lies and takes the DTC records
     // the pass emitted, so nothing is copied and no dtc region exists at any
-    // point. The previous class's values are read back through a read-only
-    // mapping of its finished file (demand-paged, evictable), decompressed
-    // once up front. THUD_REUSE=1 adopts a class that is already on disk
-    // instead of solving it; off by default so a plain `solve` regenerates.
+    // point. The previous class's values are read back from its finished file,
+    // decompressed once up front. THUD_REUSE=1 adopts a class that is already
+    // on disk instead of solving it; off by default so a plain `solve`
+    // regenerates.
     const bool reuse = [] {
         const char* e = std::getenv("THUD_REUSE");
         return e && *e == '1';
     }();
 
     std::unique_ptr<TableMap>  prev_map;
-    std::vector<std::uint64_t> prev_words; // only when the previous class is compressed
+    std::vector<std::uint64_t> prev_words;
     ValueView                  prev_view;
 
-    // A compressed previous class is decompressed once, up front, into the
-    // same packed layout a v4 mapping would have handed over -- so the solve
-    // itself runs at full speed and never touches a compressed block. Only the
-    // value region is materialized (the solver never reads a previous class's
-    // DTCs), which is a fraction of the v4 file it stands in for.
+    // The previous class is decompressed once, up front, into a flat packed
+    // region -- so the solve itself runs at full speed and never touches a
+    // compressed block. Only the value region is materialized: the solver
+    // never reads a previous class's DTCs.
     auto adopt = [&](const std::string& path) {
         prev_map = std::make_unique<TableMap>(path);
-        if (!prev_map->compressed()) {
-            prev_words.clear();
-            prev_words.shrink_to_fit();
-            prev_view = prev_map->value_view();
-            return;
-        }
         const auto t = sclock::now();
         prev_map->decompress_values(prev_words);
         prev_view = ValueView(prev_words.data(), prev_map->k());
@@ -760,12 +744,7 @@ static int cmd_solve(int max_k, const std::string& dir) {
     for (int k = 0; k <= max_k; ++k) {
         const auto          start = sclock::now();
         const std::uint64_t S     = SymIndex(k).size();
-        // Prefer the uncompressed file when both exist: it needs no
-        // decompression pass and its pages are evictable page cache rather
-        // than anonymous memory.
-        const std::string have = std::filesystem::exists(table_path(dir, k))
-                                     ? table_path(dir, k)
-                                     : ctable_path(dir, k);
+        const std::string   have  = ctable_path(dir, k);
         if (reuse && std::filesystem::exists(have)) {
             adopt(have);
             if (prev_map->k() != k || prev_map->size() != S)
@@ -937,8 +916,8 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     if (k < 1) { std::cerr << "verify: need k >= 1\n"; return 2; }
     // Mapped, not loaded: nothing is decoded into RAM, so tables far larger
     // than memory verify fine (the working set is evictable page cache).
-    const std::string tab_path = open_table_path(dir, k);
-    TableMap prev(open_table_path(dir, k - 1));
+    const std::string tab_path = ctable_path(dir, k);
+    TableMap prev(ctable_path(dir, k - 1));
     TableMap tab(tab_path);
     SymIndex idx(k), prev_idx(k - 1);
     const std::uint64_t S = idx.size();
@@ -1273,12 +1252,12 @@ static std::string show_args(const Board& b, Side stm) {
 // Report the deepest positions of class k -- those with the largest finite DTC,
 // the hardest wins in the class.
 //
-// This streams the mapped dtc region and nothing else: no value lookups, no
-// unranking, no move generation inside the scan. So it costs one sequential
-// pass over k's dtc bytes and holds only an evictable page-cache window, which
-// is what makes it usable where cmd_probe is not -- k = 6's dtc region is
-// 1.23 TB, far past any RAM, but the scan stays bounded by read bandwidth and
-// runs on a small machine as happily as on a large one.
+// The table stores exactly the DTC >= 2 positions and derives the rest, so this
+// reads those records and nothing else: no block is decompressed, no value is
+// looked up, and no move is generated. That is what makes it usable where
+// cmd_probe is not -- at k = 6 it is a read of a few GB rather than a sweep of
+// 1.23 trillion positions, and it runs on a small machine as happily as on a
+// large one.
 //
 // Positions at the maximum are counted exhaustively, but only the first
 // `show_max` are kept and printed: for k <= 2 the deepest DTC is 1 and is
@@ -1295,17 +1274,13 @@ static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
         if (const long v = std::strtol(e, nullptr, 10); v > 0)
             nt = std::clamp(unsigned(v), 1u, 1024u);
 
-    // A compressed table stores exactly the DTC >= 2 positions and derives the
-    // rest, so the deepest ones are found by reading those records -- no block
-    // is decompressed and nothing else is looked at. At k=6 that turns a
-    // 1.23 TB sweep of the dtc region into a read of a few GB of records.
-    // A table with no records has its maximum at DTC 1 (k <= 2), which only
-    // the position sweep can enumerate; those classes are small, so it just
-    // falls through to it.
-    const bool via_records = t.compressed() && t.exception_count() > 0;
+    // A table with no records has its maximum at DTC 1 (k <= 2), which only a
+    // position sweep can enumerate; those classes are small, so it just falls
+    // through to one.
+    const bool via_records = t.exception_count() > 0;
     const std::uint64_t NB = t.block_count();
 
-    std::cout << "scanning " << open_table_path(dir, k) << " ("
+    std::cout << "scanning " << ctable_path(dir, k) << " ("
               << (via_records ? std::to_string(t.exception_count()) + " stored DTC>=2 records"
                               : std::to_string(S) + " positions")
               << ")\n";
@@ -1549,155 +1524,6 @@ static int cmd_demo(const std::string& dir, int max_k) {
     return 0;
 }
 
-// Convert a solved v4 table to the v5 compressed format. The v4 file is left
-// alone: it stays the byte-exact reference every solver change is gated on.
-static int cmd_compress(const std::string& dir, int k, int level) {
-    const std::string in  = table_path(dir, k);
-    const std::string out = ctable_path(dir, k);
-    std::cout << "compressing " << in << " -> " << out << " (level " << level << ")\n";
-
-    const CompressStats s = compress_table(in, out, level);
-
-    auto pct = [&](std::uint64_t b) { return 100.0 * double(b) / double(s.out_bytes); };
-    auto bpp = [&](std::uint64_t b) { return 8.0 * double(b) / double(s.positions); };
-
-    std::cout << "\n  positions   " << s.positions << " in " << s.nblocks << " blocks\n"
-              << "  v4 payload  " << s.in_bytes << " bytes\n"
-              << "  v5 total    " << s.out_bytes << " bytes  ("
-              << double(s.in_bytes) / double(s.out_bytes) << "x, " << bpp(s.out_bytes)
-              << " bits/position)\n"
-              << "    values    " << s.value_bytes << " bytes  (" << pct(s.value_bytes)
-              << "%, " << bpp(s.value_bytes) << " bits/pos, largest block "
-              << s.max_block << " B, " << s.raw_blocks << " stored raw)\n"
-              << "    dtc       " << s.exc_bytes << " bytes  (" << pct(s.exc_bytes)
-              << "%, " << s.exc_count << " exceptions = "
-              << 100.0 * double(s.exc_count) / double(s.positions) << "% of positions)\n"
-              << "    directory " << s.dir_bytes << " bytes  (" << pct(s.dir_bytes) << "%)\n"
-              << "\n  " << s.ms << " ms\n";
-    return 0;
-}
-
-// Content-identity gate for the compressed format: every position must decode
-// through TableMap to exactly what the v4 file holds. This is what licenses
-// deleting a .tb -- and since a deleted .tb can never be compared again, it is
-// afterwards the only ongoing evidence that the reader is right for the class
-// whose reference is gone. Keep the small tables so it stays runnable, and
-// re-run it after any change to the writer, the reader, or the codec.
-//
-// The sweep is index-ordered, so each compressed block is decompressed once
-// rather than per probe; a full comparison costs a streaming read, not the
-// random-access price the same positions would pay in any other order.
-static int cmd_compare(const std::string& dir, int k, std::uint64_t samples) {
-    const std::string p4 = table_path(dir, k);
-    const std::string p5 = ctable_path(dir, k);
-    if (!std::filesystem::exists(p4) || !std::filesystem::exists(p5))
-        throw std::runtime_error("compare needs both " + p4 + " and " + p5);
-
-    const TableMap a(p4), b(p5);
-    if (a.compressed() || !b.compressed())
-        throw std::runtime_error("compare expects a v4 file and a v5 file");
-    if (a.k() != k || b.k() != k || a.size() != b.size())
-        throw std::runtime_error("the two files disagree on k or size");
-
-    const std::uint64_t S = a.size();
-    // Sampling strides rather than picking at random so the scan stays
-    // sequential: scattered probes would decompress a block apiece.
-    const std::uint64_t stride =
-        samples ? std::max<std::uint64_t>(1, S / std::max<std::uint64_t>(1, samples)) : 1;
-
-    unsigned nt = std::max(1u, std::thread::hardware_concurrency());
-    if (const char* e = std::getenv("THUD_THREADS"))
-        if (const long v = std::strtol(e, nullptr, 10); v > 0)
-            nt = std::clamp(unsigned(v), 1u, 1024u);
-
-    std::cout << "comparing " << p4 << "\n      vs. " << p5 << "\n  " << S
-              << " positions, "
-              << (stride > 1 ? "every " + std::to_string(stride) + "th" : "all")
-              << ", " << nt << " threads\n";
-
-    std::atomic<std::uint64_t> cursor{0}, checked{0}, vbad{0}, dbad{0}, deep{0};
-    std::mutex                 mu;
-    std::vector<std::string>   firsts;
-    constexpr std::uint64_t    CHUNK = 1u << 22;
-    const auto                 t0    = sclock::now();
-
-    // A corrupt block makes the reader throw. That is a comparison result, not
-    // a crash, so it is caught here and reported rather than left to escape a
-    // worker and terminate the process.
-    std::atomic<bool> threw{false};
-    auto worker = [&] {
-      try {
-        for (;;) {
-            const std::uint64_t lo = cursor.fetch_add(CHUNK, std::memory_order_relaxed);
-            if (lo >= S) break;
-            const std::uint64_t hi = std::min(S, lo + CHUNK);
-            std::uint64_t n = 0, nv = 0, nd = 0, ndeep = 0;
-            for (std::uint64_t p = (lo + stride - 1) / stride * stride; p < hi;
-                 p += stride) {
-                ++n;
-                const int va = a.value[p], vb = b.value[p];
-                const Dtc da = a.dtc[p], db = b.dtc[p];
-                if (va != vb || da != db) {
-                    if (va != vb) ++nv;
-                    if (da != db) ++nd;
-                    const std::lock_guard lk(mu);
-                    if (firsts.size() < 10)
-                        firsts.push_back("    position " + std::to_string(p) +
-                                         ": v4 value " + std::to_string(va) + " dtc " +
-                                         std::to_string(int(da)) + " | v5 value " +
-                                         std::to_string(vb) + " dtc " +
-                                         std::to_string(int(db)));
-                }
-                if (da != DTC_INF && da >= 2) ++ndeep;
-            }
-            checked.fetch_add(n, std::memory_order_relaxed);
-            vbad.fetch_add(nv, std::memory_order_relaxed);
-            dbad.fetch_add(nd, std::memory_order_relaxed);
-            deep.fetch_add(ndeep, std::memory_order_relaxed);
-        }
-      } catch (const std::exception& e) {
-        threw.store(true, std::memory_order_relaxed);
-        const std::lock_guard lk(mu);
-        if (firsts.size() < 10) firsts.push_back(std::string("    read failed: ") + e.what());
-        cursor.store(S, std::memory_order_relaxed); // stop the other workers
-      }
-    };
-    {
-        std::vector<std::jthread> pool;
-        pool.reserve(nt - 1);
-        for (unsigned t = 1; t < nt; ++t) pool.emplace_back(worker);
-        worker();
-    }
-
-    std::cout << "  checked " << checked.load() << " positions in " << ms_since(t0)
-              << " ms\n";
-    for (const std::string& s : firsts) std::cout << s << '\n';
-    // The counts below cover only what was reached, so say so when a read
-    // failure cut the sweep short rather than reporting OK on an empty result.
-    if (threw.load())
-        std::cout << "[FAIL] table decodes end to end (sweep stopped early)\n";
-    const bool ok = vbad.load() == 0 && dbad.load() == 0;
-    std::cout << (vbad.load() == 0 ? "[ OK ] " : "[FAIL] ") << "values identical over "
-              << checked.load() << " positions (" << vbad.load() << " mismatches)\n"
-              << (dbad.load() == 0 ? "[ OK ] " : "[FAIL] ") << "DTCs identical over "
-              << checked.load() << " positions (" << dbad.load() << " mismatches)\n";
-
-    // Only a full sweep sees every stored record, so the count cross-check --
-    // against a number the solver printed before either file existed -- is
-    // meaningful there alone.
-    bool exc_ok = true;
-    if (stride == 1 && !threw.load()) {
-        exc_ok = (deep.load() == b.exception_count());
-        std::cout << (exc_ok ? "[ OK ] " : "[FAIL] ") << "stored DTC>=2 records "
-                  << b.exception_count() << " == positions with DTC>=2 "
-                  << deep.load() << "  (the solver's settles counter)\n";
-    }
-
-    const bool pass = ok && exc_ok && !threw.load();
-    std::cout << (pass ? "COMPARE PASSED\n" : "COMPARE FAILED\n");
-    return pass ? 0 : 1;
-}
-
 int main(int argc, char** argv) {
     const std::string cmd = (argc >= 2) ? argv[1] : "test";
     try {
@@ -1706,12 +1532,6 @@ int main(int argc, char** argv) {
         if (cmd == "verify" && argc >= 4)
             return cmd_verify(argv[2], std::stoi(argv[3]),
                               argc >= 5 ? std::stoull(argv[4]) : 5000000ULL);
-        if (cmd == "compress" && argc >= 4)
-            return cmd_compress(argv[2], std::stoi(argv[3]),
-                                argc >= 5 ? std::stoi(argv[4]) : 19);
-        if (cmd == "compare" && argc >= 4)
-            return cmd_compare(argv[2], std::stoi(argv[3]),
-                               argc >= 5 ? std::stoull(argv[4]) : 0ULL);
         if (cmd == "probe" && argc >= 4) return cmd_probe(argv[2], std::stoi(argv[3]));
         if (cmd == "deepest" && argc >= 4)
             return cmd_deepest(argv[2], std::stoi(argv[3]),
@@ -1728,8 +1548,6 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " test\n"
                  "  " << argv[0] << " solve <max_k> <dir>\n"
                  "  " << argv[0] << " verify <dir> <k> [samples]     (samples 0 = full sweep; default 5M)\n"
-                 "  " << argv[0] << " compress <dir> <k> [level]     (v4 -> v5 compressed; default level 19)\n"
-                 "  " << argv[0] << " compare  <dir> <k> [samples]   (v5 vs v4 content identity; default full sweep)\n"
                  "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " deepest <dir> <k> [show_max]   (max-DTC positions; default shows 64)\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"

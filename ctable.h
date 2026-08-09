@@ -7,7 +7,8 @@
 
 namespace thud {
 
-// The v5 compressed table format.
+// The compressed table format (version 5 in the header; earlier formats are
+// not readable).
 //
 // Two measured properties of a solved 1-vs-k table drive the layout:
 //
@@ -25,16 +26,15 @@ namespace thud {
 //    99.9% are DTC 1. Only DTC >= 2 is written out, as a per-block list.
 //    At k=4 that is 43,277 records standing in for 1.47 billion dtc bytes.
 //
-// Together these take k=4 from 1.84 GB to ~9.6 MB. The solver writes this
-// format directly (write_ctable): its DTC pass emits the records themselves,
-// so no dtc region is ever built to be thrown away -- at k=6 that is 1.23 TB
-// neither written nor read back. `compress` remains for converting the v4
-// tables that were solved before the format existed.
+// Together these take k=4 from the 1.84 GB the same data costs unpacked to
+// ~9.6 MB. The solver writes the format directly (write_ctable): its DTC pass
+// emits the records themselves, so no dtc region is ever built to be thrown
+// away -- at k=6 that is 1.23 TB neither written nor read back.
 //
 // File layout (all little-endian, offsets absolute):
 //
-//   CHeader                     magic stamped LAST, as v4 does, so an
-//                               interrupted run leaves an unreadable file
+//   CHeader                     magic stamped LAST, so an interrupted run
+//                               leaves an unreadable file
 //   compressed value blocks     concatenated, in block order
 //   block directory             nblocks+1 u64 file offsets; block b spans
 //                               [dir[b], dir[b+1]), and a length equal to the
@@ -62,7 +62,7 @@ inline constexpr unsigned CT_EXC_DTC_MASK  = 0xFFu;
 inline constexpr std::uint32_t CT_VERSION   = 5;
 inline constexpr std::uint32_t CT_CODEC_ZSTD = 1;
 
-// Header of a v5 file. Fixed 72 bytes, no padding.
+// File header. Fixed 72 bytes, no padding.
 struct CHeader {
     char          magic[4];     // "THUD"; zeroed until the file is complete
     std::uint32_t version;      // CT_VERSION
@@ -77,23 +77,15 @@ struct CHeader {
     std::uint64_t exc_dir_off;
     std::uint64_t exc_count;
 };
-static_assert(sizeof(CHeader) == 72, "v5 header must be exactly 72 bytes");
+static_assert(sizeof(CHeader) == 72, "the file header must be exactly 72 bytes");
 
 struct CompressStats {
-    std::uint64_t positions   = 0;
-    std::uint64_t in_bytes    = 0;
-    std::uint64_t out_bytes   = 0;
-    std::uint64_t value_bytes = 0; // compressed blocks only
-    std::uint64_t dir_bytes   = 0; // both directories
-    std::uint64_t exc_bytes   = 0;
-    std::uint64_t exc_count   = 0;
-    std::uint64_t nblocks     = 0;
-    std::uint64_t max_block   = 0; // largest compressed block, bytes
-    std::uint64_t raw_blocks  = 0; // blocks that did not compress
-    std::uint64_t ms          = 0;
+    std::uint64_t out_bytes = 0;
+    std::uint64_t exc_count = 0;
+    std::uint64_t ms        = 0;
 };
 
-// Write a v5 file from a finished solve: `values` is the packed 2-bit region
+// Write a table file from a finished solve: `values` is the packed 2-bit region
 // exactly as the solver left it, `recs` its DTC >= 2 exceptions, dtc_rec-packed
 // and ascending (solve_endgame_retro's exc_out). Blocks are compressed on a
 // thread gang (THUD_THREADS overrides) and written in index order.
@@ -102,16 +94,7 @@ CompressStats write_ctable(const std::string& out_path, int k, std::uint64_t S,
                            const std::vector<std::uint64_t>& recs,
                            int level = 19, unsigned threads = 0);
 
-// Convert a v4 table to v5, for the tables that predate the format. Also the
-// one place the derived-dtc contract can still be checked position by
-// position rather than by counting: every position is tested for
-// `dtc == DTC_INF <=> value == M`, and a violation throws instead of
-// producing a table whose dtc cannot be reconstructed.
-CompressStats compress_table(const std::string& in_path, const std::string& out_path,
-                             int level = 19, unsigned threads = 0);
-
-// Conventional path for the compressed k-troll table inside a directory.
-// Distinct from table_path()'s .tb so both formats can share a directory.
+// Conventional path for the k-troll table inside a directory.
 std::string ctable_path(const std::string& dir, int k);
 
 } // namespace thud

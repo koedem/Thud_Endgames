@@ -5,8 +5,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -25,107 +23,26 @@ namespace thud {
 
 namespace {
 
-constexpr char     MAGIC[4] = {'T', 'H', 'U', 'D'};
-constexpr uint32_t VERSION  = 4; // v4: packed 2-bit value codes ((size+31)/32
-                                 // uint64 words, code c = M + {-1,0,3,4}[c],
-                                 // pad codes = 1) then uint8 dtc[]. Older
-                                 // versions are not readable; regenerate (or
-                                 // resurrect the loaders from git history).
+constexpr char MAGIC[4] = {'T', 'H', 'U', 'D'};
 
-// Packed value words for one table (the v4 on-disk layout; identical to the
-// solver's working Pack2 representation, including the pad-code fill).
+// Packed value words for one table (identical to the solver's working Pack2
+// representation, including the pad-code fill).
 std::uint64_t value_words(std::uint64_t size) { return (size + 31) / 32; }
-
-struct Header {
-    char          magic[4];
-    std::uint32_t version;
-    std::int32_t  k;
-    std::uint64_t size;
-};
 
 } // namespace
 
-void save_table(const Table& t, const std::string& path) {
-    std::ofstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open for write: " + path);
-
-    Header h{};
-    std::memcpy(h.magic, MAGIC, 4);
-    h.version = VERSION;
-    h.k       = t.k;
-    h.size    = t.value.size();
-    f.write(reinterpret_cast<const char*>(&h), sizeof(h));
-
-    // Pack the values to the 2-bit code layout (value_code throws on any
-    // value outside the four-value set, so a bad table cannot be saved).
-    const int M = 1 - 4 * t.k;
-    std::vector<std::uint64_t> words(value_words(h.size),
-                                     0x5555555555555555ULL); // pad codes = 1
-    for (std::uint64_t i = 0; i < h.size; ++i) {
-        const unsigned sh = unsigned(i & 31) << 1;
-        std::uint64_t& w  = words[i >> 5];
-        w = (w & ~(3ULL << sh)) |
-            (std::uint64_t(value_code(t.value[i], M)) << sh);
-    }
-    f.write(reinterpret_cast<const char*>(words.data()),
-            static_cast<std::streamsize>(words.size() * sizeof(std::uint64_t)));
-    f.write(reinterpret_cast<const char*>(t.dtc.data()),
-            static_cast<std::streamsize>(t.dtc.size() * sizeof(Dtc)));
-    if (!f) throw std::runtime_error("write failed: " + path);
-}
-
-Table load_table(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open for read: " + path);
-
-    Header h{};
-    f.read(reinterpret_cast<char*>(&h), sizeof(h));
-    if (!f || std::memcmp(h.magic, MAGIC, 4) != 0)
-        throw std::runtime_error("not a Thud tablebase: " + path);
-    if (h.version != VERSION)
-        throw std::runtime_error("unsupported tablebase version: " + path);
-
-    const std::uint64_t expected = SymIndex(h.k).size();
-    if (h.size != expected)
-        throw std::runtime_error("size mismatch for k=" + std::to_string(h.k) +
-                                 " in " + path);
-
-    Table t;
-    t.k = h.k;
-    t.value.resize(h.size);
-    t.dtc.resize(h.size);
-    // Decode the packed value codes in chunks, then the flat dtc bytes.
-    const int M = 1 - 4 * h.k;
-    constexpr std::uint64_t CHUNKW = 1u << 17; // words per read (4M codes)
-    std::vector<std::uint64_t> wbuf(std::min(value_words(h.size), CHUNKW));
-    std::uint64_t at = 0;
-    for (std::uint64_t w0 = 0; w0 < value_words(h.size); w0 += CHUNKW) {
-        const std::uint64_t n = std::min(CHUNKW, value_words(h.size) - w0);
-        f.read(reinterpret_cast<char*>(wbuf.data()),
-               static_cast<std::streamsize>(n * sizeof(std::uint64_t)));
-        for (std::uint64_t i = 0; i < n; ++i)
-            for (unsigned sh = 0; sh < 64 && at < h.size; sh += 2)
-                t.value[at++] =
-                    static_cast<Value>(M + VAL_DEC[(wbuf[i] >> sh) & 3u]);
-    }
-    f.read(reinterpret_cast<char*>(t.dtc.data()),
-           static_cast<std::streamsize>(h.size * sizeof(Dtc)));
-    if (!f) throw std::runtime_error("truncated tablebase: " + path);
-    return t;
-}
-
 namespace detail {
 
-// One decompressed v5 block, owned by one thread. Slots are handed out by a
+// One decompressed block, owned by one thread. Slots are handed out by a
 // process-wide counter and never shared, so the probe path needs no locking.
 struct BlockCache {
     // A single cached block is not enough: a Bellman recomputation probes
     // successors that scatter across the index, and with one way every one of
-    // them evicts the last, which measured 21x slower than v4 at k=2. An LRU
-    // set absorbs that -- the sweep's own block stays resident while the
-    // successor probes cycle through the rest -- but only while the working
-    // set fits, so the way count is tunable (THUD_CACHE_BLOCKS) against the
-    // 64 KB per way per thread it costs.
+    // them evicts the last, which measured 21x slower at k=2 than reading a
+    // flat value region. An LRU set absorbs that -- the sweep's own block
+    // stays resident while the successor probes cycle through the rest -- but
+    // only while the working set fits, so the way count is tunable
+    // (THUD_CACHE_BLOCKS) against the 64 KB per way per thread it costs.
     explicit BlockCache(unsigned ways)
         : ids(ways, ~std::uint64_t(0)), stamps(ways, 0), words(ways),
           dctx(ZSTD_createDCtx()) {
@@ -174,43 +91,15 @@ TableMap::TableMap(const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("cannot open for read: " + path);
 
-    // Both formats open with the same magic followed by a version, so one
-    // read decides which header to trust.
+    // A magic-and-version prefix, checked before the rest of the header is
+    // trusted. Older formats are not readable; regenerate (or resurrect their
+    // loaders from git history).
     struct { char magic[4]; std::uint32_t version; } tag{};
     if (::read(fd, &tag, sizeof tag) != static_cast<ssize_t>(sizeof tag) ||
         std::memcmp(tag.magic, MAGIC, 4) != 0) {
         ::close(fd);
         throw std::runtime_error("not a Thud tablebase: " + path);
     }
-
-    if (tag.version == VERSION) {
-        Header h{};
-        if (::pread(fd, &h, sizeof h, 0) != static_cast<ssize_t>(sizeof h)) {
-            ::close(fd);
-            throw std::runtime_error("truncated tablebase: " + path);
-        }
-        if (h.size != SymIndex(h.k).size()) {
-            ::close(fd);
-            throw std::runtime_error("size mismatch for k=" + std::to_string(h.k) +
-                                     " in " + path);
-        }
-        k_       = h.k;
-        m_       = 1 - 4 * k_;
-        size_    = h.size;
-        words_n_ = value_words(size_);
-        bytes_   = sizeof(Header) + words_n_ * sizeof(std::uint64_t) +
-                   size_ * sizeof(Dtc);
-        void* m = ::mmap(nullptr, bytes_, PROT_READ, MAP_SHARED, fd, 0);
-        ::close(fd); // the mapping keeps the file alive
-        if (m == MAP_FAILED) throw std::runtime_error("cannot mmap: " + path);
-        map_   = static_cast<char*>(m);
-        vflat_ = true; // v4 stores the packed region flat; probes read it in place
-        words_ = reinterpret_cast<const std::uint64_t*>(map_ + sizeof(Header));
-        dtcb_  = reinterpret_cast<const Dtc*>(map_ + sizeof(Header) +
-                                              words_n_ * sizeof(std::uint64_t));
-        return;
-    }
-
     if (tag.version != CT_VERSION) {
         ::close(fd);
         throw std::runtime_error("unsupported tablebase version: " + path);
@@ -225,21 +114,20 @@ TableMap::TableMap(const std::string& path) {
     }
     if (h.codec != CT_CODEC_ZSTD || h.block_shift != CT_BLOCK_SHIFT) {
         ::close(fd);
-        throw std::runtime_error("unsupported v5 codec or block size: " + path);
+        throw std::runtime_error("unsupported codec or block size: " + path);
     }
     if (h.size != SymIndex(h.k).size()) {
         ::close(fd);
         throw std::runtime_error("size mismatch for k=" + std::to_string(h.k) +
                                  " in " + path);
     }
-    k_          = h.k;
-    m_          = 1 - 4 * k_;
-    size_       = h.size;
-    words_n_    = value_words(size_);
-    nblocks_    = h.nblocks;
-    exc_n_      = h.exc_count;
-    compressed_ = true;
-    bytes_      = static_cast<std::uint64_t>(st.st_size);
+    k_       = h.k;
+    m_       = 1 - 4 * k_;
+    size_    = h.size;
+    words_n_ = value_words(size_);
+    nblocks_ = h.nblocks;
+    exc_n_   = h.exc_count;
+    bytes_   = static_cast<std::uint64_t>(st.st_size);
     void* m = ::mmap(nullptr, bytes_, PROT_READ, MAP_SHARED, fd, 0);
     ::close(fd);
     if (m == MAP_FAILED) throw std::runtime_error("cannot mmap: " + path);
@@ -255,26 +143,13 @@ TableMap::~TableMap() {
     if (vmat_) ::munmap(vmat_, vmat_bytes_);
 }
 
-const std::uint64_t* TableMap::packed_values() const {
-    if (compressed_)
-        throw std::runtime_error("packed_values() needs an uncompressed (v4) table");
-    return words_;
-}
-
-ValueView TableMap::value_view() const {
-    if (compressed_)
-        throw std::runtime_error("value_view() needs an uncompressed (v4) table; "
-                                 "use decompress_values() for a compressed one");
-    return ValueView(words_, k_);
-}
-
 void TableMap::decompress_values(std::vector<std::uint64_t>& out, unsigned threads) const {
     out.resize(words_n_);
     decompress_into(out.data(), threads);
 }
 
 void TableMap::materialize_values(unsigned threads) {
-    if (vflat_) return; // v4, or already materialized
+    if (vmat_) return; // already materialized
 
     const std::uint64_t bytes = words_n_ * sizeof(std::uint64_t);
     // Anonymous rather than a vector: the vector would zero the whole region
@@ -298,8 +173,6 @@ void TableMap::materialize_values(unsigned threads) {
 
     vmat_       = static_cast<std::uint64_t*>(p);
     vmat_bytes_ = bytes;
-    words_      = vmat_;
-    vflat_      = true;
     // block() is unreachable now, so the per-thread LRU sets are dead weight:
     // 64 ways x 64 KB per thread is 512 MB across 128 threads.
     slots_.clear();
@@ -307,8 +180,8 @@ void TableMap::materialize_values(unsigned threads) {
 }
 
 void TableMap::decompress_into(std::uint64_t* out, unsigned threads) const {
-    if (vflat_ || !compressed_) {
-        std::memcpy(out, words_, words_n_ * sizeof(std::uint64_t));
+    if (vmat_) { // already decompressed once; copy rather than redo the work
+        std::memcpy(out, vmat_, words_n_ * sizeof(std::uint64_t));
         return;
     }
 
@@ -362,7 +235,7 @@ void TableMap::decompress_into(std::uint64_t* out, unsigned threads) const {
 
 void TableMap::block_exceptions(std::uint64_t b, std::vector<DtcException>& out) const {
     out.clear();
-    if (!compressed_ || b >= nblocks_) return;
+    if (b >= nblocks_) return;
     constexpr std::uint32_t OFF_MASK = (1u << CT_EXC_DTC_SHIFT) - 1;
     const std::uint64_t     p0       = b << CT_BLOCK_SHIFT;
     out.reserve(edir_[b + 1] - edir_[b]);
@@ -422,15 +295,14 @@ const std::uint64_t* TableMap::block(std::uint64_t b) const {
 }
 
 int TableMap::value_at(std::uint64_t i) const {
-    if (vflat_) // v4, or a v5 table whose values have been materialized
-        return m_ + VAL_DEC[(words_[i >> 5] >> ((i & 31) << 1)) & 3u];
+    if (vmat_) // materialized: a plain read out of the decompressed region
+        return m_ + VAL_DEC[(vmat_[i >> 5] >> ((i & 31) << 1)) & 3u];
     const std::uint64_t* w = block(i >> CT_BLOCK_SHIFT);
     const std::uint64_t  j = i & (CT_BLOCK_POS - 1);
     return m_ + VAL_DEC[(w[j >> 5] >> ((j & 31) << 1)) & 3u];
 }
 
 Dtc TableMap::dtc_at(std::uint64_t i) const {
-    if (!compressed_) return dtcb_[i];
     // Everything the value region already implies is derived rather than
     // stored: a no-progress position has no capture at all, and of the rest
     // all but a few in ten thousand capture immediately.
@@ -451,20 +323,11 @@ Dtc TableMap::dtc_at(std::uint64_t i) const {
     return 1;
 }
 
-std::string table_path(const std::string& dir, int k) {
-    return dir + "/thud_1vK_" + std::to_string(k) + ".tb";
-}
-
-std::string open_table_path(const std::string& dir, int k) {
-    const std::string c = ctable_path(dir, k);
-    return std::filesystem::exists(c) ? c : table_path(dir, k);
-}
-
 void Tablebase::load(const std::string& dir, int max_k) {
     tables_.clear();
     tables_.reserve(max_k + 1);
     for (int k = 0; k <= max_k; ++k)
-        tables_.push_back(std::make_unique<TableMap>(open_table_path(dir, k)));
+        tables_.push_back(std::make_unique<TableMap>(ctable_path(dir, k)));
 }
 
 bool Tablebase::has(int troll_count) const {

@@ -87,8 +87,8 @@ struct Table {
 
 // The four-value theorem: every (1 dwarf, k trolls) position is worth
 // M + one of these offsets, where M = 1-4k is the no-progress margin. The
-// 2-bit codes used throughout (working arrays and the v4 file format) index
-// this table; value_code() is the inverse and THROWS -- rather than
+// 2-bit codes used throughout (the working arrays and the stored value region)
+// index this table; value_code() is the inverse and THROWS -- rather than
 // mis-encode -- on any value outside the set, which would disprove the
 // theorem.
 inline constexpr int VAL_DEC[4] = {-1, 0, 3, 4};
@@ -166,7 +166,7 @@ inline void par_sort(std::vector<std::uint64_t>& v) {
 
 // Fixed-size array of 2-bit codes, 32 per uint64 word. The retrograde solver
 // stores every value-like array this way. The trailing pad codes of the last
-// word keep their fill value, so equal contents give equal words (the v4 file
+// word keep their fill value, so equal contents give equal words (the file
 // format relies on that for reproducible files).
 class Pack2 {
 public:
@@ -241,8 +241,8 @@ private:
 };
 
 // Read-only view of a solved class's values: either borrowed from an in-RAM
-// Table (int8) or from a packed 2-bit value region -- a mapped v4 table file,
-// or one decompressed out of a v5 file (see TableMap). Feeds the previous
+// Table (int8) or from a packed 2-bit value region, as decompressed out of a
+// table file (see TableMap::decompress_values). Feeds the previous
 // class's values into a solve and backs all probing of mapped tables.
 // Decoding is a shift-mask-add; this is the solver's hot path, so it stays
 // two cases and nothing indirect. A default-constructed (empty) view is only
@@ -1142,11 +1142,11 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
     report("dtc-sort", t_phase);
 
     // The stored records are only a complete description of DTC if every
-    // other position really is INF-because-M or 1-because-decided. That was
-    // checked position-by-position while `compress` still read a v4 dtc
-    // region to convert; with no such region left to read, the counts are the
-    // proof, and they are exact -- a seed never queues and a settled node is
-    // guarded by bcast, so the three sets cannot overlap.
+    // other position really is INF-because-M or 1-because-decided. No dtc
+    // region is ever built, so there is nothing to check position by position;
+    // the counts are the proof instead, and they are exact -- a seed never
+    // queues and a settled node is guarded by bcast, so the three sets cannot
+    // overlap.
     if (n_seed + recs.size() + n_inf != S)
         throw std::runtime_error(
             "DTC partition incomplete: " + std::to_string(n_inf) + " INF + " +

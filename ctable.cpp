@@ -16,8 +16,7 @@
 
 #include <zstd.h>
 
-#include "solver.h"    // Dtc, DTC_INF
-#include "tablebase.h" // TableMap
+#include "solver.h" // dtc_rec accessors
 
 namespace thud {
 
@@ -65,23 +64,24 @@ unsigned thread_count(unsigned requested) {
     return nt;
 }
 
-// Shared body of the two writers. Everything except where a block's DTC
-// records come from is common: `block_exc(b, e)` fills e with block b's
-// records, either by scanning a v4 dtc region or by slicing the solver's.
-template <class BlockExc>
-CompressStats emit_ctable(const std::string& out_path, int k, std::uint64_t S,
-                          const std::uint64_t* values, int level, unsigned nt,
-                          BlockExc&& block_exc) {
+} // namespace
+
+std::string ctable_path(const std::string& dir, int k) {
+    return dir + "/thud_1vK_" + std::to_string(k) + ".ctb";
+}
+
+CompressStats write_ctable(const std::string& out_path, int k, std::uint64_t S,
+                           const std::uint64_t* values,
+                           const std::vector<std::uint64_t>& recs,
+                           int level, unsigned threads) {
     using clock = std::chrono::steady_clock;
-    const auto t0 = clock::now();
+    const auto     t0 = clock::now();
+    const unsigned nt = thread_count(threads);
 
     const std::uint64_t TW = (S + 31) / 32; // packed value words
     const std::uint64_t NB = (S + CT_BLOCK_POS - 1) / CT_BLOCK_POS;
 
     CompressStats st;
-    st.positions = S;
-    st.nblocks   = NB;
-    st.in_bytes  = sizeof(std::uint64_t) * TW + S; // what v4 would have cost
 
     Out     o(out_path);
     CHeader h{}; // magic stays zeroed until the file is complete
@@ -125,7 +125,7 @@ CompressStats emit_ctable(const std::string& out_path, int k, std::uint64_t S,
                 const std::uint64_t b = base + j;
 
                 // Values: compress the packed words verbatim, so a decoded
-                // block is bit-identical to the v4 region it came from.
+                // block is bit-identical to the region the solver left behind.
                 const std::uint64_t w0   = b * CT_BLOCK_WORDS;
                 const std::size_t   rawn = std::size_t(std::min(CT_BLOCK_WORDS, TW - w0)) *
                                            sizeof(std::uint64_t);
@@ -142,8 +142,20 @@ CompressStats emit_ctable(const std::string& out_path, int k, std::uint64_t S,
                 if (c >= rawn) cbuf[j].assign(raw, raw + rawn);
                 else           cbuf[j].assign(scratch.data(), scratch.data() + c);
 
+                // DTC: the records are sorted by position, so a block's are a
+                // contiguous span and each worker finds its own by bisection --
+                // no partitioning pass, and blocks stay independent.
+                // dtc_rec(p, 0) is below every real record for p, because a
+                // stored dtc is at least 2.
+                const std::uint64_t p0 = b * CT_BLOCK_POS;
+                const auto lo = std::lower_bound(recs.begin(), recs.end(), dtc_rec(p0, 0));
+                const auto hi = std::lower_bound(recs.begin(), recs.end(),
+                                                 dtc_rec(p0 + CT_BLOCK_POS, 0));
                 ebuf[j].clear();
-                block_exc(b, ebuf[j], fail);
+                for (auto it = lo; it != hi; ++it)
+                    ebuf[j].push_back(
+                        static_cast<std::uint32_t>(dtc_rec_pos(*it) - p0) |
+                        (static_cast<std::uint32_t>(dtc_rec_dtc(*it)) << CT_EXC_DTC_SHIFT));
             }
             ZSTD_freeCCtx(cctx);
         };
@@ -157,19 +169,12 @@ CompressStats emit_ctable(const std::string& out_path, int k, std::uint64_t S,
         if (failed.load(std::memory_order_relaxed)) throw std::runtime_error(err);
 
         for (std::uint64_t j = 0; j < cnt; ++j) {
-            const std::uint64_t rawn =
-                std::size_t(std::min(CT_BLOCK_WORDS, TW - (base + j) * CT_BLOCK_WORDS)) *
-                sizeof(std::uint64_t);
-            if (cbuf[j].size() == rawn) ++st.raw_blocks;
-            st.max_block = std::max<std::uint64_t>(st.max_block, cbuf[j].size());
             o.put(cbuf[j].data(), cbuf[j].size());
             dir.push_back(o.off());
             exc.insert(exc.end(), ebuf[j].begin(), ebuf[j].end());
             edir.push_back(exc.size());
         }
     }
-
-    st.value_bytes = o.off() - sizeof(CHeader);
 
     h.dir_off = o.off();
     o.put(dir.data(), dir.size() * sizeof(std::uint64_t));
@@ -179,8 +184,6 @@ CompressStats emit_ctable(const std::string& out_path, int k, std::uint64_t S,
     o.put(edir.data(), edir.size() * sizeof(std::uint64_t));
 
     st.exc_count = exc.size();
-    st.exc_bytes = exc.size() * sizeof(std::uint32_t);
-    st.dir_bytes = (dir.size() + edir.size()) * sizeof(std::uint64_t);
     st.out_bytes = o.off();
 
     std::memcpy(h.magic, "THUD", 4);
@@ -196,64 +199,6 @@ CompressStats emit_ctable(const std::string& out_path, int k, std::uint64_t S,
     st.ms = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count());
     return st;
-}
-
-} // namespace
-
-std::string ctable_path(const std::string& dir, int k) {
-    return dir + "/thud_1vK_" + std::to_string(k) + ".ctb";
-}
-
-CompressStats compress_table(const std::string& in_path, const std::string& out_path,
-                             int level, unsigned threads) {
-    TableMap src(in_path);
-    if (src.compressed())
-        throw std::runtime_error("already compressed: " + in_path);
-    const std::uint64_t S = src.size();
-    const int           M = 1 - 4 * src.k();
-
-    // Read the records out of the v4 dtc region, checking as it goes that the
-    // region really is reconstructible. Only this path can still make that
-    // check position-by-position, because only this path has a stored dtc to
-    // compare against; a direct write proves the same partition by counting
-    // (see solve_endgame_retro).
-    auto from_v4 = [&](std::uint64_t b, std::vector<std::uint32_t>& e, auto&& fail) {
-        const std::uint64_t p0 = b * CT_BLOCK_POS;
-        const std::uint64_t p1 = std::min(S, p0 + CT_BLOCK_POS);
-        for (std::uint64_t p = p0; p < p1; ++p) {
-            const Dtc  d   = src.dtc[p];
-            const bool inf = (d == DTC_INF);
-            if (inf != (src.value[p] == M)) {
-                fail("DTC_INF <=> value == M violated at position " + std::to_string(p));
-                return;
-            }
-            if (inf || d == 1) continue;
-            e.push_back(static_cast<std::uint32_t>(p - p0) |
-                        (static_cast<std::uint32_t>(d) << CT_EXC_DTC_SHIFT));
-        }
-    };
-    return emit_ctable(out_path, src.k(), S, src.packed_values(), level,
-                       thread_count(threads), from_v4);
-}
-
-CompressStats write_ctable(const std::string& out_path, int k, std::uint64_t S,
-                           const std::uint64_t* values,
-                           const std::vector<std::uint64_t>& recs,
-                           int level, unsigned threads) {
-    // The records are sorted by position, so a block's are a contiguous span
-    // and the gang can find its own by bisection -- no partitioning pass, and
-    // blocks stay independent. dtc_rec(p, 0) is below every real record for p
-    // because a stored dtc is at least 2.
-    auto from_recs = [&](std::uint64_t b, std::vector<std::uint32_t>& e, auto&&) {
-        const std::uint64_t p0 = b * CT_BLOCK_POS;
-        const auto lo = std::lower_bound(recs.begin(), recs.end(), dtc_rec(p0, 0));
-        const auto hi = std::lower_bound(recs.begin(), recs.end(),
-                                         dtc_rec(p0 + CT_BLOCK_POS, 0));
-        for (auto it = lo; it != hi; ++it)
-            e.push_back(static_cast<std::uint32_t>(dtc_rec_pos(*it) - p0) |
-                        (static_cast<std::uint32_t>(dtc_rec_dtc(*it)) << CT_EXC_DTC_SHIFT));
-    };
-    return emit_ctable(out_path, k, S, values, level, thread_count(threads), from_recs);
 }
 
 } // namespace thud

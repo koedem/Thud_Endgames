@@ -7,44 +7,29 @@
 
 #include "board.h"
 #include "moves.h"
-#include "solver.h" // Table
+#include "solver.h" // Dtc, VAL_DEC
 
 namespace thud {
 
-// On-disk persistence for a SymIndex-indexed "1 dwarf vs k trolls" table in
-// the uncompressed v4 format. Nothing produces v4 any more -- solves write
-// v5 directly (see write_ctable) -- but the tables solved before the format
-// existed are still read through TableMap, and `compress` still converts
-// them, so the reader and this in-RAM pair stay.
-void  save_table(const Table& t, const std::string& path);
-Table load_table(const std::string& path);
+namespace detail { struct BlockCache; } // per-thread probe scratch (tablebase.cpp)
 
-namespace detail { struct BlockCache; } // per-thread v5 scratch (tablebase.cpp)
-
-// One stored DTC >= 2 record of a v5 table: an absolute position and its DTC.
-// Everything else is derived, so these records are the whole of what the
-// format knows about distance -- which makes them the fastest way to answer
-// questions about deep positions, since reaching them needs no decompression.
+// One stored DTC >= 2 record: an absolute position and its DTC. Everything
+// else is derived, so these records are the whole of what the format knows
+// about distance -- which makes them the fastest way to answer questions about
+// deep positions, since reaching them needs no decompression.
 struct DtcException {
     std::uint64_t position;
     Dtc           dtc;
 };
 
-// Read-only mapping of a finished table file, v4 or v5 — the format is taken
-// from the header, and every consumer probes both the same way.
+// Read-only mapping of a finished table file (see ctable.h for the layout).
 //
-// Neither format is decoded into RAM by default (materialize_values() is the
-// opt-in exception, for scattered probing). For v4, `value[i]` unpacks the 2-bit
-// region and `dtc[i]` reads the uint8 region in place, so the resident
-// footprint is demand-paged, evictable page cache. For v5, `value[i]`
-// decompresses the containing block into a per-thread cache (one block, kept
-// until another is asked for) and `dtc[i]` derives DTC_INF from the value,
+// Nothing is decoded into RAM by default (materialize_values() is the opt-in
+// exception, for scattered probing): `value[i]` decompresses the containing
+// block into a per-thread cache and `dtc[i]` derives DTC_INF from the value,
 // defaults to 1, and binary-searches the block's exception records for the
-// rest. Probes stay subscripts in both cases, so callers — including the
-// verifier's templates, which also accept an in-RAM Table — need not care.
-//
-// This is also how class k-1's values are fed to the class-k solve without
-// holding them in anonymous RAM (see value_view(), v4-only for now).
+// rest. Probes stay subscripts, so callers — including the verifier's
+// templates, which also accept an in-RAM Table — need not care.
 class TableMap {
 public:
     explicit TableMap(const std::string& path);
@@ -74,25 +59,17 @@ public:
 
     int           k()          const { return k_; }
     std::uint64_t size()       const { return size_; }
-    bool          compressed() const { return compressed_; }
 
-    // Stored DTC >= 2 records; 0 for v4, where nothing is derived. Equal to
-    // the solver's `settles` counter, so it doubles as a cross-check.
+    // Stored DTC >= 2 records. Equal to the solver's `settles` counter, so it
+    // doubles as a cross-check.
     std::uint64_t exception_count() const { return exc_n_; }
     std::uint64_t block_count() const { return nblocks_; }
 
     // The records stored for block b, in index order, replacing `out`. Reads
     // them straight from the mapping: no block is decompressed, so a scan of
     // every deep position in the table costs the records alone rather than
-    // the whole value region. Yields nothing for v4, which stores none.
+    // the whole value region.
     void block_exceptions(std::uint64_t b, std::vector<DtcException>& out) const;
-
-    // The packed 2-bit region the v5 compressor recompresses verbatim. v4 only.
-    const std::uint64_t* packed_values() const;
-
-    // The previous-class input the solver takes, over the mapped region. v4
-    // only; a compressed table is fed to a solve through decompress_values().
-    ValueView value_view() const;
 
     // Decompresses the value region once into anonymous RAM and probes it
     // there afterwards, so `value[i]` becomes a single array read and no block
@@ -112,14 +89,13 @@ public:
     // 10.9 at k=5 -- so it is for machines that have it, not a default. The
     // region is backed by MADV_HUGEPAGE: at k=6 it spans 75 million 4 KiB
     // pages, and random probing into that many is a TLB problem before it is a
-    // bandwidth one. No-op for a v4 table, which is already flat, and
-    // idempotent. Not thread-safe against concurrent probes -- call it before
-    // fanning out.
+    // bandwidth one. Idempotent, and not thread-safe against concurrent
+    // probes -- call it before fanning out.
     void materialize_values(unsigned threads = 0);
 
     // Decompresses the whole value region into `out` (resized to the packed
-    // word count), reproducing exactly the words a v4 file stores, so the
-    // result can be read as a plain packed region at full speed.
+    // word count), so the result can be read as a plain packed region at full
+    // speed.
     //
     // This is how a compressed table feeds a solve. Probing it block by block
     // would be far slower: the solver ranks a k-1 position with the dwarf
@@ -128,8 +104,8 @@ public:
     // unrelated blocks and each probe would pay a whole decompression. One
     // streaming pass up front costs a couple of seconds and removes the
     // question. Only the value region is decompressed -- the solver never
-    // needs a previous class's DTCs -- so this is a fraction of the v4 file it
-    // replaces: 11.7 GB against 58.6 GB at k = 5. v4 tables simply copy.
+    // needs a previous class's DTCs -- so it costs 2 bits per position of the
+    // previous class, 11.7 GB at k = 5.
     void decompress_values(std::vector<std::uint64_t>& out, unsigned threads = 0) const;
 
 private:
@@ -147,32 +123,19 @@ private:
     int           k_           = 0;
     int           m_           = 0; // the no-progress margin, 1 - 4k
     char*         map_         = nullptr;
-    bool          compressed_  = false;
-    // Whether value probes can read words_ directly: true for v4, and for a
-    // v5 table once materialize_values() has run. False means block probing.
-    bool          vflat_       = false;
 
-    const std::uint64_t* words_ = nullptr; // packed value region, flat
-    const Dtc*           dtcb_  = nullptr; // v4: dtc region
-
-    std::uint64_t* vmat_       = nullptr;  // materialized value region, if any
+    // The decompressed value region, once materialize_values() has run: while
+    // it is null, value probes go through the per-thread block cache.
+    std::uint64_t* vmat_       = nullptr;
     std::uint64_t  vmat_bytes_ = 0;
 
-    std::uint64_t        exc_n_   = 0;     // v5
+    std::uint64_t        exc_n_   = 0;
     std::uint64_t        nblocks_ = 0;
     const std::uint64_t* dir_     = nullptr;
     const std::uint32_t* exc_     = nullptr;
     const std::uint64_t* edir_    = nullptr;
     mutable std::vector<std::unique_ptr<detail::BlockCache>> slots_;
 };
-
-// Conventional path for the k-troll table inside a directory.
-std::string table_path(const std::string& dir, int k);
-
-// The table a consumer should open: the compressed one when it exists, the
-// v4 file otherwise. Both probe identically, so the choice is purely about
-// which fits in memory.
-std::string open_table_path(const std::string& dir, int k);
 
 // A mapped family of "1 dwarf vs t trolls" tables, queryable by position.
 class Tablebase {

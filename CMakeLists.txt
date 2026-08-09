@@ -18,7 +18,7 @@ add_executable(Thud_Endgames main.cpp board.cpp moves.cpp index.cpp sym_index.cp
 find_package(Threads REQUIRED)
 target_link_libraries(Thud_Endgames PRIVATE Threads::Threads)
 
-# libzstd backs the v5 compressed table format -- the one dependency beyond
+# libzstd backs the compressed table format -- the one dependency beyond
 # the standard library. Prefer pkg-config, fall back to a plain search.
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
@@ -31,7 +31,7 @@ else()
     find_library(ZSTD_LIBRARY NAMES zstd)
     if(NOT ZSTD_INCLUDE_DIR OR NOT ZSTD_LIBRARY)
         message(FATAL_ERROR
-                "libzstd with headers is required for the v5 compressed table format.\n"
+                "libzstd with headers is required for the compressed table format.\n"
                 "  Debian/Ubuntu: sudo apt install libzstd-dev\n"
                 "  Fedora/RHEL:   sudo dnf install libzstd-devel")
     endif()
