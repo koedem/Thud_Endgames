@@ -64,7 +64,7 @@ Memory is in binary units (1 GiB = 2³⁰ B), file sizes in decimal (1 GB = 10�
 | 3 | 36,845,172 | 2.1 s | 27 MiB | 46.1 MB | 221 kB | 208x |
 | 4 | 1,473,806,880 | 1.9 min | 0.91 GiB | 1.84 GB | 9.70 MB | 190x |
 | 5 | 46,867,058,784 | 15.0 min | 27.7 GiB | 58.6 GB | 353 MB | 166x |
-| 6 | 1,234,165,881,312 | **8 h 39 min** | 882 GiB | 1.54 TB | **11.45 GB** | 135x |
+| 6 | 1,234,165,881,312 | **8 h 35 min** | 739 GiB | 1.54 TB | **11.45 GB** | 135x |
 
 The compressed column is the v5 format described under *Compression*, each
 one checked position-by-position against its v4 file (`compare`). The ratio
@@ -75,7 +75,7 @@ grow; the k = 6 table fits in RAM on the 31.3 GiB desktop, which would need
 
 The solve times are the 128-thread server's for k ≥ 5 and the 12-core desktop's
 below that; peak RSS depends only on the class, so it is whichever run measured
-it last — post-shrink for k ≤ 5, still the pre-shrink figure for k = 6.
+it last. Every row is now post-shrink, k = 6 included.
 
 **k = 5 now solves on the desktop**: 27.7 GiB of a 31.3 GiB machine, in
 1 h 33 min against the server's 15. Only k = 6 still needs the big machine.
@@ -84,24 +84,34 @@ exactly the working set, 5 bits per position (see *The working set*). It used
 to include the mapped file's resident pages, which is much of why every figure
 above fell: k = 6 from 1,016 GiB, k = 5 from 33.3, k = 4 from 2.4.
 
-At k = 6, pass 2 accounts for 6 h 44 min of the 8 h 39 min and stays
+At k = 6, pass 2 accounts for 6 h 44 min of the 8 h 35 min and stays
 compute-bound — its operation count grew 25x from k = 5 against 26.3x more
 positions. What used to be the rest of the story is simply gone: the first
 k = 6 run spent ~2 h 55 min writing the 1.23 TB dtc region and the 309 GB
 value region at ~200 MB/s, and neither is built at all now. The whole DTC pass
-costs 16 min (12 min 40 s init, 3 min 34 s propagation, and **4.8 s to sort
-554 million exception records**), writing the 11.45 GB `.ctb` — which means
-compressing 309 GB of values at level 19 — takes 14 min 09 s, and reading the
-k = 5 values back costs 2 min 07 s. Against the original 11 h 41 min that is
-**3 hours saved**, on output 135x smaller.
+costs 13 min 40 s (12 min 22 s init, 1 min 14 s propagation, and **4.7 s to
+sort 554 million exception records**), writing the 11.45 GB `.ctb` — which
+means compressing 309 GB of values at level 19 — takes 14 min 10 s, and reading
+the k = 5 values back costs 2 min 10 s. Against the original 11 h 41 min that
+is **over 3 hours saved**, on output 135x smaller.
 
-Peak RSS moved with it, to the **DTC pass** — 882 GiB against pass 2's 730,
-because it was the one phase holding four full bit-arrays at once. That drop,
-1,016 GiB to 882, was page cache rather than working set: both runs held the
-same 6 bits per position, and the newer one simply stopped mapping an output
-file whose resident pages had been counted. The first change to touch the
-working set itself came *after* this run (see *The working set*) and should
-take the DTC pass to ~739 GiB.
+Peak RSS moved with it, to the **DTC pass** — 739 GiB against pass 2's 730.
+It got there in two steps of quite different kinds. The first, 1,016 GiB to
+882, was page cache rather than working set: both runs held the same 6 bits per
+position, and the newer one simply stopped mapping an output file whose
+resident pages had been counted. The second, 882 GiB to 739, is a real
+reduction — deleting the DTC pass's second bitmap (see *The working set*) —
+and it is worth stating what was predicted before it was measured: **exactly
+one bit per position, 143.68 GiB. The measured saving was 143.6 GiB**, and the
+new peak of 738.9 GiB against a projection of ~739 lands inside a tenth of a
+GiB. The bits-per-position model is not an approximation of this program's
+memory use; it is a description of it.
+
+The same change took DTC propagation from 3 min 34 s to 1 min 14 s (2.86x,
+against 6.8x measured at k = 4), and the profile above pass 1 is now flat: the
+DTC pass leads pass 2 by 9.0 GiB, which is essentially the 4.13 GiB of
+exception records plus per-thread buffers. There is no longer a phase worth
+singling out as the peak.
 
 Findings so far:
 
@@ -406,24 +416,31 @@ thread publishes its own slice at the boundary and the deferral costs nothing.
 That removed a full bit per position and, with it, 61 merge-and-clear sweeps
 over two class-sized arrays per k = 6 solve, replaced by one atomic set per
 settle. At k = 4 the DTC pass's peak fell by exactly one bit per position and
-`dtc-prop` got 6.8x faster; the pass no longer exceeds pass 2.
+`dtc-prop` got 6.8x faster; at k = 6 the same change is worth 143.6 GiB —
+against a predicted 143.68, one bit over 1.234 trillion positions — and 2.86x
+on `dtc-prop`.
 
-Measured at k = 4 and k = 5; k = 6 is projected from the same model, its last
-run predating both changes:
+Measured at every k. The k = 6 column stood as a projection from this model
+until a re-solve went and measured it, so both numbers are given — this is the
+model's only out-of-sample test at scale, and it is the reason to trust the
+bits/pos column as a description rather than a summary:
 
-| phase | bits/pos | k = 4 | k = 5 | k = 6 |
-|---|--:|--:|--:|--:|
-| pass 1 | 2 | 400 MiB | 11.3 GiB | ~299 GiB |
-| up-pass | 5 | 927 MiB | **27.7 GiB** | ~730 GiB |
-| pass 2 | 5 | 927 MiB | 27.1 GiB | ~730 GiB |
-| DTC | 5 + records | 927 MiB | 27.6 GiB | ~739 GiB |
-| *peak before* | *6* | *1,103 MiB* | *33.3 GiB* | *882.5 GiB* |
+| phase | bits/pos | k = 4 | k = 5 | k = 6 projected | k = 6 measured |
+|---|--:|--:|--:|--:|--:|
+| pass 1 | 2 | 400 MiB | 11.3 GiB | ~299 GiB | **298.9 GiB** |
+| up-pass | 5 | 927 MiB | **27.7 GiB** | ~730 GiB | **729.8 GiB** |
+| pass 2 | 5 | 927 MiB | 27.1 GiB | ~730 GiB | **729.9 GiB** |
+| DTC | 5 + records | 927 MiB | 27.6 GiB | ~739 GiB | **738.9 GiB** |
+| *peak before* | *6* | *1,103 MiB* | *33.3 GiB* | — | *882.5 GiB* |
 
-The profile is flat above pass 1, and at k = 5 measurably so: the three
-propagation phases land within 0.6 GiB of each other, and it is the **up-pass**
-that peaks, not pass 2 or the DTC pass. Which of the three leads is close to
-arbitrary — they hold the same five bits, differing only in the records and in
-how much of the frontiers each has faulted in.
+Four phases, four projections, none off by more than 0.1 GiB.
+
+The profile is flat above pass 1, and measurably so at both scales: the three
+propagation phases land within 0.6 GiB of each other at k = 5, where it is the
+**up-pass** that peaks, and within 9.0 GiB at k = 6, where the DTC pass does by
+roughly the width of its 4.13 GiB of exception records. Which of the three
+leads is close to arbitrary — they hold the same five bits, differing only in
+the records and in how much of the frontiers each has faulted in.
 
 Everything on the hot path works on piece lists (dwarf square + sorted troll
 squares) rather than boards: ranking, unranking (binary search over a binomial
@@ -559,11 +576,19 @@ and checks:
 - the eight **corner-enclosure witnesses** at k = 4 (must be valued above M).
 
 A deliberately corrupted table (one value flipped) fails four independent
-checks. The full 1.47-billion-position k = 4 sweep passed in ~22 minutes on
-24 threads against the uncompressed table, and in **19.6 minutes on 12
-threads** against the compressed one with the values materialized (1.27 M
-positions/s, 381 MB resident); the full 46.9-billion-position k = 5 sweep
-passed on the 128-thread server.
+checks. **Every class in the family has now passed a full sweep**, k = 6
+included: all 1,234,165,881,312 folded positions through the trio and the
+symmetry check, in a little over a day on 128 threads. The k = 4 sweep passed
+in ~22 minutes on 24 threads against the uncompressed table and 19.6 minutes on
+12 desktop threads against the compressed one with values materialized (1.27 M
+positions/s, 381 MB resident); k = 5 passed on the 128-thread server.
+
+The k = 6 sweep held **~15 M positions/s through the first half and ~11–12 M
+through the second**, finishing at 25–26 hours. That shape is the index, not
+fatigue: `SymIndex` lays the dwarf-to-move half below the troll-to-move half,
+and a troll-to-move position generates far more moves — six trolls with shoves
+against one dwarf — so an index-ordered sweep gets steadily more expensive as
+it crosses the boundary.
 
 Two solver counters double as **independent predictions about the finished
 table**, since they come from the propagation's own bookkeeping while the
@@ -580,7 +605,10 @@ three. Agreement is strong evidence that every value landed in the slot it
 belonged in, since it would break under any ranking, packing, or 64-bit-index
 defect. It says nothing about the game logic, which a propagation flaw would
 corrupt in counter and table alike; that part rests on the per-position trio,
-k-generic code swept in full at k ≤ 5.
+k-generic code, now swept in full at every k. A later re-solve of k = 6 on
+different hardware reproduced both counters exactly and wrote a table of
+identical size and record count, so the agreement is not an artifact of one
+run.
 
 `verify` (like `probe`, `demo`, and `show`) reads tables through a read-only
 mapping (`TableMap`), in either format and without loading either into RAM.
@@ -598,10 +626,11 @@ probes *successors*, and those scatter across the whole index by construction �
 the dwarf square is the slowest-varying index coordinate, so a position's
 children live nowhere near it. Under block probing each cold successor costs a
 whole 64 KiB decompression (10.5 µs measured); under a v4 mapping at k = 6 it
-cost a major fault. **That access pattern, not compute, is what held the k = 6
-sweep to 22,292 positions/s across 128 threads — about three busy cores'
+cost a major fault. **That access pattern, not compute, is what once held the
+k = 6 sweep to 22,292 positions/s across 128 threads — about three busy cores'
 worth.** A 500-million sample (0.04% of the class) took 7.7 hours, which put a
-full sweep near 640 days.
+full sweep near 640 days, and for a long time that was the reason k = 6 had no
+full verification.
 
 `THUD_MATERIALIZE=1` removes it. Both value regions are decompressed once into
 anonymous RAM up front, after which `value[i]` is a single array read and no
@@ -619,15 +648,28 @@ probing into that many is a TLB problem before it is a bandwidth one:
 |---|---|---|
 | 4 | 0.38 GiB | 5 M samples on 12 threads: **167.3 s → 24.6 s (6.8x)**, 112 → 381 MB resident |
 | 5 | 11.3 GiB | fits the 31.3 GiB desktop |
-| 6 | 298.3 GiB | fits either server with better than 2x headroom |
+| 6 | 298.3 GiB | the full sweep, on a 756 GiB server — 15 M positions/s |
+
+The k = 6 result is the one that matters: **22,292 positions/s became ~15 M**,
+a ~670x change from a table that decodes identically either way. The
+extrapolation from k = 4 was pessimistic, and instructively so — the guess was
+3–6 days on the theory that k = 4's 0.38 GiB value array fits a big server's L3
+while k = 6's 287 GiB cannot, so probe latency would dominate. It did not
+happen. The trio is dominated by move generation and ranking, not by probe
+latency, once `MADV_HUGEPAGE` absorbs the TLB pressure — which is also why
+adding SMT threads does not help it.
 
 Threads are worth measuring rather than assuming: on the desktop's 12 physical
 cores, 20 M scattered samples ran **15% faster on 12 threads than on 24**
-(613 k vs 532 k positions/s). The trio is latency-bound on scattered probes,
-which is not what SMT helps with.
+(613 k vs 532 k positions/s) — the same conclusion from the other direction,
+since a workload already saturating its execution units gains nothing from a
+second thread per core and pays for it in cache pressure. On the server, where
+128 threads *are* 128 physical cores, per-core throughput matched the desktop's
+almost exactly (117 k vs 106 k positions/s).
 
-At ~300 GiB for k = 6, the 768 GB server's decimal-vs-binary ambiguity — which
-decided whether the *solve* fit — stops mattering. And with successor probes
+At ~300 GiB for k = 6, the server's 756 GiB leaves better than 2x headroom —
+so the decimal-vs-binary question that decided whether the *solve* fit does not
+arise for the verify. And with successor probes
 costing a DRAM access rather than a decompression, the batched index-sorted
 verifier that was previously the plan is no longer needed: a probe now costs
 about what computing its index does, so sorting the batches would be fighting
@@ -653,8 +695,9 @@ inherited either.
 
 ## Status / roadmap
 
-k = 0..6 are solved. k ≤ 5 is verified by full sweep; k = 6 is verified as far
-as is practical, as described above.
+**k = 0..6 are solved and every one of them is verified by full sweep** — the
+last of them, k = 6's 1.234 trillion positions, in a little over a day. There
+is no sampled result left anywhere in the family.
 
 Every solver phase has run on a thread gang since July 2026. Because all
 shared writes are monotone min/max updates or idempotent dirty marks, races
@@ -666,15 +709,24 @@ on 128.
 23x k = 6 — it would need a **~17 TiB anonymous working set**. Storage is no
 longer what stops it: the v4 table would have been ~36 TB, but v5 writes a few
 hundred GB and the dtc region does not exist. The memory is the wall, and the
-compute (~25x an 8 h 39 min run) is a month. The family is computed as far as
-it is going to be, so what remains is about the tables that exist:
+compute (~25x an 8 h 35 min run) is a month.
 
-- **Full per-position verification of k = 6.** The machinery is in place:
-  `THUD_MATERIALIZE=1` puts both value regions in RAM (~300 GiB, comfortable on
-  either server) so successor probes cost a DRAM access instead of a block
-  decompression, and the sweep checkpoints itself so a reboot costs minutes
-  rather than the run. What is left is the run itself, and a k = 5 full sweep
-  first to measure the rate that k = 6 has to be extrapolated from.
+**So the project is finished.** The family is computed as far as it is going to
+be, every class is verified in full, both deepest-position questions have been
+played out, and the working-set model has been checked against the largest run
+it will ever have to describe. What is written below is kept because the
+analysis exists, not because anything is waiting on it.
+
+One open *question* remains, and it is cheap rather than large: the conjecture
+that **7 trolls may be the critical number that covers the whole board**,
+making the class near-constant-value with DTC carrying all the information.
+Settling it does not need the class solved — fix seven troll squares, search
+only the reachable subgraph, and the answer falls out. The evidence so far
+points the other way: the drawn share falls only ~5 points per class
+(71% → 65.2% → 60.0%, so ~55% at k = 7), and in k = 6's deepest line two of the
+six trolls never move at all while two more move once, which suggests marginal
+trolls buy coverage rather than a qualitatively better cage. A specific
+configuration could still behave differently, which is the reason to check one.
 ### Shrinking the working set further — possible, not planned
 
 **No longer urgent, and deliberately parked.** k = 5 fits a 32 GB desktop and
@@ -690,9 +742,10 @@ zstd-1. `val` and the shadow beside it are three of the five bits and are
 scattered-access, so **that 20% is the ceiling**.
 
 It would have to be done in **all three propagation phases**. With
-`newly_settled` gone the up-pass, pass 2 and the DTC pass sit at 5 bits each,
-measured at k = 5 to be within 0.6 GiB of one another — compress one and the
-next becomes the peak, for a gain of that fraction. Two cautions if it is ever
+`newly_settled` gone the up-pass, pass 2 and the DTC pass sit at 5 bits each —
+within 0.6 GiB of one another at k = 5, and 9.0 GiB at k = 6, which is just the
+exception records' width — so compress one and the next becomes the peak, for a
+gain of that fraction. Two cautions if it is ever
 picked up: free the swept generation's compressed buffer *before* compressing
 the newly marked one, or the transition holds more than it saves; and the
 payoff is set by the densest generation rather than the average, so measure
@@ -702,15 +755,16 @@ A smaller one alongside it: `lastv` holds 2 bits over half the class, and pass
 2's values are nearly binary, so 1 bit may do — worth ~72 GiB, if the shadow
 turns out not to need the above-M states the up-pass writes. Unchecked.
 
-So the open work is verification, and the generation side is finished: the
-tables are compressed (see *Compression* and *Results*), every class
-`compare`d against its v4 file, the solver writes the compressed format
-directly with no dtc region built at all, and that path has been re-run end to
-end — k = 0..6 solved fresh produce files **byte-identical** to the ones
-solve-then-convert made, in 8 h 39 min instead of 11 h 41. The two working-set
-reductions since are confirmed byte-identical through k = 5 but have not been
-run at k = 6, so its 882 GiB row is the last figure taken and ~739 GiB the
-expectation.
+The generation side is finished and now fully measured: the tables are
+compressed (see *Compression* and *Results*), every class `compare`d against
+its v4 file, the solver writes the compressed format directly with no dtc
+region built at all, and that path has been re-run end to end — k = 0..6 solved
+fresh produce files **byte-identical** to the ones solve-then-convert made, in
+8 h 35 min instead of 11 h 41. The two working-set reductions have since been
+run at k = 6 as well, landing the peak at 738.9 GiB against a projection of
+~739 and writing a table of identical size and record count on different
+hardware.
 
-`deepest` at k = 5, whose 43 positions at DTC 37 nobody has looked at, is a
-two-second run away, and the k = 6 DTC-61 line above is still unexamined.
+Both deepest-position questions are now closed: k = 5's 43 positions at DTC 37
+and k = 6's single DTC-61 line are described under *Findings*, the latter with
+its full playout kept in `deepest_6.txt`.
