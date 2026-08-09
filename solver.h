@@ -77,12 +77,12 @@ inline RssMb rss_mb() {
 //  - dtc[code]:   plies to the next capture under optimal, value-preserving
 //                 play (the side it favours minimizes, the other maximizes);
 //                 DTC_INF when value == the no-progress margin M.
-// Either array is empty when the solve sent it elsewhere instead: value to
-// value_ext, dtc to exc_out as records (see solve_endgame_retro).
+// Both arrays are empty when the solve handed its output to an `emit`
+// callback instead -- the packed value words and the DTC records (see
+// solve_endgame_retro).
 struct Table {
-    int                       k = 0;
-    std::vector<Value>      value;
-    std::vector<Dtc> dtc;
+    std::vector<Value> value;
+    std::vector<Dtc>   dtc;
 };
 
 // The four-value theorem: every (1 dwarf, k trolls) position is worth
@@ -357,7 +357,6 @@ Table solve_endgame_retro(int k, ValueView prev, const SolveEmit& emit = {}) {
     const int           M    = 1 - 4 * k;
 
     Table out;
-    out.k = k;
     if (k == 0) { // lone dwarf: +1 everywhere = M + 0 = code 1, all DTC_INF
         if (emit) {
             const Pack2 v0(S, 1); // nothing is decided, so no records either

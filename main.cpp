@@ -727,12 +727,18 @@ static int cmd_solve(int max_k, const std::string& dir) {
     std::vector<std::uint64_t> prev_words;
     ValueView                  prev_view;
 
-    // The previous class is decompressed once, up front, into a flat packed
-    // region -- so the solve itself runs at full speed and never touches a
-    // compressed block. Only the value region is materialized: the solver
-    // never reads a previous class's DTCs.
-    auto adopt = [&](const std::string& path) {
+    // Open a finished class. Mapping it validates its header against the
+    // class it claims to be, so this doubles as a read-back of what was just
+    // written. The values are then decompressed once, up front, into a flat
+    // packed region -- so the solve itself runs at full speed and never
+    // touches a compressed block. Only the value region is materialized: the
+    // solver never reads a previous class's DTCs.
+    //
+    // `for_next` is false for the last class, where that pass would be pure
+    // cost: 287 GiB and 2 min 10 s at k=6, for a view nothing goes on to read.
+    auto adopt = [&](const std::string& path, bool for_next) {
         prev_map = std::make_unique<TableMap>(path);
+        if (!for_next) return;
         const auto t = sclock::now();
         prev_map->decompress_values(prev_words);
         prev_view = ValueView(prev_words.data(), prev_map->k());
@@ -746,7 +752,7 @@ static int cmd_solve(int max_k, const std::string& dir) {
         const std::uint64_t S     = SymIndex(k).size();
         const std::string   have  = ctable_path(dir, k);
         if (reuse && std::filesystem::exists(have)) {
-            adopt(have);
+            adopt(have, k < max_k);
             if (prev_map->k() != k || prev_map->size() != S)
                 throw std::runtime_error("existing table does not match k=" +
                                          std::to_string(k) + ": " + have);
@@ -760,7 +766,7 @@ static int cmd_solve(int max_k, const std::string& dir) {
                 const std::vector<std::uint64_t>& recs) {
                 st = write_ctable(ctable_path(dir, k), k, S, words, recs);
             });
-        adopt(ctable_path(dir, k));
+        adopt(ctable_path(dir, k), k < max_k);
         std::cout << "k=" << k << ": " << S << " entries, " << ms_since(start)
                   << " ms -> " << ctable_path(dir, k) << " (" << st.out_bytes
                   << " bytes, " << st.exc_count << " dtc records, "
@@ -931,7 +937,7 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     // 64 KB decompression per cold probe. Where the decompressed values fit in
     // RAM, paying for them once up front turns every one of those into an
     // array read. It costs 2 bits per position of BOTH classes, so it is
-    // opt-in: 287 GiB at k=6, 10.9 at k=5, 0.37 at k=4.
+    // opt-in: 298 GiB at k=6, 11.3 at k=5, 0.35 at k=4.
     unsigned nt = std::max(1u, std::thread::hardware_concurrency());
     if (const char* e = std::getenv("THUD_THREADS"))
         if (const long v = std::strtol(e, nullptr, 10); v > 0)

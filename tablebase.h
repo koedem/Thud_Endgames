@@ -142,7 +142,6 @@ class Tablebase {
 public:
     void load(const std::string& dir, int max_k);
 
-    int             max_k() const { return static_cast<int>(tables_.size()) - 1; }
     bool            has(int troll_count) const;
     const TableMap& table(int troll_count) const { return *tables_[troll_count]; }
 
