@@ -20,8 +20,8 @@ writer, the reader, or the index:
 1. `./build/Thud_Endgames test` — the full self-test suite (~22 s). It solves
    k = 0..2 both in RAM and to disk and runs the full-sweep verify trio at
    k ≤ 2. `THUD_FULL=1` adds a full-index k=2 solve and fold cross-check.
-2. **Byte-identity**: `solve 3 <scratch>` must reproduce `tables/*.ctb`
-   exactly (`cmp`). The output is a function of the class alone — not of
+2. **Byte-identity**: `solve 3 <scratch>` must reproduce a known-good table
+   set exactly (`cmp`). The output is a function of the class alone — not of
    thread count, not of interleaving — so any difference is a real defect.
    This is the fastest way to catch a writer or solver regression.
 3. `verify <dir> <k> [samples]` — independent verification through the spec
@@ -29,10 +29,14 @@ writer, the reader, or the index:
    5,000,000 random positions); `samples = 0` is the full sweep, which
    checkpoints itself and resumes.
 
-The committed `tables/` directory holds k = 0..5 for exactly this purpose.
-`deepest_6.txt` is the k=6 DTC-61 playout, and `*_solve_k6.log` are the solve
-logs — `newer_solve_k6.log` is the current one (peak 756,617 MB); the others
-are superseded runs, so do not quote numbers from them.
+The reference set for gate 2 is `tables/` (k = 0..5). It is **not in the
+repo** — 346 MB is too much for git, so it is ignored and local, and a fresh
+checkout has to bring its own or regenerate one from a commit it trusts.
+
+Tracked artifacts, on the other hand: `deepest_6.txt` is the k=6 DTC-61
+playout, and `*_solve_k6.log` are the solve logs — `newer_solve_k6.log` is the
+current one (peak 756,617 MB); the others are superseded runs, so do not quote
+numbers from them.
 
 ## Conventions
 
