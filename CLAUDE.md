@@ -709,10 +709,12 @@ the rest is building 929 M bitboards. That build wants 20.8 GiB of boards next
 to 10.9 GiB of materialized values on a 31 GiB desktop, so it swapped (1.76 M
 major faults, 27.1 GiB peak RSS) and cost ~3x what it should; it stayed at 99%
 user and 0% iowait throughout, because the evicted pages are the written-once
-board entries nothing reads again until the search. The k = 7 splits are 2.6e12 pairs (3+4) and 1.0e13 (4+4∩1), so
-roughly 25 min and 90 min here and a few minutes each on the server. 6+6∩5
-scores ~3e12 pairs after the canonical cut, about ten minutes on 128 threads —
-its cost is the 30-40 minute bitboard build, not the search.
+board entries nothing reads again until the search.
+
+The k = 7 splits are 2.6e12 pairs (3+4) and 1.0e13 (4+4∩1), so roughly 25 min
+and 90 min here and a few minutes each on the server. 6+6∩5 scores ~3e12 pairs
+after the canonical cut, about ten minutes on 128 threads — its cost is the
+30-40 minute bitboard build, not the search.
 
 One caveat for a long server run that was worth fixing rather than living
 with: in the group-parallel path the progress line has to be printed by
