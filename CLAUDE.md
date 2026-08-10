@@ -61,7 +61,7 @@ numbers from them.
 | `solver.h` | `solve_endgame_retro` — the graph-free retrograde solver — plus its packed-storage primitives (`Pack2`, `Bit1`, `ValueView`) and `par_sort`/`par_sweep` |
 | `ctable.h/.cpp` | the table format: block-compressed values, derived DTC with a stored exception list, and `write_ctable`, which the solver hands its finished arrays to |
 | `tablebase.h/.cpp` | `TableMap`, the read-only mapping every consumer probes a table through, and the `Tablebase` probe API for arbitrary boards |
-| `main.cpp` | test suite, CLI commands, the independent verifier, and the `cover` analysis |
+| `main.cpp` | test suite, CLI commands, the independent verifier, and the `cover` / `combine` analyses |
 
 Environment variables:
 
@@ -495,6 +495,12 @@ parities; the two have been mixed up once already.
 | 3 | 161 | 89 | 72 | 72 | 480 | 32.45% |
 | 4 | 160 | **64** | 96 | 96 | 21 | 40.93% |
 | 5 | 159 | **45** | 114 | 120 | 148 | 48.44% |
+| 6 | 158 | **21** | 137 | 144 | 8 (**one class**) | 55.09% |
+
+**Six trolls do not cover the board.** The minimum is 21 safe squares, not 0,
+and it is reached by a single symmetry class — 8 of 24.6 billion
+configurations, `t Tg13 Tl10 Tg8 Tc7 Tl5 Tg4`. Nothing about shuffle positions
+has to be argued from this; it is the direct statement.
 
 **Through k = 4 the tightest net is exactly k disjoint one-move kill zones, and
 nothing cleverer.** A single troll hunts precisely the squares within Chebyshev
@@ -505,13 +511,19 @@ minima are four pairwise-disjoint unclipped boxes (`t Th13 Tc8 Tm8 Th5` is the
 symmetric one). Multi-ply hunting exists from k = 3 and deep cages from k = 4,
 but neither buys a square over the packing at the optimum.
 
-k = 5 is where it breaks, and geometry rather than play is what breaks it: 114
-against the bound's 120. The optimum is still five pairwise-disjoint boxes
+k = 5 falls short of the bound at 114 against 120, and **geometry rather than
+play is what costs it**: the optimum is still five pairwise-disjoint boxes
 (`t Tj12 Te11 Tm7 Tc6 Th5`), but the octagon has no room for five unclipped
-ones — those five lose 1 + 1 + 3 + 1 + 0 = 6 squares to the cut corners, which
-is the whole of the shortfall. The interesting question at k = 6 and 7 is
-whether cooperation ever beats packing, or whether the answer stays "as many
-disjoint boxes as the corners allow".
+ones, and those five lose 1 + 1 + 3 + 1 + 0 = 6 squares to the cut corners —
+exactly the shortfall. Cooperation contributes nothing.
+
+**k = 6 is the first class where the optimum is not a packing.** Its six kill
+zones cover 127 squares between them, well short of the 137 it hunts: 10
+squares fall to multi-ply play that no single troll could reach, and the six
+boxes are not even disjoint (g13, g8 and g4 share a file, and the g8/g4 boxes
+overlap in five squares). So the answer to "does cooperation ever beat
+packing" is yes, and it starts exactly where the corners stop allowing a clean
+packing.
 
 The average tells a different story from the minimum: the hunted share of all
 (configuration, square) placements climbs about 8–10 points per troll and is
@@ -564,10 +576,10 @@ the table, trading a re-scan per shard for 1/shards of the reservation. Shard
 counts are cross-checked against one shard: identical at k = 4 (3 shards) and
 k = 5 (6 shards).
 
-Times on 24 desktop threads: k = 4 3.5 s, k = 5 **2 min 30 s** — measure these
-uncontended, a competing run put the same k = 5 scan at 5 min 10 s. Scaling by
-positions and threads puts k = 6 on the 128-thread server at a quarter of an
-hour or so.
+Times on 24 desktop threads: k = 4 3.5 s, k = 5 **2 min 30 s**, k = 6
+**1 h 33 min** at 11.03 GB peak RSS — which is the resident-set argument above
+landing where it said it would, against a 24.6 GB reservation. Measure these
+uncontended: a competing run put the same k = 5 scan at 5 min 10 s.
 
 Three checks, and they are independent of each other:
 
@@ -582,6 +594,84 @@ Three checks, and they are independent of each other:
 - each printed tightest configuration has its safe set **recomputed by probing**,
   and its popcount has to be the one the scan reported.
 
+## Estimating k = 7 by combining solved classes
+
+k = 7 cannot be solved (~17 TiB), but the question it would settle is narrow:
+**do 7 trolls cover the board** — is there a placement with no safe square at
+all? `combine <dir> <ka> <kb> <shared>` estimates it without the class. Split a
+7-troll configuration into two parts that are each a solved class and take the
+**intersection of their safe sets** as an estimate of the union's, so
+`ka + kb − shared = 7`: 3+4 disjoint, 4+4 sharing one troll, 5+5 sharing three.
+A shared troll does double duty in both halves.
+
+### Concrete configurations, never folded ones
+
+The obvious trap is intersecting two *canonical* configurations' bitboards,
+which asks what two troll groups do in two different frames. So nothing is
+folded: the per-class array holds one bitboard per **concrete** configuration,
+all `C(164,k)` of them, indexed by colex rank — A and B are then already in a
+common frame and there is no "do the double-duty trolls align" case to get
+wrong. D4 comes back only as an 8-fold redundancy in the *search*, removed by
+requiring the outer configuration to be canonical: the transform that
+canonicalizes A carries B and the shared trolls with it, so every pair is still
+reached.
+
+The cost is 8x the memory of a folded array — 24 B per configuration, so 17 MB
+at k = 3, 697 MB at k = 4, 22.3 GB at k = 5, and 591 GB at k = 6, which is what
+puts 6+6 out of reach. Everything through 4+4 fits a desktop.
+
+Two things are deliberately *not* stored. The troll set is implicit in the rank,
+and a group's list is walked as combinations of the available squares, so the
+overlap mask is the loop variable — it lives in the per-group buffer and never
+in the per-configuration array. And the safe bitboards are built by **direct
+probing** rather than out of `cover`'s streaming scan, so the two share no
+symmetry reasoning and agreeing on the popcount histogram is a real check. That
+check is in the suite at k ≤ 2.
+
+### The calibration says it is conservative
+
+Aimed at 5 or 6 trolls the same machinery lands in a class `cover` knows
+exactly, so the bias is measured rather than argued:
+
+| target | exact minimum | estimate | splits tried |
+|--:|--:|--:|---|
+| 2 | 114 | 114 | 1+1 |
+| 3 | 89 | 89 | 1+2, 2+2∩1 |
+| 5 | 45 | 45 | 2+3, 3+3∩1 |
+| 6 | **21** | **26** | 3+3, 2+4, 3+4∩1, 4+4∩2 |
+
+Exact through k = 5 and **+5 at k = 6**, where all four splits agree on 26 and
+converge on the same configuration (`Te12 Tj12 Tc7 Th7 Tm7 Th3`) — which is not
+the true optimum. That is the predicted failure mode and it lines up with the
+`cover` finding above: the intersection reproduces packing exactly and is blind
+to cooperation, and k = 6 is exactly where cooperation starts to matter. Adding
+more split shapes does not help; they all miss the same thing. So read a k = 7
+estimate as an **upper bound in practice, biased high by at least ~5**, and
+treat a configuration with a small estimate as a candidate for a targeted
+reachable-subgraph search rather than as an answer.
+
+The errors can in principle go the other way too — B's trolls can block the
+maneuver A would have hunted with, and they add hurl targets, so the dwarf may
+convert into a drawn smaller class and survive a square the intersection calls
+hunted. Nothing in the calibration shows that effect winning anywhere.
+
+### Two performance results worth not re-deriving
+
+- **Tiling the pair loop does not pay.** The B list is streamed once per A and
+  is tens of MB, which looks bandwidth-bound; holding 32 A entries in L1 and
+  streaming B once per tile measured **3% slower** (3+3 disjoint on 24 threads:
+  35.2 s tiled against 34.3 s plain). The access is perfectly sequential and the
+  prefetcher already covers it.
+- **The single-group path needs an adaptive chunk.** With `shared = 0` there is
+  one group, so the gang is split over the A list; at a fixed 4096 the
+  13,366-entry list of a 2+4 split came to four chunks and twenty of
+  twenty-four threads idled — 300.9 s for a third of 3+3's pairs, which took
+  35 s. Sized against the thread count it is 54.4 s.
+
+Times on 24 desktop threads: 3+3 35 s, 2+4 54 s, 4+4∩2 2 min 53 s, 3+4∩1
+4 min 19 s. The k = 7 splits are 2.6e12 pairs (3+4) and 1.0e13 (4+4∩1), so
+roughly 25 min and 90 min here and a few minutes each on the server.
+
 ## Status and non-goals
 
 The family is computed as far as it is going to be and every class is verified
@@ -594,10 +684,16 @@ One open *question* is cheap rather than large: the conjecture that **7 trolls
 may be the critical number that covers the whole board**, making the class
 near-constant-value with DTC carrying all the information. Settling it does
 not need the class solved — fix seven troll squares and search only the
-reachable subgraph. Evidence points the other way: the drawn share falls only
-~5 points per class (so ~55% at k = 7), and in k = 6's deepest line two of the
-six trolls never move while two more move once, which suggests marginal trolls
-buy coverage rather than a qualitatively better cage.
+reachable subgraph.
+
+`cover` and `combine` have since narrowed it a great deal, and it now looks
+like a genuinely close call. Six trolls definitely do **not** cover: the
+minimum is 21 safe squares, in one symmetry class. The minimum falls
+164 → 139 → 114 → 89 → 64 → 45 → 21, so the last step was 24 and one more of
+that size would land at or below zero — while the drawn-share argument (~5
+points a class, ~55% at k = 7) still points the other way. What is needed is
+the k = 7 estimate from `combine`, read against its measured +5 bias, and then
+a reachable-subgraph search on whatever candidate it produces.
 
 One efficiency idea is recorded so the analysis need not be redone, though
 nothing waits on it: the **swept frontier** of each propagation phase could be

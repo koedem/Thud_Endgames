@@ -66,14 +66,18 @@ What the tables say:
 
   Six trolls do not build a better cage than four. They are needed because the
   dwarf can make them build it twice.
-- **Six trolls cannot cover the board, and the best they do is packing.** Put
-  k trolls wherever you like, with them to move, and ask how many of the other
-  squares a dwarf can still survive on. The best k = 1..4 manage is exactly
-  `24k` hunted squares — k disjoint copies of one troll's own kill zone, the
-  5×5 box it can reach in a single move — with multi-ply cages and deep hunts
-  buying nothing over that. At k = 5 the octagon runs out of room for five
-  unclipped boxes and the answer drops to 114 of a possible 120, leaving the
-  dwarf **45 safe squares** at worst. `cover <dir> <k>` computes it.
+- **Six trolls cannot cover the board — 21 squares always remain.** Put k
+  trolls wherever you like, with them to move, and ask how many of the other
+  squares a dwarf can still survive on. The worst placement leaves 164, 139,
+  114, 89, 64, 45, **21** safe squares for k = 0..6, and at k = 6 exactly one
+  symmetry class out of 24.6 billion configurations achieves it. Through k = 4
+  the best the trolls can do is `24k` — k disjoint copies of the 5×5 box one
+  troll covers in a single move — with multi-ply cages buying nothing over that
+  packing; k = 5 falls short only because the cut corners leave no room for
+  five unclipped boxes; and **k = 6 is the first class where cooperation beats
+  packing**, hunting 10 squares more than its six kill zones cover.
+  `cover <dir> <k>` computes it, and `combine` estimates the unsolved k = 7
+  from it.
 - **The hunt gets more decisive with material, slowly.** Over k = 4, 5, 6 the
   dwarf is caught in 21% → 24.6% → 28.0% of positions and draws 71% → 65.2% →
   60.0%. Even with six trolls most placements are still drawn, and 99.89% of
@@ -98,6 +102,7 @@ Thud_Endgames verify  <dir> <k> [samples]       independent verification; 0 = fu
 Thud_Endgames probe   <dir> <max_k>             histograms and forced captures (small k)
 Thud_Endgames deepest <dir> <k> [show_max]      the max-DTC positions of a class
 Thud_Endgames cover   <dir> <k> [shards]        safe-square histogram over troll placements
+Thud_Endgames combine <dir> <ka> <kb> <shared>  estimate class ka+kb-shared from two solved ones
 Thud_Endgames demo    <dir> <max_k>             play out a short forced capture
 Thud_Endgames show    <dir> <side> <piece...>   play out one concrete position
 ```

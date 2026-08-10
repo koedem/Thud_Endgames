@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -47,6 +48,9 @@ static std::string scratch_dir() {
 // its streaming scan against a direct probe of every configuration.
 static std::vector<std::uint64_t> cover_by_config(const TableMap& t, int k, unsigned nt);
 static std::vector<std::uint64_t> cover_reference(const TableMap& t, int k);
+// The per-configuration safe bitboards `combine` is built on, histogrammed.
+static std::vector<std::uint64_t> safe_bits_by_config(const std::string& path, int k,
+                                                      unsigned nt);
 
 static void check(bool ok, const std::string& what) {
     std::cout << (ok ? "[ OK ] " : "[FAIL] ") << what << '\n';
@@ -706,9 +710,17 @@ static int run_tests() {
     // can share one.
     for (int ck = 0; ck <= 2; ++ck) {
         const TableMap ct(ctable_path(dir, ck));
-        check(cover_by_config(ct, ck, 4) == cover_reference(ct, ck),
+        const std::vector<std::uint64_t> ref = cover_reference(ct, ck);
+        check(cover_by_config(ct, ck, 4) == ref,
               "cover k=" + std::to_string(ck) +
                   ": streaming scan matches a direct probe of every configuration");
+        // The bitboards `combine` intersects are built by a third route again,
+        // and have to agree square for square -- a popcount histogram over all
+        // configurations catches any board that is right in count but wrong in
+        // content only if some other board compensates, which nothing does.
+        check(safe_bits_by_config(ctable_path(dir, ck), ck, 4) == ref,
+              "combine k=" + std::to_string(ck) +
+                  ": safe bitboards match the direct probe");
     }
 
     // Demo endgame + perft smoke (just that it runs and is non-zero).
@@ -1950,6 +1962,390 @@ static int cmd_cover(const std::string& dir, int k, int shards, std::size_t show
     return failures == 0 ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------
+// combine: estimating an unsolved class from two solved ones
+// ---------------------------------------------------------------------------
+//
+// k = 7 is out of reach to solve (~17 TiB), but the question it would settle is
+// narrow: do 7 trolls cover the board -- is there a placement with no safe
+// square at all? `combine` estimates it without the class. Split a 7-troll
+// configuration into two parts A and B that are each a solved class, and take
+// the INTERSECTION of their safe sets as an estimate of the union's:
+// |A| + |B| - |A n B| = 7, so 3+4 disjoint, 4+4 sharing one troll, 5+5 sharing
+// three, and so on -- a shared troll does double duty in both halves.
+//
+// This is an estimate and not a bound, and it errs in both directions:
+//
+//  - too LOW (the real safe set is bigger): B's trolls can block the maneuver A
+//    would have hunted with, and they add hurl targets, so the dwarf may
+//    convert into a drawn smaller class and survive a square the intersection
+//    calls hunted;
+//  - too HIGH (the real safe set is smaller): cooperation. A u B hunts squares
+//    neither half hunts alone, which is the effect that has to dominate for
+//    7 trolls to cover anything at all.
+//
+// Which effect wins is measurable rather than arguable, because the same
+// machinery aimed at 5 or 6 trolls lands in a class `cover` knows exactly:
+// `combine <dir> 3 3 0` estimates k=6, whose true minimum is on record. Run the
+// calibration before reading anything into a k=7 number.
+//
+// What it cannot do is prove a candidate. A configuration with an estimated
+// empty safe set is a candidate for the targeted reachable-subgraph search that
+// settles k=7 -- it is not an answer.
+
+namespace {
+
+// A safe set as a bitboard over the 164 square indices (3 words, 192 bits).
+struct SafeBits {
+    std::uint64_t w[3];
+};
+
+inline int and_popcount(const std::uint64_t a[3], const std::uint64_t b[3]) {
+    return std::popcount(a[0] & b[0]) + std::popcount(a[1] & b[1]) +
+           std::popcount(a[2] & b[2]);
+}
+inline bool intersects(const std::uint64_t a[3], const std::uint64_t b[3]) {
+    return ((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2])) != 0;
+}
+
+// One entry of a group's list. The safe board is fetched from the class array;
+// `own` is the part's trolls OUTSIDE the shared set, which is all the overlap
+// test needs and which the enumeration hands over for free -- the group is
+// walked as combinations of the available squares, so the troll set is the loop
+// variable and nothing is ever unranked. That is why the per-configuration
+// array stays 24 bytes and the masks live only in the buffer that uses them.
+struct GroupEntry {
+    std::uint64_t safe[3];
+    std::uint64_t own[3];
+};
+
+struct PairBest {
+    int           score  = -1;
+    std::uint64_t rank_a = 0, rank_b = 0, count = 0;
+};
+
+void take_pair(PairBest& b, int score, std::uint64_t ra, std::uint64_t rb) {
+    if (b.score >= 0 && score > b.score) return;
+    if (b.score < 0 || score < b.score) { b = PairBest{score, ra, rb, 0}; }
+    ++b.count;
+}
+void merge_pair(PairBest& into, const PairBest& b) {
+    if (b.score < 0) return;
+    if (into.score < 0 || b.score < into.score) { into = b; return; }
+    if (b.score == into.score) into.count += b.count;
+}
+
+} // namespace
+
+// The safe bitboard of every configuration of class k, indexed by the
+// configuration's colex rank over the 164 squares.
+//
+// Built by direct probing rather than out of `cover`'s streaming scan, on
+// purpose: it shares no symmetry reasoning with it, so the two agreeing on the
+// popcount histogram is a real check rather than a restatement. The values have
+// to be materialized first -- successor-free as this is, the 164 probes of one
+// configuration still scatter across the whole index, since the dwarf square is
+// the slowest-varying coordinate.
+static std::vector<SafeBits> build_safe_bits(TableMap& t, int k, unsigned nt) {
+    const int           N  = num_squares();
+    const int           M  = 1 - 4 * k;
+    const std::uint64_t NC = binomial(N, k);
+    const SymIndex      idx(k);
+    t.materialize_values(nt);
+
+    std::vector<SafeBits>      out(NC);
+    std::atomic<std::uint64_t> cursor{0};
+    constexpr std::uint64_t    GRAB = 1 << 14;
+
+    auto worker = [&] {
+        int c[MAX_K] = {};
+        for (;;) {
+            const std::uint64_t g = cursor.fetch_add(GRAB, std::memory_order_relaxed);
+            if (g >= NC) break;
+            const std::uint64_t q0 = g, q1 = std::min(NC, g + GRAB);
+            comb_unrank(q0, k, N, c);
+            for (std::uint64_t q = q0; q < q1; ++q) {
+                SafeBits b{};
+                for (int d = 0, j = 0; d < N; ++d) {
+                    if (j < k && c[j] == d) { ++j; continue; } // a troll stands here
+                    const int v = t.value[idx.rank_pieces(d, c, k, Side::Troll)];
+                    // Even offsets from M are the two values in which the dwarf
+                    // is never captured (see safe_squares).
+                    if (((v - M) & 1) == 0) b.w[d >> 6] |= 1ULL << (d & 63);
+                }
+                out[q] = b;
+                comb_next(c, k, N);
+            }
+        }
+    };
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(nt - 1);
+        for (unsigned i = 1; i < nt; ++i) pool.emplace_back(worker);
+        worker();
+    }
+    return out;
+}
+
+// The popcount histogram of the built bitboards -- the same quantity `cover`
+// reports as by_config, reached without a single symmetry argument. The suite
+// checks the two against each other.
+static std::vector<std::uint64_t> safe_bits_by_config(const std::string& path, int k,
+                                                      unsigned nt) {
+    TableMap                    t(path);
+    const std::vector<SafeBits> b = build_safe_bits(t, k, nt);
+    std::vector<std::uint64_t>  hist(std::size_t(num_squares() - k) + 1, 0);
+    for (const SafeBits& s : b)
+        hist[std::size_t(std::popcount(s.w[0]) + std::popcount(s.w[1]) +
+                         std::popcount(s.w[2]))] += 1;
+    return hist;
+}
+
+// Fill list entries [lo, hi) for one group: combinations of `r` squares drawn
+// from `avail` (the N-s squares the shared set leaves), merged with the shared
+// set into the full configuration whose board is looked up.
+static void build_group_list(const std::vector<SafeBits>& boards, int k, int s,
+                             const int* shared, const int* avail, int NR, int r,
+                             std::uint64_t lo, std::uint64_t hi, GroupEntry* out,
+                             std::uint64_t* ranks) {
+    int c[MAX_K] = {}, own[MAX_K] = {}, full[MAX_K] = {};
+    comb_unrank(lo, r, NR, c);
+    for (std::uint64_t q = lo; q < hi; ++q) {
+        for (int j = 0; j < r; ++j) own[j] = avail[c[j]];
+        // Both halves are ascending, so the configuration is a plain merge.
+        for (int i = 0, a = 0, b = 0; i < k; ++i)
+            full[i] = (a < s && (b >= r || shared[a] < own[b])) ? shared[a++] : own[b++];
+        const std::uint64_t rk = comb_rank(full, k);
+        GroupEntry&         e  = out[q - lo];
+        e.safe[0] = boards[rk].w[0];
+        e.safe[1] = boards[rk].w[1];
+        e.safe[2] = boards[rk].w[2];
+        e.own[0] = e.own[1] = e.own[2] = 0;
+        for (int j = 0; j < r; ++j) e.own[own[j] >> 6] |= 1ULL << (own[j] & 63);
+        ranks[q - lo] = rk;
+        comb_next(c, r, NR);
+    }
+}
+
+// Score every pair (A in [alo, ahi) of list A, B anywhere in list B) whose
+// parts meet only in the shared set. A is restricted to configurations that are
+// D4-canonical: the transform taking any pair's A to canonical form carries B
+// and the shared trolls with it, so every pair is still reached up to symmetry,
+// for an eighth of the work.
+// The B list is streamed once per A and is tens of MB (34 MB for the 4+4
+// groups), which looks like it ought to be bandwidth-bound -- so it was tiled,
+// holding 32 A entries in L1 and streaming B once per tile instead of once per
+// A. It measured 3% SLOWER (3+3 disjoint on 24 threads: 35.2 s tiled against
+// 34.3 s plain): the access is perfectly sequential and the prefetcher already
+// covers it, so the loop is on its arithmetic, not on memory. Left plain.
+static void score_pairs(const GroupEntry* la, const std::uint64_t* ranks_a,
+                        std::uint64_t alo, std::uint64_t ahi, const GroupEntry* lb,
+                        const std::uint64_t* ranks_b, std::uint64_t nb,
+                        const int* const* perm, int k, PairBest& best) {
+    int c[MAX_K] = {};
+    for (std::uint64_t i = alo; i < ahi; ++i) {
+        const std::uint64_t rka = ranks_a[i];
+        comb_unrank(rka, k, num_squares(), c);
+        bool canonical = true;
+        for (int u = 1; u < 8 && canonical; ++u)
+            if (image_rank(perm[u], c, k) < rka) canonical = false;
+        if (!canonical) continue;
+
+        const GroupEntry& a = la[i];
+        for (std::uint64_t j = 0; j < nb; ++j) {
+            const GroupEntry& b = lb[j];
+            if (intersects(a.own, b.own)) continue; // the union would be smaller
+            const int score = and_popcount(a.safe, b.safe);
+            if (best.score < 0 || score <= best.score)
+                take_pair(best, score, rka, ranks_b[j]);
+        }
+    }
+}
+
+// Estimate class ka+kb-s by combining two solved classes.
+static int cmd_combine(const std::string& dir, int ka, int kb, int s) {
+    if (s < 0 || s >= ka || s >= kb)
+        throw std::runtime_error("the shared count must be below both part sizes");
+    const int target = ka + kb - s;
+    const int N      = num_squares();
+
+    unsigned nt = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* e = std::getenv("THUD_THREADS"))
+        if (const long v = std::strtol(e, nullptr, 10); v > 0)
+            nt = std::clamp(unsigned(v), 1u, 1024u);
+
+    const int           ra = ka - s, rb = kb - s;
+    const int           NR = N - s;
+    const std::uint64_t NG = binomial(N, s);       // shared sets
+    const std::uint64_t na = binomial(NR, ra);     // list sizes per group
+    const std::uint64_t nb = binomial(NR, rb);
+    const bool          same = (ka == kb);
+
+    std::cout << "combine k=" << ka << " + k=" << kb << " sharing " << s
+              << " troll(s) -> an estimate for k=" << target << "\n"
+              << "  " << NG << " shared set(s) x " << na
+              << (same ? "" : (" x " + std::to_string(nb))) << " part(s), "
+              << nt << " threads\n";
+
+    const auto t0 = sclock::now();
+    TableMap   ta(ctable_path(dir, ka));
+    std::vector<SafeBits> boards_a = build_safe_bits(ta, ka, nt);
+    std::vector<SafeBits> boards_b_store;
+    if (!same) {
+        TableMap tb(ctable_path(dir, kb));
+        boards_b_store = build_safe_bits(tb, kb, nt);
+    }
+    const std::vector<SafeBits>& boards_b = same ? boards_a : boards_b_store;
+    std::cout << "  built " << boards_a.size() << (same ? "" : " + ") << ' '
+              << (same ? std::string() : std::to_string(boards_b.size()))
+              << " safe bitboards in " << ms_since(t0) << " ms\n" << std::flush;
+
+    const int* perm[8];
+    for (int u = 0; u < 8; ++u) perm[u] = sym_perm(u);
+
+    std::vector<PairBest> tbest(nt);
+    // Per-thread group buffers pay off only while they are small; past that the
+    // group is processed alone with one shared pair of lists, which is also the
+    // only workable shape when there are fewer groups than threads (s = 0 has
+    // exactly one).
+    const std::uint64_t group_bytes = (na + (same ? 0 : nb)) * sizeof(GroupEntry);
+    const bool group_parallel = NG >= nt && group_bytes * nt <= (1ULL << 30);
+    std::cout << "  " << (group_parallel ? "one group per thread" : "one group at a time")
+              << ", " << (group_bytes >> 20) << " MiB of list per group\n" << std::flush;
+
+    auto make_avail = [&](const int* shared, int* avail) {
+        for (int i = 0, j = 0, o = 0; i < N; ++i) {
+            if (j < s && shared[j] == i) { ++j; continue; }
+            avail[o++] = i;
+        }
+    };
+
+    if (group_parallel) {
+        std::atomic<std::uint64_t> next{0}, done{0};
+        auto worker = [&](unsigned tid) {
+            std::vector<GroupEntry>    la(na), lb(same ? 0 : nb);
+            std::vector<std::uint64_t> rka(na), rkb(same ? 0 : nb);
+            int                        shared[MAX_K] = {}, avail[192] = {};
+            for (;;) {
+                const std::uint64_t g = next.fetch_add(1, std::memory_order_relaxed);
+                if (g >= NG) break;
+                comb_unrank(g, s, N, shared);
+                make_avail(shared, avail);
+                build_group_list(boards_a, ka, s, shared, avail, NR, ra, 0, na,
+                                 la.data(), rka.data());
+                if (!same)
+                    build_group_list(boards_b, kb, s, shared, avail, NR, rb, 0, nb,
+                                     lb.data(), rkb.data());
+                score_pairs(la.data(), rka.data(), 0, na,
+                            same ? la.data() : lb.data(),
+                            same ? rka.data() : rkb.data(), same ? na : nb, perm, ka,
+                            tbest[tid]);
+                const std::uint64_t d = done.fetch_add(1, std::memory_order_relaxed) + 1;
+                const std::uint64_t step = std::max<std::uint64_t>(1, NG / 20);
+                if (tid == 0 && d % step == 0)
+                    std::cout << "  ... " << d << " / " << NG << " groups, "
+                              << ms_since(t0) << " ms\n" << std::flush;
+            }
+        };
+        std::vector<std::jthread> pool;
+        pool.reserve(nt - 1);
+        for (unsigned i = 1; i < nt; ++i) pool.emplace_back(worker, i);
+        worker(0);
+    } else {
+        std::vector<GroupEntry>    la(na), lb(same ? 0 : nb);
+        std::vector<std::uint64_t> rka(na), rkb(same ? 0 : nb);
+        int                        shared[MAX_K] = {}, avail[192] = {};
+        for (std::uint64_t g = 0; g < NG; ++g) {
+            comb_unrank(g, s, N, shared);
+            make_avail(shared, avail);
+            { // both lists, filled in stripes across the gang
+                std::vector<std::jthread> pool;
+                pool.reserve(nt - 1);
+                auto fill = [&](unsigned i) {
+                    const std::uint64_t lo = na * i / nt, hi = na * (i + 1) / nt;
+                    if (lo < hi)
+                        build_group_list(boards_a, ka, s, shared, avail, NR, ra, lo, hi,
+                                         la.data() + lo, rka.data() + lo);
+                    if (!same) {
+                        const std::uint64_t l2 = nb * i / nt, h2 = nb * (i + 1) / nt;
+                        if (l2 < h2)
+                            build_group_list(boards_b, kb, s, shared, avail, NR, rb, l2,
+                                             h2, lb.data() + l2, rkb.data() + l2);
+                    }
+                };
+                for (unsigned i = 1; i < nt; ++i) pool.emplace_back(fill, i);
+                fill(0);
+            }
+            std::atomic<std::uint64_t> cursor{0};
+            // Sized so the gang gets several chunks each even for a short A
+            // list: at a fixed 4096 the 13,366-entry list of a 2+4 split came
+            // to four chunks, and twenty of the twenty-four threads sat idle
+            // (300 s for a third of 3+3's pairs, which took 35 s).
+            const std::uint64_t CHUNK =
+                std::clamp<std::uint64_t>(na / (nt * 8ULL), 1, 1ULL << 12);
+            auto worker = [&](unsigned tid) {
+                for (;;) {
+                    const std::uint64_t lo =
+                        cursor.fetch_add(CHUNK, std::memory_order_relaxed);
+                    if (lo >= na) break;
+                    score_pairs(la.data(), rka.data(), lo, std::min(na, lo + CHUNK),
+                                same ? la.data() : lb.data(),
+                                same ? rka.data() : rkb.data(), same ? na : nb, perm,
+                                ka, tbest[tid]);
+                }
+            };
+            std::vector<std::jthread> pool;
+            pool.reserve(nt - 1);
+            for (unsigned i = 1; i < nt; ++i) pool.emplace_back(worker, i);
+            worker(0);
+            if (NG > 1 && (g + 1) % std::max<std::uint64_t>(1, NG / 20) == 0)
+                std::cout << "  ... " << (g + 1) << " / " << NG << " groups, "
+                          << ms_since(t0) << " ms\n" << std::flush;
+        }
+    }
+
+    PairBest best;
+    for (const PairBest& b : tbest) merge_pair(best, b);
+    std::cout << "\nsearched in " << ms_since(t0) << " ms\n";
+    if (best.score < 0) { std::cout << "no admissible pair\n"; return 1; }
+
+    std::cout << "k=" << target << " estimate: minimum " << best.score
+              << " safe square(s), reached by " << best.count
+              << " pair(s) (canonical first part)\n";
+
+    // The winning configuration, its two halves, and the estimated safe set.
+    int ca[MAX_K] = {}, cb[MAX_K] = {}, uni[MAX_K] = {};
+    comb_unrank(best.rank_a, ka, N, ca);
+    comb_unrank(best.rank_b, kb, N, cb);
+    int nu = 0;
+    for (int i = 0, j = 0; i < ka || j < kb;) {
+        const int v = (j >= kb || (i < ka && ca[i] <= cb[j])) ? ca[i] : cb[j];
+        if (i < ka && ca[i] == v) ++i;
+        if (j < kb && cb[j] == v) ++j;
+        uni[nu++] = v;
+    }
+    const SafeBits& sa = boards_a[best.rank_a];
+    const SafeBits& sb = boards_b[best.rank_b];
+    std::vector<Square> safe;
+    for (int i = 0; i < N; ++i)
+        if (((sa.w[i >> 6] & sb.w[i >> 6]) >> (i & 63)) & 1u)
+            safe.push_back(nth_square(i));
+
+    std::cout << "\nparts: " << ka << " trolls with "
+              << (std::popcount(sa.w[0]) + std::popcount(sa.w[1]) + std::popcount(sa.w[2]))
+              << " safe, " << kb << " trolls with "
+              << (std::popcount(sb.w[0]) + std::popcount(sb.w[1]) + std::popcount(sb.w[2]))
+              << " safe; union " << nu << " trolls with " << safe.size()
+              << " estimated safe\n";
+    for (const Square q : safe) std::cout << ' ' << coord_str(q);
+    std::cout << '\n' << cover_map(safe, nu, uni) << "  parts:";
+    for (int i = 0; i < ka; ++i) std::cout << " T" << coord_str(nth_square(ca[i]));
+    std::cout << "  |";
+    for (int i = 0; i < kb; ++i) std::cout << " T" << coord_str(nth_square(cb[i]));
+    std::cout << '\n';
+    return 0;
+}
+
 // Walk the optimal value-preserving line from a concrete position, printing
 // each ply until the capture. Uses probes so the displayed boards are exactly
 // the ones played (no symmetry canonicalization of what is shown).
@@ -2103,6 +2499,9 @@ int main(int argc, char** argv) {
             return cmd_cover(argv[2], std::stoi(argv[3]),
                              argc >= 5 ? std::max(1, std::stoi(argv[4])) : 1,
                              argc >= 6 ? std::stoull(argv[5]) : 4ULL);
+        if (cmd == "combine" && argc >= 6)
+            return cmd_combine(argv[2], std::stoi(argv[3]), std::stoi(argv[4]),
+                               std::stoi(argv[5]));
         if (cmd == "demo"  && argc >= 4) return cmd_demo(argv[2], std::stoi(argv[3]));
         if (cmd == "show"  && argc >= 5)
             return cmd_show(argv[2], std::vector<std::string>(argv + 3, argv + argc));
@@ -2118,6 +2517,7 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " deepest <dir> <k> [show_max]   (max-DTC positions; default shows 64)\n"
                  "  " << argv[0] << " cover <dir> <k> [shards] [show_max]  (safe-square histogram; C(164,k) counter bytes / shards)\n"
+                 "  " << argv[0] << " combine <dir> <ka> <kb> <shared>  (estimate class ka+kb-shared from two solved ones)\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"
                  "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show tables t Dh15 Tf12 Tf11 Ta10 Tm10\n"
                  "                                                 (pieces are D/T plus a file a..o and a rank 1..15)\n";
