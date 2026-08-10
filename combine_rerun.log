@@ -1,0 +1,320 @@
+=== combine 2 4 0
+combine k=2 + k=4 sharing 0 troll(s) -> an estimate for k=6
+  1 shared set(s) x 13366 x 29051001 part(s), 24 threads
+  built 13366 +  29051001 safe bitboards in 20987 ms
+  one group at a time, 1330 MiB of list per group
+
+searched in 62068 ms
+k=6 estimate: minimum 26 safe square(s), from 37 split(s) of 5 distinct configuration(s)
+
+[1 of 5] 6 trolls, 26 estimated safe (parts: 2 trolls with 122 safe, 4 with 68): j15 j14 k14 d13 c12 d12 b11 c11 d11 o10 o9 o8 o7 o6 b5 c5 d5 c4 d4 d3 j3 k3 l3 j2 k2 j1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  .               
+14               x  x  x  x  x  .  .            
+13            .  x  x  T  x  x  x  x  x         
+12         .  .  x  x  x  x  x  x  x  x  x      
+11      .  .  .  x  x  x  x  x  x  x  T  x  x   
+10   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 9   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 8   x  T  x  x  x  x  T  #  x  x  x  x  x  x  .
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 6   x  x  x  x  x  x  x  x  x  x  x  T  x  x  .
+ 5      .  .  .  x  x  x  x  x  x  x  x  x  x   
+ 4         .  .  x  x  x  x  x  x  x  x  x      
+ 3            .  x  x  T  x  x  .  .  .         
+ 2               x  x  x  x  x  .  .            
+ 1                  x  x  x  x  .               
+  show tables t Dj15 Tg13 Tl11 Tb8 Tg8 Tl6 Tg3
+  split: Tl11 Tb8  | Tg13 Tg8 Tl6 Tg3
+
+[2 of 5] 6 trolls, 26 estimated safe (parts: 2 trolls with 118 safe, 4 with 72): f15 g15 h15 i15 j15 m12 b11 m11 n11 a10 b10 m10 n10 o10 c4 d4 e4 k4 l4 m4 d3 e3 k3 l3 e2 k2
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  .  .  .  .  .               
+14               x  x  x  x  x  x  x            
+13            x  x  x  x  x  x  x  x  x         
+12         x  x  T  x  x  x  x  T  x  x  .      
+11      .  x  x  x  x  x  x  x  x  x  x  .  .   
+10   .  .  x  x  x  x  x  x  x  x  x  x  .  .  .
+ 9   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  x  x  x
+ 7   x  x  T  x  x  x  x  T  x  x  x  x  T  x  x
+ 6   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 5      x  x  x  x  x  x  x  x  x  x  x  x  x   
+ 4         .  .  .  x  x  x  x  x  .  .  .      
+ 3            .  .  x  x  T  x  x  .  .         
+ 2               .  x  x  x  x  x  .            
+ 1                  x  x  x  x  x               
+  show tables t Df15 Te12 Tj12 Tc7 Th7 Tm7 Th3
+  split: Te12 Tj12  | Tc7 Th7 Tm7 Th3
+
+(3 further configuration(s) not shown; raise show_max)
+=== combine 3 4 1
+combine k=3 + k=4 sharing 1 troll(s) -> an estimate for k=6
+  164 shared set(s) x 13203 x 708561 part(s), 24 threads
+  built 721764 +  29051001 safe bitboards in 21500 ms
+  one group per thread, 33 MiB of list per group
+  ... 8 / 164 groups, 70679 ms
+  ... 16 / 164 groups, 76624 ms
+  ... 24 / 164 groups, 101990 ms
+  ... 32 / 164 groups, 125090 ms
+  ... 40 / 164 groups, 145667 ms
+  ... 48 / 164 groups, 155992 ms
+  ... 56 / 164 groups, 177689 ms
+  ... 64 / 164 groups, 195638 ms
+  ... 72 / 164 groups, 202513 ms
+  ... 80 / 164 groups, 215482 ms
+  ... 88 / 164 groups, 223215 ms
+  ... 96 / 164 groups, 234164 ms
+  ... 104 / 164 groups, 239096 ms
+  ... 112 / 164 groups, 241585 ms
+  ... 120 / 164 groups, 241979 ms
+  ... 128 / 164 groups, 242158 ms
+  ... 136 / 164 groups, 242326 ms
+  ... 144 / 164 groups, 242445 ms
+  ... 152 / 164 groups, 256177 ms
+  ... 160 / 164 groups, 259582 ms
+
+searched in 260763 ms
+k=6 estimate: minimum 26 safe square(s), from 144 split(s) of 5 distinct configuration(s)
+
+[1 of 5] 6 trolls, 26 estimated safe (parts: 3 trolls with 94 safe, 4 with 74): f15 g15 h15 i15 j15 m12 b11 m11 n11 a10 b10 m10 n10 o10 c4 d4 e4 k4 l4 m4 d3 e3 k3 l3 e2 k2
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  .  .  .  .  .               
+14               x  x  x  x  x  x  x            
+13            x  x  x  x  x  x  x  x  x         
+12         x  x  T  x  x  x  x  T  x  x  .      
+11      .  x  x  x  x  x  x  x  x  x  x  .  .   
+10   .  .  x  x  x  x  x  x  x  x  x  x  .  .  .
+ 9   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  x  x  x
+ 7   x  x  T  x  x  x  x  T  x  x  x  x  T  x  x
+ 6   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 5      x  x  x  x  x  x  x  x  x  x  x  x  x   
+ 4         .  .  .  x  x  x  x  x  .  .  .      
+ 3            .  .  x  x  T  x  x  .  .         
+ 2               .  x  x  x  x  x  .            
+ 1                  x  x  x  x  x               
+  show tables t Df15 Te12 Tj12 Tc7 Th7 Tm7 Th3
+  split: Te12 Tj12 Tc7  | Te12 Th7 Tm7 Th3
+
+[2 of 5] 6 trolls, 26 estimated safe (parts: 3 trolls with 94 safe, 4 with 74): f15 g15 h15 i15 j15 m12 b11 m11 n11 a10 b10 m10 n10 o10 c4 d4 e4 k4 l4 m4 d3 e3 k3 l3 e2 k2
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  .  .  .  .  .               
+14               x  x  x  x  x  x  x            
+13            x  x  x  x  x  x  x  x  x         
+12         x  x  T  x  x  x  x  T  x  x  .      
+11      .  x  x  x  x  x  x  x  x  x  x  .  .   
+10   .  .  x  x  x  x  x  x  x  x  x  x  .  .  .
+ 9   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  x  x  x
+ 7   x  x  T  x  x  x  x  T  x  x  x  x  T  x  x
+ 6   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 5      x  x  x  x  x  x  x  x  x  x  x  x  x   
+ 4         .  .  .  x  x  x  x  x  .  .  .      
+ 3            .  .  x  x  x  x  x  .  .         
+ 2               .  x  x  T  x  x  .            
+ 1                  x  x  x  x  x               
+  show tables t Df15 Te12 Tj12 Tc7 Th7 Tm7 Th2
+  split: Te12 Tj12 Tc7  | Te12 Th7 Tm7 Th2
+
+(3 further configuration(s) not shown; raise show_max)
+=== combine 4 4 2
+combine k=4 + k=4 sharing 2 troll(s) -> an estimate for k=6
+  13366 shared set(s) x 13041 part(s), 24 threads
+  built 29051001  safe bitboards in 20913 ms
+  one group per thread, 0 MiB of list per group
+  ... 668 / 13366 groups, 35958 ms
+  ... 1336 / 13366 groups, 52034 ms
+  ... 2004 / 13366 groups, 68411 ms
+  ... 2672 / 13366 groups, 82326 ms
+  ... 3340 / 13366 groups, 100209 ms
+  ... 4008 / 13366 groups, 111673 ms
+  ... 4676 / 13366 groups, 129120 ms
+  ... 5344 / 13366 groups, 135020 ms
+  ... 6012 / 13366 groups, 153397 ms
+  ... 6680 / 13366 groups, 157531 ms
+  ... 7348 / 13366 groups, 167142 ms
+  ... 8016 / 13366 groups, 171915 ms
+  ... 8684 / 13366 groups, 173722 ms
+  ... 9352 / 13366 groups, 177232 ms
+  ... 10020 / 13366 groups, 177418 ms
+  ... 10688 / 13366 groups, 177946 ms
+  ... 11356 / 13366 groups, 178038 ms
+  ... 12024 / 13366 groups, 178151 ms
+  ... 12692 / 13366 groups, 178213 ms
+  ... 13360 / 13366 groups, 178271 ms
+
+searched in 178273 ms
+k=6 estimate: minimum 26 safe square(s), from 228 split(s) of 5 distinct configuration(s)
+
+[1 of 5] 6 trolls, 26 estimated safe (parts: 4 trolls with 74 safe, 4 with 70): j15 j14 k14 d13 c12 d12 b11 c11 d11 o10 o9 o8 o7 o6 b5 c5 d5 c4 d4 d3 j3 k3 l3 j2 k2 j1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  .               
+14               x  x  x  x  x  .  .            
+13            .  x  x  T  x  x  x  x  x         
+12         .  .  x  x  x  x  x  x  x  x  x      
+11      .  .  .  x  x  x  x  x  x  x  T  x  x   
+10   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 9   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 8   x  T  x  x  x  x  T  #  x  x  x  x  x  x  .
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 6   x  x  x  x  x  x  x  x  x  x  x  T  x  x  .
+ 5      .  .  .  x  x  x  x  x  x  x  x  x  x   
+ 4         .  .  x  x  x  x  x  x  x  x  x      
+ 3            .  x  x  T  x  x  .  .  .         
+ 2               x  x  x  x  x  .  .            
+ 1                  x  x  x  x  .               
+  show tables t Dj15 Tg13 Tl11 Tb8 Tg8 Tl6 Tg3
+  split: Tg13 Tl11 Tb8 Tg8  | Tg13 Tl11 Tl6 Tg3
+
+[2 of 5] 6 trolls, 26 estimated safe (parts: 4 trolls with 74 safe, 4 with 70): j15 j14 k14 d13 c12 d12 b11 c11 d11 o10 o9 o8 o7 o6 b5 c5 d5 c4 d4 d3 j3 k3 l3 j2 k2 j1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  .               
+14               x  x  x  x  x  .  .            
+13            .  x  x  T  x  x  x  x  x         
+12         .  .  x  x  x  x  x  x  x  x  x      
+11      .  .  .  x  x  x  x  x  x  x  T  x  x   
+10   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 9   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 8   x  x  T  x  x  x  T  #  x  x  x  x  x  x  .
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 6   x  x  x  x  x  x  x  x  x  x  x  T  x  x  .
+ 5      .  .  .  x  x  x  x  x  x  x  x  x  x   
+ 4         .  .  x  x  x  x  x  x  x  x  x      
+ 3            .  x  x  T  x  x  .  .  .         
+ 2               x  x  x  x  x  .  .            
+ 1                  x  x  x  x  .               
+  show tables t Dj15 Tg13 Tl11 Tc8 Tg8 Tl6 Tg3
+  split: Tg13 Tl11 Tc8 Tg8  | Tg13 Tl11 Tl6 Tg3
+
+(3 further configuration(s) not shown; raise show_max)
+=== combine 3 4 0 (k=7)
+combine k=3 + k=4 sharing 0 troll(s) -> an estimate for k=7
+  1 shared set(s) x 721764 x 29051001 part(s), 24 threads
+  built 721764 +  29051001 safe bitboards in 22027 ms
+  one group at a time, 1362 MiB of list per group
+
+searched in 2192263 ms
+k=7 estimate: minimum 12 safe square(s), from 28 split(s) of 18 distinct configuration(s)
+
+[1 of 18] 7 trolls, 12 estimated safe (parts: 3 trolls with 106 safe, 4 with 70): e14 k14 d3 e3 k3 l3 e2 k2 f1 g1 i1 j1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  x               
+14               .  x  x  T  x  x  .            
+13            x  x  x  x  x  x  x  x  x         
+12         x  x  x  x  x  x  x  x  x  x  x      
+11      x  T  x  x  x  x  x  x  x  x  x  T  x   
+10   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 9   x  x  x  x  x  x  x  T  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  x  x  x
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 6   x  x  T  x  x  x  x  x  x  x  x  x  T  x  x
+ 5      x  x  x  x  x  x  x  x  x  x  x  x  x   
+ 4         x  x  x  x  x  T  x  x  x  x  x      
+ 3            .  .  x  x  x  x  x  .  .         
+ 2               .  x  x  x  x  x  .            
+ 1                  .  .  x  .  .               
+  show tables t De14 Th14 Tc11 Tm11 Th9 Tc6 Tm6 Th4
+  split: Th14 Tc11 Tm11  | Th9 Tc6 Tm6 Th4
+
+[2 of 18] 7 trolls, 12 estimated safe (parts: 3 trolls with 101 safe, 4 with 70): e14 k14 d3 e3 k3 l3 e2 k2 f1 g1 i1 j1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  x               
+14               .  x  x  x  x  x  .            
+13            x  x  x  x  T  x  x  x  x         
+12         x  x  x  x  x  x  x  x  x  x  x      
+11      x  T  x  x  x  x  x  x  x  x  x  T  x   
+10   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 9   x  x  x  x  x  x  x  T  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  x  x  x
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 6   x  x  T  x  x  x  x  x  x  x  x  x  T  x  x
+ 5      x  x  x  x  x  x  x  x  x  x  x  x  x   
+ 4         x  x  x  x  x  T  x  x  x  x  x      
+ 3            .  .  x  x  x  x  x  .  .         
+ 2               .  x  x  x  x  x  .            
+ 1                  .  .  x  .  .               
+  show tables t De14 Th13 Tc11 Tm11 Th9 Tc6 Tm6 Th4
+  split: Th13 Tc11 Tm11  | Th9 Tc6 Tm6 Th4
+
+[3 of 18] 7 trolls, 12 estimated safe (parts: 3 trolls with 104 safe, 4 with 70): c12 n11 a6 b6 h6 i6 j6 b5 m5 n5 f1 g1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  x               
+14               x  T  x  x  x  x  x            
+13            x  x  x  x  x  x  x  T  x         
+12         .  x  x  x  x  x  x  x  x  x  x      
+11      x  x  x  x  x  x  x  x  x  x  x  x  .   
+10   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 9   x  x  T  x  x  x  x  T  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  T  x  x
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 6   .  .  x  x  x  x  x  .  .  .  x  x  x  x  x
+ 5      .  x  x  x  x  x  x  x  x  x  x  .  .   
+ 4         x  x  T  x  x  x  x  x  x  x  x      
+ 3            x  x  x  x  x  x  T  x  x         
+ 2               x  x  x  x  x  x  x            
+ 1                  .  .  x  x  x               
+  show tables t Dc12 Tf14 Tk13 Tc9 Th9 Tm8 Te4 Tj3
+  split: Tf14 Tk13 Tc9  | Th9 Tm8 Te4 Tj3
+
+[4 of 18] 7 trolls, 12 estimated safe (parts: 3 trolls with 101 safe, 4 with 70): c12 n11 a6 b6 h6 i6 j6 b5 m5 n5 f1 g1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  x               
+14               x  x  x  x  x  x  x            
+13            x  x  T  x  x  x  x  T  x         
+12         .  x  x  x  x  x  x  x  x  x  x      
+11      x  x  x  x  x  x  x  x  x  x  x  x  .   
+10   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 9   x  x  T  x  x  x  x  T  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  T  x  x
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 6   .  .  x  x  x  x  x  .  .  .  x  x  x  x  x
+ 5      .  x  x  x  x  x  x  x  x  x  x  .  .   
+ 4         x  x  T  x  x  x  x  x  x  x  x      
+ 3            x  x  x  x  x  x  T  x  x         
+ 2               x  x  x  x  x  x  x            
+ 1                  .  .  x  x  x               
+  show tables t Dc12 Tf13 Tk13 Tc9 Th9 Tm8 Te4 Tj3
+  split: Tf13 Tk13 Tc9  | Th9 Tm8 Te4 Tj3
+
+[5 of 18] 7 trolls, 12 estimated safe (parts: 3 trolls with 101 safe, 4 with 75): e14 k14 k13 l13 d3 e3 e2 k2 f1 g1 i1 j1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  x               
+14               .  x  x  T  x  x  .            
+13            x  x  x  x  x  x  x  .  .         
+12         x  x  x  x  x  x  x  x  x  x  x      
+11      x  T  x  x  x  x  x  x  x  x  x  x  x   
+10   x  x  x  x  x  x  x  x  x  x  x  x  T  x  x
+ 9   x  x  x  x  x  x  x  T  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  x  x  x
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 6   x  x  T  x  x  x  x  x  x  x  x  x  x  x  x
+ 5      x  x  x  x  x  x  x  x  x  x  x  T  x   
+ 4         x  x  x  x  x  T  x  x  x  x  x      
+ 3            .  .  x  x  x  x  x  x  x         
+ 2               .  x  x  x  x  x  .            
+ 1                  .  .  x  .  .               
+  show tables t De14 Th14 Tc11 Tm10 Th9 Tc6 Tm5 Th4
+  split: Th14 Tc11 Th9  | Tm10 Tc6 Tm5 Th4
+
+[6 of 18] 7 trolls, 12 estimated safe (parts: 3 trolls with 101 safe, 4 with 75): e14 k14 k13 l13 d3 e3 e2 k2 f1 g1 i1 j1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  x               
+14               .  x  x  x  x  x  .            
+13            x  x  x  x  T  x  x  .  .         
+12         x  x  x  x  x  x  x  x  x  x  x      
+11      x  T  x  x  x  x  x  x  x  x  x  x  x   
+10   x  x  x  x  x  x  x  x  x  x  x  x  T  x  x
+ 9   x  x  x  x  x  x  x  T  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  x  x  x
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 6   x  x  T  x  x  x  x  x  x  x  x  x  x  x  x
+ 5      x  x  x  x  x  x  x  x  x  x  x  T  x   
+ 4         x  x  x  x  x  T  x  x  x  x  x      
+ 3            .  .  x  x  x  x  x  x  x         
+ 2               .  x  x  x  x  x  .            
+ 1                  .  .  x  .  .               
+  show tables t De14 Th13 Tc11 Tm10 Th9 Tc6 Tm5 Th4
+  split: Th13 Tc11 Th9  | Tm10 Tc6 Tm5 Th4
+
+(12 further configuration(s) not shown; raise show_max)

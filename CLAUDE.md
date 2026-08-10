@@ -671,15 +671,42 @@ exactly, so the bias is measured rather than argued:
 | 5 | 45 | 45 | 2+3, 3+3∩1, 1+4 |
 | 6 | **21** | **26** | 3+3, 2+4, 3+4∩1, 4+4∩2, 5+5∩4 |
 
-Exact through k = 5 and **+5 at k = 6**, where every split agrees on 26 and they
-converge on much the same configuration (`Te12 Tj12 Tc7 Th7 Tm7 Th3` for the
-small parts, `Tj13 Te12 Tm8 Tc7 Th7 Th3` for 5+5) — neither of which is the true
-optimum. That is the predicted failure mode and it lines up with the `cover`
-finding above: the intersection reproduces packing exactly and is blind to
-cooperation, and k = 6 is exactly where cooperation starts to matter. Read a
-k = 7 estimate as an **upper bound in practice, biased high by at least ~5**,
-and treat a configuration with a small estimate as a candidate for a targeted
-reachable-subgraph search rather than as an answer.
+Exact through k = 5 and **+5 at k = 6**, where every split agrees on 26 — which
+is not the true optimum. That is the predicted failure mode and it lines up with
+the `cover` finding above: the intersection reproduces packing exactly and is
+blind to cooperation, and k = 6 is exactly where cooperation starts to matter.
+Read a k = 7 estimate as an **upper bound in practice, biased high by at least
+~5**, and treat a configuration with a small estimate as a candidate for a
+targeted reachable-subgraph search rather than as an answer.
+
+The splits agree on the score and **disagree on the winners**, which is worth
+knowing before reading a candidate list:
+
+| split at target 6 | splits at the minimum | distinct configurations |
+|---|--:|--:|
+| 3+3 | 44 | **2** |
+| 2+4 | 37 | 5 |
+| 3+4∩1 | 144 | 5 |
+| 4+4∩2 | 228 | 5 |
+
+The three shapes carrying a 4-troll part find the same 5; 3+3, whose halves are
+both weak, finds only 2 of them. A 4-troll half hunts to DTC 21 where a 3-troll
+half stops at 3, so **one strong half matters more than balance** — and no shape
+dominates another, since going from 3+3 to 2+4 strengthens one part and weakens
+the other. A configuration can therefore score 26 under a 2+4 cut and strictly
+more under all ten of its 3+3 cuts, which is exactly what
+`Te12 Tj12 Tc7 Th7 Tm7 Th3` does.
+
+Why any of them win is visible in the part sizes: the winners sit exactly on the
+inclusion-exclusion floor `|safe(A)| + |safe(B)| − 164`, at 118 + 72 for the 2+4
+winner and 94 + 96 for the 3+3 one. Equality means the two halves' safe sets
+**tile the board** — every square is safe in at most one half — so a
+configuration wins when it admits a cut into complementary halves, and which
+cuts exist depends on the shape.
+
+Note also that the split counts overstate the candidates badly and must not be
+read as configuration counts: one target configuration decomposes 42 ways under
+6+6∩5, 140 under 4+4∩1, 210 under 5+5∩3.
 
 **The floor does not move with the split shape, and 5+5∩4 is what settles
 that.** The obvious hope is that bigger parts do better, since a k ≤ 4 class is
@@ -715,11 +742,14 @@ hunted. Nothing in the calibration shows that effect winning anywhere.
 
 ### Two performance results worth not re-deriving
 
-- **Tiling the pair loop does not pay.** The B list is streamed once per A and
-  is tens of MB, which looks bandwidth-bound; holding 32 A entries in L1 and
-  streaming B once per tile measured **3% slower** (3+3 disjoint on 24 threads:
-  35.2 s tiled against 34.3 s plain). The access is perfectly sequential and the
-  prefetcher already covers it.
+- **Tiling the pair loop does not pay _where the B list is small_.** Holding 32
+  A entries in L1 and streaming B once per tile measured **3% slower** on 3+3
+  disjoint (24 threads: 35.2 s tiled against 34.3 s plain) — the access is
+  sequential and the prefetcher covers it. That result does not generalize, and
+  the note used to claim it did: 3+3's B list is 34.6 MB, while 3+4's is 1.36 GB
+  and ran at 1.28e9 pairs/s against 1.9e9 for the small-list runs, which is
+  bandwidth-bound. Tiling would likely pay there and in the group-parallel path.
+  It is irrelevant to 6+6∩5, whose groups are 7.6 KB.
 - **The single-group path needs an adaptive chunk.** With `shared = 0` there is
   one group, so the gang is split over the A list; at a fixed 4096 the
   13,366-entry list of a 2+4 split came to four chunks and twenty of
@@ -734,16 +764,34 @@ major faults, 27.1 GiB peak RSS) and cost ~3x what it should; it stayed at 99%
 user and 0% iowait throughout, because the evicted pages are the written-once
 board entries nothing reads again until the search.
 
-The k = 7 splits are 2.6e12 pairs (3+4) and 1.0e13 (4+4∩1), so roughly 25 min
-and 90 min here and a few minutes each on the server. 6+6∩5 scores ~3e12 pairs
-after the canonical cut, about ten minutes on 128 threads — its cost is the
-30-40 minute bitboard build, not the search.
+At k = 7, 3+4 is 2.6e12 pairs and measured **36 min** here. 4+4∩1 is 1.0e13 and
+was abandoned at ~5 h — three times the rate its pair count predicts, because
+the group-parallel path gives every thread its *own* 32 MiB list, so 24 threads
+pull 768 MB of distinct streams at once. (3+3, which the rate was calibrated on,
+shares one 34.6 MB list across the gang.) 6+6∩5 is only ~3e12 pairs after the
+canonical cut and its groups are 7.6 KB, so that pathology cannot arise; about
+ten minutes on 128 threads, and its real cost is the bitboard build.
 
-One caveat for a long server run that was worth fixing rather than living
-with: in the group-parallel path the progress line has to be printed by
-whichever thread crosses the mark. Gating it on `tid == 0 && d % step == 0`
-leaves it silent, because `d` is the gang's shared counter and thread 0 sees
-only its own scattered 1/nt of the values.
+Progress reporting has to be printed by whichever thread crosses the mark, in
+both paths, and got this wrong twice. In the group-parallel path,
+`tid == 0 && d % step == 0` is silent, because `d` is the gang's shared counter
+and thread 0 sees only its own scattered 1/nt of the values. In the
+single-group path the per-group line cannot fire at all, since there is one
+group — that left the 36-minute 3+4 run without a single line of output; it
+reports over the A list instead.
+
+### The k = 7 estimate
+
+3+4 disjoint: **12 safe squares, from 28 splits of 18 distinct configurations**
+(36 min on 24 threads). Against the measured +5 bias that points at a true value
+near 7, so seven trolls very likely do *not* cover the board either — for zero,
+the estimate would have to be biased by 12, more than double its k = 6 error.
+
+The candidate structure is nothing like k = 6's, and that is the interesting
+part. At target 6 the splits collapsed onto 2-5 configurations; at target 7,
+28 splits carry 18 distinct configurations, nearly one apiece. Several share the
+same safe set — `e14 k14 d3 e3 k3 l3 e2 k2 f1 g1 i1 j1` — and differ by one
+troll, e.g. `Th14 Tc11 Tm11 Th9 Tc6 Tm6 Th4` against the same with `Th13`.
 
 ## Status and non-goals
 

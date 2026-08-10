@@ -2456,15 +2456,28 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s,
             // (300 s for a third of 3+3's pairs, which took 35 s).
             const std::uint64_t CHUNK =
                 std::clamp<std::uint64_t>(na / (nt * 8ULL), 1, 1ULL << 12);
+            // With one group the per-group line never fires, which left a
+            // shared = 0 search silent for its whole run (36 minutes for 3+4).
+            // Report the A list instead, from whichever thread crosses a mark.
+            std::atomic<std::uint64_t> adone{0};
+            const std::uint64_t        astep = std::max<std::uint64_t>(1, na / 20);
             auto worker = [&](unsigned tid) {
                 for (;;) {
                     const std::uint64_t lo =
                         cursor.fetch_add(CHUNK, std::memory_order_relaxed);
                     if (lo >= na) break;
-                    score_pairs(la.data(), rka.data(), lo, std::min(na, lo + CHUNK),
+                    const std::uint64_t hi = std::min(na, lo + CHUNK);
+                    score_pairs(la.data(), rka.data(), lo, hi,
                                 same ? la.data() : lb.data(),
                                 same ? rka.data() : rkb.data(), same ? na : nb, perm,
                                 ka, kb, tbest[tid]);
+                    if (NG == 1) {
+                        const std::uint64_t d =
+                            adone.fetch_add(hi - lo, std::memory_order_relaxed) + (hi - lo);
+                        if (d / astep != (d - (hi - lo)) / astep)
+                            std::cout << "  ... " << d << " / " << na << " parts, "
+                                      << ms_since(t0) << " ms\n" << std::flush;
+                    }
                 }
             };
             std::vector<std::jthread> pool;
