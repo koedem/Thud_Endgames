@@ -657,17 +657,33 @@ exactly, so the bias is measured rather than argued:
 | 2 | 114 | 114 | 1+1 |
 | 3 | 89 | 89 | 1+2, 2+2∩1 |
 | 5 | 45 | 45 | 2+3, 3+3∩1 |
-| 6 | **21** | **26** | 3+3, 2+4, 3+4∩1, 4+4∩2 |
+| 6 | **21** | **26** | 3+3, 2+4, 3+4∩1, 4+4∩2, 5+5∩4 |
 
-Exact through k = 5 and **+5 at k = 6**, where all four splits agree on 26 and
-converge on the same configuration (`Te12 Tj12 Tc7 Th7 Tm7 Th3`) — which is not
-the true optimum. That is the predicted failure mode and it lines up with the
-`cover` finding above: the intersection reproduces packing exactly and is blind
-to cooperation, and k = 6 is exactly where cooperation starts to matter. Adding
-more split shapes does not help; they all miss the same thing. So read a k = 7
-estimate as an **upper bound in practice, biased high by at least ~5**, and
-treat a configuration with a small estimate as a candidate for a targeted
+Exact through k = 5 and **+5 at k = 6**, where every split agrees on 26 and they
+converge on much the same configuration (`Te12 Tj12 Tc7 Th7 Tm7 Th3` for the
+small parts, `Tj13 Te12 Tm8 Tc7 Th7 Th3` for 5+5) — neither of which is the true
+optimum. That is the predicted failure mode and it lines up with the `cover`
+finding above: the intersection reproduces packing exactly and is blind to
+cooperation, and k = 6 is exactly where cooperation starts to matter. Read a
+k = 7 estimate as an **upper bound in practice, biased high by at least ~5**,
+and treat a configuration with a small estimate as a candidate for a targeted
 reachable-subgraph search rather than as an answer.
+
+**The floor does not move with the split shape, and 5+5∩4 is what settles
+that.** The obvious hope is that bigger parts do better, since a k ≤ 4 class is
+a pure packing and has no cooperation in it to contribute. It is false: parts of
+size 5 — which do hunt cooperatively, and whose winning halves here are near
+their own class optimum at 46 and 52 safe against a minimum of 45 — return the
+same 26 as 3+3 does. The reason is visible in `cover`'s k = 6 optimum: the 10
+squares it hunts cooperatively are hunted by *neither* half under *any* split,
+so every split scores them safe.
+
+This matters for what to run at k = 7, because **5+5∩4 → 6 is the same shape as
+6+6∩5 → 7** — each half one troll short of the target. It is the closest
+available proxy, and it says the 550 GiB of k = 6 bitboards would buy nothing
+that 3+4 or 4+4∩1 does not already give. Run the cheap splits first, and treat
+6+6∩5 as a confirmation to spend a big machine on only if something depends on
+it.
 
 The errors can in principle go the other way too — B's trolls can block the
 maneuver A would have hunted with, and they add hurl targets, so the dwarf may
@@ -688,7 +704,12 @@ hunted. Nothing in the calibration shows that effect winning anywhere.
   35 s. Sized against the thread count it is 54.4 s.
 
 Times on 24 desktop threads: 3+3 35 s, 2+4 54 s, 4+4∩2 2 min 42 s, 3+4∩1
-4 min 19 s. The k = 7 splits are 2.6e12 pairs (3+4) and 1.0e13 (4+4∩1), so
+4 min 19 s, 5+5∩4 **16 min 59 s** — of which the search is only 1 min 40 s and
+the rest is building 929 M bitboards. That build wants 20.8 GiB of boards next
+to 10.9 GiB of materialized values on a 31 GiB desktop, so it swapped (1.76 M
+major faults, 27.1 GiB peak RSS) and cost ~3x what it should; it stayed at 99%
+user and 0% iowait throughout, because the evicted pages are the written-once
+board entries nothing reads again until the search. The k = 7 splits are 2.6e12 pairs (3+4) and 1.0e13 (4+4∩1), so
 roughly 25 min and 90 min here and a few minutes each on the server. 6+6∩5
 scores ~3e12 pairs after the canonical cut, about ten minutes on 128 threads —
 its cost is the 30-40 minute bitboard build, not the search.

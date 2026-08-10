@@ -1,0 +1,70 @@
+combine k=5 + k=5 sharing 4 troll(s) -> an estimate for k=6
+  29051001 shared set(s) x 160 part(s), 24 threads
+  built 929632032  safe bitboards in 916191 ms
+  one group per thread, 0 MiB of list per group
+  ... 1452550 / 29051001 groups, 927367 ms
+  ... 2905100 / 29051001 groups, 938367 ms
+  ... 4357650 / 29051001 groups, 946758 ms
+  ... 5810200 / 29051001 groups, 959048 ms
+  ... 7262750 / 29051001 groups, 964768 ms
+  ... 8715300 / 29051001 groups, 973199 ms
+  ... 10167850 / 29051001 groups, 980096 ms
+  ... 11620400 / 29051001 groups, 983167 ms
+  ... 13072950 / 29051001 groups, 989126 ms
+  ... 14525500 / 29051001 groups, 992862 ms
+  ... 15978050 / 29051001 groups, 995423 ms
+  ... 17430600 / 29051001 groups, 998379 ms
+  ... 18883150 / 29051001 groups, 1001135 ms
+  ... 20335700 / 29051001 groups, 1003442 ms
+  ... 21788250 / 29051001 groups, 1005723 ms
+  ... 23240800 / 29051001 groups, 1007969 ms
+  ... 24693350 / 29051001 groups, 1010174 ms
+  ... 26145900 / 29051001 groups, 1012347 ms
+  ... 27598450 / 29051001 groups, 1014493 ms
+  ... 29051000 / 29051001 groups, 1016646 ms
+
+searched in 1016646 ms
+k=6 estimate: minimum 26 safe square(s), reached by 223 pair(s) (canonical first part)
+
+parts: 5 trolls with 46 safe, 5 trolls with 52 safe; union 6 trolls with 26 estimated safe
+ f15 g15 b11 m11 n11 a10 b10 h10 i10 j10 k5 l5 m5 n5 c4 d4 e4 k4 l4 m4 d3 e3 k3 l3 e2 k2
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  .  .  x  x  x               
+14               x  x  x  x  x  x  x            
+13            x  x  x  x  x  x  T  x  x         
+12         x  x  T  x  x  x  x  x  x  x  x      
+11      .  x  x  x  x  x  x  x  x  x  x  .  .   
+10   .  .  x  x  x  x  x  .  .  .  x  x  x  x  x
+ 9   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  T  x  x
+ 7   x  x  T  x  x  x  x  T  x  x  x  x  x  x  x
+ 6   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 5      x  x  x  x  x  x  x  x  x  .  .  .  .   
+ 4         .  .  .  x  x  x  x  x  .  .  .      
+ 3            .  .  x  x  T  x  x  .  .         
+ 2               .  x  x  x  x  x  .            
+ 1                  x  x  x  x  x               
+  parts: Tj13 Te12 Tm8 Tc7 Th7  | Tj13 Te12 Tc7 Th7 Th3
+	Command being timed: "./build/Thud_Endgames combine tables 5 5 4"
+	User time (seconds): 22724.68
+	System time (seconds): 80.07
+	Percent of CPU this job got: 2238%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 16:58.95
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 28464740
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 1757083
+	Minor (reclaiming a frame) page faults: 11102066
+	Voluntary context switches: 1106061
+	Involuntary context switches: 4283479
+	Swaps: 0
+	File system inputs: 7579888
+	File system outputs: 48
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
