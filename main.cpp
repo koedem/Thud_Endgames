@@ -48,9 +48,10 @@ static std::string scratch_dir() {
 // its streaming scan against a direct probe of every configuration.
 static std::vector<std::uint64_t> cover_by_config(const TableMap& t, int k, unsigned nt);
 static std::vector<std::uint64_t> cover_reference(const TableMap& t, int k);
-// The per-configuration safe bitboards `combine` is built on, histogrammed.
+// The per-configuration safe bitboards `combine` is built on, histogrammed;
+// `scan` picks the streaming builder over the probing one.
 static std::vector<std::uint64_t> safe_bits_by_config(const std::string& path, int k,
-                                                      unsigned nt);
+                                                      unsigned nt, bool scan);
 
 static void check(bool ok, const std::string& what) {
     std::cout << (ok ? "[ OK ] " : "[FAIL] ") << what << '\n';
@@ -718,9 +719,14 @@ static int run_tests() {
         // and have to agree square for square -- a popcount histogram over all
         // configurations catches any board that is right in count but wrong in
         // content only if some other board compensates, which nothing does.
-        check(safe_bits_by_config(ctable_path(dir, ck), ck, 4) == ref,
+        check(safe_bits_by_config(ctable_path(dir, ck), ck, 4, false) == ref,
               "combine k=" + std::to_string(ck) +
-                  ": safe bitboards match the direct probe");
+                  ": probed safe bitboards match the direct probe");
+        // The streaming builder reaches the same boards a third way again --
+        // one index-ordered pass, delivering each slot's 8 images blind.
+        check(safe_bits_by_config(ctable_path(dir, ck), ck, 4, true) == ref,
+              "combine k=" + std::to_string(ck) +
+                  ": scanned safe bitboards match the direct probe");
     }
 
     // Demo endgame + perft smoke (just that it runs and is non-zero).
@@ -2046,7 +2052,7 @@ void merge_pair(PairBest& into, const PairBest& b) {
 // to be materialized first -- successor-free as this is, the 164 probes of one
 // configuration still scatter across the whole index, since the dwarf square is
 // the slowest-varying coordinate.
-static std::vector<SafeBits> build_safe_bits(TableMap& t, int k, unsigned nt) {
+static std::vector<SafeBits> build_safe_bits_probe(TableMap& t, int k, unsigned nt) {
     const int           N  = num_squares();
     const int           M  = 1 - 4 * k;
     const std::uint64_t NC = binomial(N, k);
@@ -2087,13 +2093,110 @@ static std::vector<SafeBits> build_safe_bits(TableMap& t, int k, unsigned nt) {
     return out;
 }
 
+// The same bitboards, filled by an index-ordered streaming pass instead: one
+// decompression per block, and no materialized value region at all. That is the
+// difference between needing the board array and needing the board array plus
+// 2 bits per position of the class -- 550 GiB against 838 GiB at k = 6, which
+// is what decides whether 6+6 sharing 5 fits a machine.
+//
+// The fill is far simpler than `cover`'s counter fill, for one reason: setting
+// a bit is IDEMPOTENT. Each slot's 8 images are delivered unconditionally, so
+// neither of the two traps that make the counter version delicate applies --
+// a class stored at two slots (the twin-slot rule) just writes the same bits
+// twice, and a configuration with a stabilizer just receives an image more than
+// once. There is no multiplicity to get right and nothing to deduplicate.
+static std::vector<SafeBits> build_safe_bits_scan(const TableMap& t, int k, unsigned nt) {
+    const int           N  = num_squares();
+    const std::uint64_t NC = binomial(N, k);
+    const std::uint64_t CB = binomial(N - 1, k);
+    const SymIndex      idx(k);
+    const std::uint64_t per_side = idx.per_side(), S = idx.size();
+    if (t.size() != S) throw std::runtime_error("table size does not match k");
+
+    const int* perm[8];
+    for (int u = 0; u < 8; ++u) perm[u] = sym_perm(u);
+    const int*       canon = sym_canon();
+    std::vector<int> reps;
+    for (int i = 0; i < N; ++i)
+        if (canon[i] == i) reps.push_back(i);
+
+    std::vector<SafeBits> out(NC);
+    const std::uint64_t   NB = t.block_count();
+    const std::uint64_t   b0 = per_side >> CT_BLOCK_SHIFT;
+
+    std::atomic<std::uint64_t> next{0};
+    constexpr std::uint64_t    GRAB = 64; // blocks per grab
+
+    auto worker = [&] {
+        int c[MAX_K] = {}, T[MAX_K] = {};
+        for (;;) {
+            const std::uint64_t g = next.fetch_add(GRAB, std::memory_order_relaxed);
+            if (b0 + g >= NB) break;
+            const std::uint64_t lo = b0 + g, hi = std::min(NB, lo + GRAB);
+            for (std::uint64_t b = lo; b < hi; ++b) {
+                const std::uint64_t p0 = std::max(per_side, b << CT_BLOCK_SHIFT);
+                const std::uint64_t p1 = std::min(S, (b + 1) << CT_BLOCK_SHIFT);
+                if (p0 >= p1) continue;
+                const std::uint64_t* words = t.value_block(b);
+
+                std::uint64_t pos = p0 - per_side;
+                std::uint64_t wi  = pos / CB;
+                std::uint64_t r   = pos - wi * CB;
+                int           w   = reps[wi];
+                comb_unrank(r, k, N - 1, c);
+
+                for (std::uint64_t p = p0; p < p1; ++p) {
+                    for (int j = 0; j < k; ++j) T[j] = c[j] >= w ? c[j] + 1 : c[j];
+                    const std::uint64_t o    = p & (CT_BLOCK_POS - 1);
+                    const unsigned      code = unsigned(words[o >> 5] >> ((o & 31) << 1)) & 3u;
+                    // Odd codes are M and M+4: the dwarf is never captured.
+                    if (code & 1u)
+                        for (int u = 0; u < 8; ++u) {
+                            const std::uint64_t rk = image_rank(perm[u], T, k);
+                            const int           d  = perm[u][w];
+                            std::atomic_ref<std::uint64_t>(out[rk].w[d >> 6])
+                                .fetch_or(1ULL << (d & 63), std::memory_order_relaxed);
+                        }
+
+                    if (++r == CB) { // next dwarf slice
+                        r = 0;
+                        if (++wi < reps.size()) {
+                            w = reps[wi];
+                            for (int j = 0; j < k; ++j) c[j] = j;
+                        }
+                    } else {
+                        comb_next(c, k, N - 1);
+                    }
+                }
+            }
+        }
+    };
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(nt - 1);
+        for (unsigned i = 1; i < nt; ++i) pool.emplace_back(worker);
+        worker();
+    }
+    return out;
+}
+
+// The scan by default: it is both smaller (no materialized values) and less
+// work (one pass over the troll-to-move half against 164 probes per
+// configuration). THUD_COMBINE_PROBE=1 selects the probing builder, which is
+// what the suite checks the scan against.
+static std::vector<SafeBits> build_safe_bits(TableMap& t, int k, unsigned nt) {
+    if (std::getenv("THUD_COMBINE_PROBE")) return build_safe_bits_probe(t, k, nt);
+    return build_safe_bits_scan(t, k, nt);
+}
+
 // The popcount histogram of the built bitboards -- the same quantity `cover`
 // reports as by_config, reached without a single symmetry argument. The suite
 // checks the two against each other.
 static std::vector<std::uint64_t> safe_bits_by_config(const std::string& path, int k,
-                                                      unsigned nt) {
+                                                      unsigned nt, bool scan) {
     TableMap                    t(path);
-    const std::vector<SafeBits> b = build_safe_bits(t, k, nt);
+    const std::vector<SafeBits> b =
+        scan ? build_safe_bits_scan(t, k, nt) : build_safe_bits_probe(t, k, nt);
     std::vector<std::uint64_t>  hist(std::size_t(num_squares() - k) + 1, 0);
     for (const SafeBits& s : b)
         hist[std::size_t(std::popcount(s.w[0]) + std::popcount(s.w[1]) +

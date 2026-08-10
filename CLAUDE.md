@@ -70,6 +70,7 @@ Environment variables:
 | `THUD_TIMING=1` | per-phase timing, op counters, and RSS/peak-RSS for the solver |
 | `THUD_THREADS=n` | thread count for the solver's gang — including the table writer and the previous-class decompression — and for `verify` and `deepest` (default: hardware concurrency) |
 | `THUD_FULL=1` | enables the slow parts of `test`, and `cover`'s direct-probe cross-check where the class is small enough (k ≤ 3) |
+| `THUD_COMBINE_PROBE=1` | `combine` builds its safe bitboards by probing instead of by scanning — the cross-check path, and 287 GiB dearer at k = 6 |
 | `THUD_CACHE_BLOCKS=n` | decompressed blocks cached per thread per table (default 64, 64 KiB each) |
 | `THUD_MATERIALIZE=1` | `verify` decompresses both value regions into RAM up front instead of probing blocks — 2 bits per position of each class (0.34 GiB at k = 4, 10.9 at k = 5, 287 at k = 6) |
 | `THUD_VERIFY_CKPT=path` | where a full-sweep `verify` keeps its checkpoint (default `<dir>/verify_k<k>.ckpt`) |
@@ -627,25 +628,35 @@ The cost is 8x the memory of a folded array — 24 B per configuration, so 17 MB
 at k = 3, 697 MB at k = 4, 22.3 GB at k = 5, and 591 GB (550 GiB) at k = 6.
 Everything through 4+4 fits a desktop.
 
-Note what the k = 6 figure has to be added to. `build_safe_bits` probes
-configuration by configuration, and those 158 probes scatter across the whole
-index, so it materializes the value region first — 287 GiB at k = 6. The peak
-is therefore **838 GiB, not 550**, which is why 6+6 sharing 5 needs the 1 TB
-machine rather than the 756 GiB one. Each table is scoped to its own build so
-the region is released before the search, but the build's own peak is what
-sizes the machine. Building the bitboards from `cover`'s streaming scan instead
-would remove the materialization entirely and is the way to fit 6+6 on a
-smaller box; it is also simpler than the counter fill, since setting a bit is
-idempotent and neither the twin-slot rule nor the multiplicity arithmetic has
-any work to do.
+There are two builders, and which one runs decides whether that 550 GiB is the
+whole cost. **Probing** (`THUD_COMBINE_PROBE=1`) walks configuration by
+configuration, and those 164 probes scatter across the whole index, so it
+materializes the value region first — 287 GiB at k = 6, for an **838 GiB peak**.
+**Scanning** is the default: one index-ordered pass over the troll-to-move half,
+each block decompressed once, no materialized region at all, so the peak is the
+board array alone. That is the difference between 6+6 sharing 5 needing the 1 TB
+machine and fitting the 756 GiB one, and it is less work besides — one pass over
+the class against 164 probes per configuration.
 
-Two things are deliberately *not* stored. The troll set is implicit in the rank,
-and a group's list is walked as combinations of the available squares, so the
-overlap mask is the loop variable — it lives in the per-group buffer and never
-in the per-configuration array. And the safe bitboards are built by **direct
-probing** rather than out of `cover`'s streaming scan, so the two share no
-symmetry reasoning and agreeing on the popcount histogram is a real check. That
-check is in the suite at k ≤ 2.
+The scan fill is far simpler than `cover`'s counter fill, for one reason:
+setting a bit is **idempotent**. Each slot's 8 images are delivered
+unconditionally, so neither of the two traps that make the counter version
+delicate applies — a class stored at two slots writes the same bits twice, and a
+configuration with a stabilizer receives an image more than once. There is no
+multiplicity to compute and nothing to deduplicate. Keeping the probing builder
+is what makes that checkable: the two reach the same boards by disjoint routes,
+and the suite holds both against the direct probe at k <= 2, with k = 3 and k = 4
+agreeing on estimate *and* pair count (which needs the arrays bit-identical, not
+merely equal at the minimum).
+
+Each table is also scoped to its own build, so a materialized region is released
+before the search rather than standing next to the board array for its
+duration.
+
+One thing is deliberately *not* stored: the troll set. It is implicit in the
+rank, and a group's list is walked as combinations of the available squares, so
+the overlap mask is the loop variable — it lives in the per-group buffer and
+never in the per-configuration array.
 
 ### The calibration says it is conservative
 
@@ -656,7 +667,8 @@ exactly, so the bias is measured rather than argued:
 |--:|--:|--:|---|
 | 2 | 114 | 114 | 1+1 |
 | 3 | 89 | 89 | 1+2, 2+2∩1 |
-| 5 | 45 | 45 | 2+3, 3+3∩1 |
+| 4 | 64 | 64 | 1+3 |
+| 5 | 45 | 45 | 2+3, 3+3∩1, 1+4 |
 | 6 | **21** | **26** | 3+3, 2+4, 3+4∩1, 4+4∩2, 5+5∩4 |
 
 Exact through k = 5 and **+5 at k = 6**, where every split agrees on 26 and they
@@ -681,9 +693,20 @@ so every split scores them safe.
 This matters for what to run at k = 7, because **5+5∩4 → 6 is the same shape as
 6+6∩5 → 7** — each half one troll short of the target. It is the closest
 available proxy, and it says the 550 GiB of k = 6 bitboards would buy nothing
-that 3+4 or 4+4∩1 does not already give. Run the cheap splits first, and treat
-6+6∩5 as a confirmation to spend a big machine on only if something depends on
-it.
+that 3+4 or 4+4∩1 does not already give. Run the cheap splits first.
+
+The counter-argument is worth stating, because it is not silly: k = 6 is the
+first class whose *optimum* hunts cooperatively, so 6-troll halves are drawn
+from a qualitatively richer class than 5-troll ones, and 5+5∩4 may simply have
+had nothing good to work with. What answers it is that the 5+5∩4 search
+minimizes over every pair, so it also scored all 15 ways of splitting `cover`'s
+true optimum `Tg13 Tl10 Tg8 Tc7 Tl5 Tg4` into two 5-subsets — and the global
+minimum came back 26 against that configuration's true 21. Every split of it
+therefore misses at least 5 squares. Cooperation is not absent from the k = 5
+class either (it has forced captures out to DTC 37); what is special about k = 6
+is only that cooperation wins at the coverage optimum. Still, the argument is
+about a number, and with the scan builder 6+6∩5 costs 550 GiB rather than
+838.
 
 The errors can in principle go the other way too — B's trolls can block the
 maneuver A would have hunted with, and they add hurl targets, so the dwarf may
