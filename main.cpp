@@ -2187,9 +2187,14 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s) {
               << (same ? "" : (" x " + std::to_string(nb))) << " part(s), "
               << nt << " threads\n";
 
-    const auto t0 = sclock::now();
-    TableMap   ta(ctable_path(dir, ka));
-    std::vector<SafeBits> boards_a = build_safe_bits(ta, ka, nt);
+    // Each table is scoped to its build. build_safe_bits materializes the value
+    // region to probe it, and that region is dead the moment the bitboards
+    // exist -- but it lives in the TableMap, so a table left open holds it for
+    // the whole search. At k = 6 that is 287 GiB standing next to a 550 GiB
+    // board array, and the difference between a 900 GB peak and a 591 GB one.
+    const auto            t0 = sclock::now();
+    std::vector<SafeBits> boards_a;
+    { TableMap ta(ctable_path(dir, ka)); boards_a = build_safe_bits(ta, ka, nt); }
     std::vector<SafeBits> boards_b_store;
     if (!same) {
         TableMap tb(ctable_path(dir, kb));
@@ -2242,7 +2247,12 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s) {
                             tbest[tid]);
                 const std::uint64_t d = done.fetch_add(1, std::memory_order_relaxed) + 1;
                 const std::uint64_t step = std::max<std::uint64_t>(1, NG / 20);
-                if (tid == 0 && d % step == 0)
+                // Whichever thread crosses the mark reports it. Testing
+                // `tid == 0 && d % step == 0` instead makes an hour-long run
+                // silent: `d` is the gang's shared count, so thread 0 sees only
+                // its own scattered 1/nt of the values and lands on an exact
+                // multiple by luck -- at 930 M groups, essentially never.
+                if (d / step != (d - 1) / step)
                     std::cout << "  ... " << d << " / " << NG << " groups, "
                               << ms_since(t0) << " ms\n" << std::flush;
             }

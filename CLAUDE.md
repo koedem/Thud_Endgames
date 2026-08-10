@@ -601,8 +601,15 @@ k = 7 cannot be solved (~17 TiB), but the question it would settle is narrow:
 all? `combine <dir> <ka> <kb> <shared>` estimates it without the class. Split a
 7-troll configuration into two parts that are each a solved class and take the
 **intersection of their safe sets** as an estimate of the union's, so
-`ka + kb − shared = 7`: 3+4 disjoint, 4+4 sharing one troll, 5+5 sharing three.
-A shared troll does double duty in both halves.
+`ka + kb − shared = 7`: 3+4 disjoint, 4+4 sharing one troll, 5+5 sharing three,
+6+6 sharing five. A shared troll does double duty in both halves.
+
+The search is keyed on the **shared set**, not on pairs of configurations, so
+`shared` costs nothing to raise: a group is one shared set S, and the two parts
+are S plus disjoint complements drawn from the other 164−s squares. At
+shared = 5 a group is the 159 configurations extending one 5-set and the pairs
+within it are exactly the "differs in one troll" neighbours — 929,632,032
+groups of 159, never a quadratic sweep of the 24.6 billion configurations.
 
 ### Concrete configurations, never folded ones
 
@@ -617,8 +624,20 @@ canonicalizes A carries B and the shared trolls with it, so every pair is still
 reached.
 
 The cost is 8x the memory of a folded array — 24 B per configuration, so 17 MB
-at k = 3, 697 MB at k = 4, 22.3 GB at k = 5, and 591 GB at k = 6, which is what
-puts 6+6 out of reach. Everything through 4+4 fits a desktop.
+at k = 3, 697 MB at k = 4, 22.3 GB at k = 5, and 591 GB (550 GiB) at k = 6.
+Everything through 4+4 fits a desktop.
+
+Note what the k = 6 figure has to be added to. `build_safe_bits` probes
+configuration by configuration, and those 158 probes scatter across the whole
+index, so it materializes the value region first — 287 GiB at k = 6. The peak
+is therefore **838 GiB, not 550**, which is why 6+6 sharing 5 needs the 1 TB
+machine rather than the 756 GiB one. Each table is scoped to its own build so
+the region is released before the search, but the build's own peak is what
+sizes the machine. Building the bitboards from `cover`'s streaming scan instead
+would remove the materialization entirely and is the way to fit 6+6 on a
+smaller box; it is also simpler than the counter fill, since setting a bit is
+idempotent and neither the twin-slot rule nor the multiplicity arithmetic has
+any work to do.
 
 Two things are deliberately *not* stored. The troll set is implicit in the rank,
 and a group's list is walked as combinations of the available squares, so the
@@ -668,9 +687,17 @@ hunted. Nothing in the calibration shows that effect winning anywhere.
   twenty-four threads idled — 300.9 s for a third of 3+3's pairs, which took
   35 s. Sized against the thread count it is 54.4 s.
 
-Times on 24 desktop threads: 3+3 35 s, 2+4 54 s, 4+4∩2 2 min 53 s, 3+4∩1
+Times on 24 desktop threads: 3+3 35 s, 2+4 54 s, 4+4∩2 2 min 42 s, 3+4∩1
 4 min 19 s. The k = 7 splits are 2.6e12 pairs (3+4) and 1.0e13 (4+4∩1), so
-roughly 25 min and 90 min here and a few minutes each on the server.
+roughly 25 min and 90 min here and a few minutes each on the server. 6+6∩5
+scores ~3e12 pairs after the canonical cut, about ten minutes on 128 threads —
+its cost is the 30-40 minute bitboard build, not the search.
+
+One caveat for a long server run that was worth fixing rather than living
+with: in the group-parallel path the progress line has to be printed by
+whichever thread crosses the mark. Gating it on `tid == 0 && d % step == 0`
+leaves it silent, because `d` is the gang's shared counter and thread 0 sees
+only its own scattered 1/nt of the values.
 
 ## Status and non-goals
 
