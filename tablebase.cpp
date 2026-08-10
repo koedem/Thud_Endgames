@@ -294,6 +294,12 @@ const std::uint64_t* TableMap::block(std::uint64_t b) const {
     return dst;
 }
 
+const std::uint64_t* TableMap::value_block(std::uint64_t b) const {
+    if (b >= nblocks_) throw std::runtime_error("block index past the end of the table");
+    if (vmat_) return vmat_ + b * CT_BLOCK_WORDS;
+    return block(b);
+}
+
 int TableMap::value_at(std::uint64_t i) const {
     if (vmat_) // materialized: a plain read out of the decompressed region
         return m_ + VAL_DEC[(vmat_[i >> 5] >> ((i & 31) << 1)) & 3u];

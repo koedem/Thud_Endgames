@@ -16,6 +16,14 @@ Board sym_transform(const Board& b, int t);
 
 namespace detail { struct SymData; } // precomputed D4 tables (sym_index.cpp)
 
+// The same D4 tables SymIndex ranks through, exposed for analyses that work on
+// square-index sets directly instead of on boards: sym_perm(t)[i] is the image
+// of square-index i under transform t (t = 0 the identity), and sym_canon()[i]
+// is i's orbit representative, the lowest-index image over all 8. Both point at
+// the one precomputed copy, so a hot loop should hoist the pointer.
+const int* sym_perm(int t);
+const int* sym_canon();
+
 // Symmetry-folded indexing for "1 dwarf vs k trolls".
 //
 // The dwarf is anchored to a fundamental-domain representative (the lowest-index

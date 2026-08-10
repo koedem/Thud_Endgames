@@ -18,6 +18,8 @@
 #include <thread>
 #include <vector>
 
+#include <sys/mman.h> // the cover scan's counter array (see cover_scan)
+
 #include "board.h"
 #include "ctable.h"
 #include "index.h"
@@ -40,6 +42,11 @@ static std::string scratch_dir() {
     const char* t = std::getenv("TMPDIR");
     return t && *t ? t : "/tmp";
 }
+
+// The `cover` analysis, defined with its command further down; the suite checks
+// its streaming scan against a direct probe of every configuration.
+static std::vector<std::uint64_t> cover_by_config(const TableMap& t, int k, unsigned nt);
+static std::vector<std::uint64_t> cover_reference(const TableMap& t, int k);
 
 static void check(bool ok, const std::string& what) {
     std::cout << (ok ? "[ OK ] " : "[FAIL] ") << what << '\n';
@@ -689,6 +696,19 @@ static int run_tests() {
         caught.set(6, 6, Cell::Troll);
         caught.set(8, 8, Cell::Troll);
         check(tb.probe(caught, Side::Troll) == -8, "probe: 0 dwarfs vs 2 trolls = -8");
+    }
+
+    // ---- cover: the streaming scan against the direct probe ----
+    // The scan reads each class from a single folded slot and rebuilds all 8
+    // images' contributions from its D4 orbit; the reference probes every
+    // (configuration, dwarf square) pair outright. k = 1 is where a
+    // configuration first has a symmetry to get wrong, k = 2 where two trolls
+    // can share one.
+    for (int ck = 0; ck <= 2; ++ck) {
+        const TableMap ct(ctable_path(dir, ck));
+        check(cover_by_config(ct, ck, 4) == cover_reference(ct, ck),
+              "cover k=" + std::to_string(ck) +
+                  ": streaming scan matches a direct probe of every configuration");
     }
 
     // Demo endgame + perft smoke (just that it runs and is non-zero).
@@ -1393,6 +1413,543 @@ static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// cover: how much of the board k trolls can deny to a lone dwarf
+// ---------------------------------------------------------------------------
+//
+// Fix a troll configuration -- k troll squares, trolls to move -- and every one
+// of the other 164-k squares is either SAFE (a dwarf placed there is never
+// captured under optimal play) or not. The four-value theorem splits them by
+// parity: the dwarf ends up captured exactly at -4k (caught outright) and at
+// -4(k-1) (it forces a hurl first and is caught after it), which are the even
+// 2-bit codes; M and M+4 leave it alive forever and are the odd ones. So the
+// safe set of a configuration is a bitboard, and its popcount measures how
+// close those k trolls come to covering the board. The minimum over all
+// configurations is the tightest net k trolls can weave; the histogram says how
+// rare tight nets are.
+//
+// The obvious way round -- configuration by configuration, 164-k probes each --
+// is exactly the scattered access the block format is worst at, and at k=6 it
+// is 3.9e12 probes besides. This runs the other way: ONE index-ordered
+// streaming pass over the troll-to-move half, each block decompressed once,
+// scattering into a counter per configuration. The counters are the only random
+// access and there is exactly one increment per captured position.
+//
+// What makes it one increment rather than eight is keying on the CANONICAL
+// configuration. A folded slot stands for a whole D4 orbit of (dwarf square,
+// configuration) pairs, and every pair in it has a configuration in one orbit,
+// so all 8 images collapse onto a single counter -- incremented by the number
+// of distinct dwarf squares the achieving transforms produce. The counter for a
+// canonical configuration then holds its captured-square count directly, and
+// its 7 images (fewer if it is symmetric) are known to have the same one.
+//
+// Cost: a byte per configuration, C(164,k) of them -- 0.9 GB at k=5 and 24.6 GB
+// at k=6. `shards` splits the counter range into that many passes over the
+// table when the whole array will not fit, trading a re-scan per shard for
+// 1/shards of the memory.
+
+namespace {
+
+// Colex rank of an ascending combination c[0..k) over labels [0, n):
+// sum C(c[j], j+1). Monotone in colex order, which is what lets configurations
+// be canonicalized and compared by rank alone.
+inline std::uint64_t comb_rank(const int* c, int k) {
+    std::uint64_t r = 0;
+    for (int j = 0; j < k; ++j) r += binomial(c[j], j + 1);
+    return r;
+}
+
+// Inverse of comb_rank: the same binary search over binomial columns the index
+// unranks troll sets with.
+inline void comb_unrank(std::uint64_t r, int k, int n, int* c) {
+    for (int i = k; i >= 1; --i) {
+        int lo = i - 1, hi = n - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (binomial(mid, i) <= r) lo = mid; else hi = mid - 1;
+        }
+        r -= binomial(lo, i);
+        c[i - 1] = lo;
+    }
+}
+
+// Colex successor in place; false past the last combination. This is what keeps
+// the streaming scan free of unranking: one binary search per 2^18-position
+// block, then O(1) amortized per position.
+inline bool comb_next(int* c, int k, int n) {
+    for (int j = 0; j < k; ++j) {
+        const int ceiling = (j + 1 < k) ? c[j + 1] : n;
+        if (c[j] + 1 < ceiling) {
+            ++c[j];
+            for (int i = 0; i < j; ++i) c[i] = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Colex rank of a configuration's image under one D4 permutation. The image is
+// sorted on the spot -- k is at most 6, so an insertion sort beats anything
+// with structure.
+inline std::uint64_t image_rank(const int* p, const int* c, int k) {
+    int img[MAX_K];
+    for (int j = 0; j < k; ++j) img[j] = p[c[j]];
+    for (int i = 1; i < k; ++i) {
+        const int v = img[i];
+        int       j = i - 1;
+        while (j >= 0 && img[j] > v) { img[j + 1] = img[j]; --j; }
+        img[j + 1] = v;
+    }
+    return comb_rank(img, k);
+}
+
+struct CoverResult {
+    int                        k             = 0;
+    int                        dwarf_squares = 0; // 164 - k, the bitboard's width
+    std::uint64_t              configs       = 0; // C(164, k)
+    std::uint64_t              classes       = 0; // D4 orbits among them
+    std::vector<std::uint64_t> by_class;          // safe popcount -> orbits
+    std::vector<std::uint64_t> by_config;         // safe popcount -> configurations
+    int                        min_safe = 0, max_safe = 0;
+    std::vector<std::uint64_t> tightest;          // canonical ranks at min_safe
+    std::uint64_t              tightest_classes = 0, tightest_configs = 0;
+    // The captured (configuration, dwarf square) pairs, counted twice over: once
+    // by the scan from each position class's own orbit size, once by the
+    // reduction from the finished counters. They are independent statements
+    // about the orbit bookkeeping and must agree.
+    std::uint64_t caught_pairs = 0, caught_pairs_scan = 0;
+};
+
+// The tightest configurations seen so far, merged across threads and shards.
+struct CoverBest {
+    int                        safe = -1;
+    std::uint64_t              classes = 0, configs = 0;
+    std::vector<std::uint64_t> ranks;
+};
+
+void take_best(CoverBest& b, int safe, std::uint64_t orbit, std::uint64_t rank,
+               std::size_t show_max) {
+    if (b.safe >= 0 && safe > b.safe) return;
+    if (b.safe < 0 || safe < b.safe) { b = CoverBest{safe, 0, 0, {}}; }
+    ++b.classes;
+    b.configs += orbit;
+    if (b.ranks.size() < show_max) b.ranks.push_back(rank);
+}
+
+void merge_best(CoverBest& into, const CoverBest& b, std::size_t show_max) {
+    if (b.safe < 0) return;
+    if (into.safe < 0 || b.safe < into.safe) { into = b; return; }
+    if (b.safe > into.safe) return;
+    into.classes += b.classes;
+    into.configs += b.configs;
+    for (const std::uint64_t r : b.ranks)
+        if (into.ranks.size() < show_max) into.ranks.push_back(r);
+}
+
+} // namespace
+
+// One streaming pass (per shard) over the troll-to-move half of class k.
+static CoverResult cover_scan(const TableMap& t, int k, unsigned nt, int shards,
+                              std::size_t show_max, bool verbose) {
+    const int           N  = num_squares();
+    const int           D  = N - k;              // squares left for the dwarf
+    const std::uint64_t NC = binomial(N, k);     // configurations
+    const std::uint64_t CB = binomial(N - 1, k); // troll sets per dwarf slice
+    const SymIndex      idx(k);
+    const std::uint64_t per_side = idx.per_side();
+    const std::uint64_t S        = idx.size();
+    if (t.size() != S) throw std::runtime_error("table size does not match k");
+
+    // D4 tables, hoisted: the scan touches perm[] once per image of every
+    // captured position.
+    const int* perm[8];
+    for (int u = 0; u < 8; ++u) perm[u] = sym_perm(u);
+    const int* canon = sym_canon();
+
+    // The dwarf-slice representatives, in index order, and for each the second
+    // transform that fixes it. That transform is the twin-slot rule: a rep on a
+    // mirror axis leaves the class of (rep, T) stored at two slots, (rep, T) and
+    // (rep, t2.T), and only the lower-ranking one may be counted or the class
+    // contributes twice.
+    std::vector<int> reps, twin;
+    for (int i = 0; i < N; ++i)
+        if (canon[i] == i) {
+            reps.push_back(i);
+            int t2 = -1;
+            for (int u = 1; u < 8 && t2 < 0; ++u)
+                if (perm[u][i] == i) t2 = u;
+            twin.push_back(t2);
+        }
+
+    CoverResult res;
+    res.k             = k;
+    res.dwarf_squares = D;
+    res.configs       = NC;
+    res.by_class.assign(std::size_t(D) + 1, 0);
+    res.by_config.assign(std::size_t(D) + 1, 0);
+    CoverBest best;
+
+    const std::uint64_t NB = t.block_count();
+    const auto          t0 = sclock::now();
+
+    for (int s = 0; s < shards; ++s) {
+        const std::uint64_t rlo  = NC * std::uint64_t(s) / std::uint64_t(shards);
+        const std::uint64_t rhi  = NC * std::uint64_t(s + 1) / std::uint64_t(shards);
+        const std::uint64_t span = rhi - rlo;
+
+        // One byte per configuration in this shard's rank window: the captured
+        // dwarf squares of the canonical configuration ranking there (at most
+        // 164-k, so a byte is enough and an overflow would be a bug, checked in
+        // the reduction). Anonymous rather than a vector so it is not zeroed
+        // twice, and MADV_HUGEPAGE because at k=6 it is 6 million 4 KiB pages
+        // taking uniformly scattered writes -- a TLB problem before a bandwidth
+        // one, exactly as for the materialized value region.
+        void* mem = ::mmap(nullptr, span, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (mem == MAP_FAILED)
+            throw std::runtime_error("cannot allocate " + std::to_string(span) +
+                                     " bytes of cover counters (try more shards)");
+#ifdef MADV_HUGEPAGE
+        ::madvise(mem, span, MADV_HUGEPAGE);
+#endif
+        std::uint8_t* cnt = static_cast<std::uint8_t*>(mem);
+
+        // ---- scan: stream the troll-to-move half, scatter into cnt ----
+        std::atomic<std::uint64_t> next{0}, done{0}, pairs{0};
+        constexpr std::uint64_t    GRAB = 64; // blocks per grab
+        const std::uint64_t        b0   = per_side >> CT_BLOCK_SHIFT;
+
+        auto scan_worker = [&](unsigned tid) {
+            int           c[MAX_K] = {}, T[MAX_K] = {};
+            std::uint64_t rank[8];
+            int           dw[8];
+            std::uint64_t local_pairs = 0;
+            for (;;) {
+                const std::uint64_t g = next.fetch_add(GRAB, std::memory_order_relaxed);
+                if (b0 + g >= NB) break;
+                const std::uint64_t lo = b0 + g, hi = std::min(NB, lo + GRAB);
+                for (std::uint64_t b = lo; b < hi; ++b) {
+                    const std::uint64_t p0 = std::max(per_side, b << CT_BLOCK_SHIFT);
+                    const std::uint64_t p1 = std::min(S, (b + 1) << CT_BLOCK_SHIFT);
+                    if (p0 >= p1) continue;
+                    const std::uint64_t* words = t.value_block(b);
+
+                    // Where this block starts in the (dwarf slice, troll set)
+                    // enumeration: one unrank, then the odometer carries it.
+                    std::uint64_t pos = p0 - per_side;
+                    std::uint64_t wi  = pos / CB;
+                    std::uint64_t r   = pos - wi * CB;
+                    int           w   = reps[wi];
+                    comb_unrank(r, k, N - 1, c);
+
+                    for (std::uint64_t p = p0; p < p1; ++p) {
+                        // Labels skip the dwarf square, monotonically, so the
+                        // set stays sorted.
+                        for (int j = 0; j < k; ++j) T[j] = c[j] >= w ? c[j] + 1 : c[j];
+
+                        const std::uint64_t o    = p & (CT_BLOCK_POS - 1);
+                        const unsigned      code =
+                            unsigned(words[o >> 5] >> ((o & 31) << 1)) & 3u;
+                        // Even codes are -4k and -4(k-1): the dwarf is captured
+                        // in the end, with or without a hurl on the way.
+                        if ((code & 1u) == 0) {
+                            for (int u = 0; u < 8; ++u) {
+                                rank[u] = image_rank(perm[u], T, k);
+                                dw[u]   = perm[u][w];
+                            }
+                            const int tw = twin[wi];
+                            if (tw < 0 || rank[tw] >= rank[0]) {
+                                std::uint64_t best_r = rank[0];
+                                for (int u = 1; u < 8; ++u)
+                                    best_r = std::min(best_r, rank[u]);
+                                // The distinct dwarf squares the transforms
+                                // reaching the canonical configuration produce:
+                                // exactly this class's contribution to it.
+                                int m = 0, seen[8];
+                                for (int u = 0; u < 8; ++u)
+                                    if (rank[u] == best_r) {
+                                        bool dup = false;
+                                        for (int i = 0; i < m; ++i)
+                                            if (seen[i] == dw[u]) { dup = true; break; }
+                                        if (!dup) seen[m++] = dw[u];
+                                    }
+                                if (best_r >= rlo && best_r < rhi)
+                                    std::atomic_ref<std::uint8_t>(cnt[best_r - rlo])
+                                        .fetch_add(std::uint8_t(m),
+                                                   std::memory_order_relaxed);
+                                if (s == 0) { // the class's whole orbit, counted once
+                                    int orb = 0;
+                                    for (int u = 0; u < 8; ++u) {
+                                        bool dup = false;
+                                        for (int v = 0; v < u; ++v)
+                                            if (rank[v] == rank[u] && dw[v] == dw[u]) {
+                                                dup = true; break;
+                                            }
+                                        if (!dup) ++orb;
+                                    }
+                                    local_pairs += std::uint64_t(orb);
+                                }
+                            }
+                        }
+
+                        if (++r == CB) { // next dwarf slice
+                            r = 0;
+                            if (++wi < reps.size()) {
+                                w = reps[wi];
+                                for (int j = 0; j < k; ++j) c[j] = j;
+                            }
+                        } else {
+                            comb_next(c, k, N - 1);
+                        }
+                    }
+                }
+                const std::uint64_t d =
+                    done.fetch_add(hi - lo, std::memory_order_relaxed) + (hi - lo);
+                // Every 2%, from whichever thread crosses the mark.
+                const std::uint64_t step = std::max<std::uint64_t>(1, (NB - b0) / 50);
+                if (verbose && d / step != (d - (hi - lo)) / step)
+                    std::cout << "  ... scan " << d << " / " << (NB - b0) << " blocks, "
+                              << ms_since(t0) << " ms\n" << std::flush;
+            }
+            pairs.fetch_add(local_pairs, std::memory_order_relaxed);
+        };
+        {
+            std::vector<std::jthread> pool;
+            pool.reserve(nt - 1);
+            for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(scan_worker, tid);
+            scan_worker(0);
+        }
+        if (s == 0) res.caught_pairs_scan = pairs.load();
+
+        // ---- reduce: read the counters back in configuration order ----
+        std::atomic<std::uint64_t> cursor{0};
+        constexpr std::uint64_t    RGRAB = 1 << 20; // ranks per grab
+        std::vector<CoverBest>     tbest(nt);
+        std::vector<std::vector<std::uint64_t>> tclass(nt), tconfig(nt);
+        std::vector<std::uint64_t> tclasses(nt, 0), tpairs(nt, 0);
+        std::atomic<bool>          overflow{false};
+
+        auto reduce_worker = [&](unsigned tid) {
+            tclass[tid].assign(std::size_t(D) + 1, 0);
+            tconfig[tid].assign(std::size_t(D) + 1, 0);
+            int           c[MAX_K] = {};
+            std::uint64_t rank[8];
+            for (;;) {
+                const std::uint64_t g = cursor.fetch_add(RGRAB, std::memory_order_relaxed);
+                if (g >= span) break;
+                const std::uint64_t q0 = rlo + g, q1 = rlo + std::min(span, g + RGRAB);
+                comb_unrank(q0, k, N, c);
+                for (std::uint64_t q = q0; q < q1; ++q) {
+                    // Canonical iff no image ranks below it -- and most
+                    // configurations fail on the first image or two.
+                    bool canonical = true;
+                    rank[0]        = q;
+                    for (int u = 1; u < 8; ++u) {
+                        rank[u] = image_rank(perm[u], c, k);
+                        if (rank[u] < q) { canonical = false; break; }
+                    }
+                    if (canonical) {
+                        int orbit = 0; // distinct images = the orbit's size
+                        for (int u = 0; u < 8; ++u) {
+                            bool dup = false;
+                            for (int v = 0; v < u; ++v)
+                                if (rank[v] == rank[u]) { dup = true; break; }
+                            if (!dup) ++orbit;
+                        }
+                        const unsigned got = cnt[q - rlo];
+                        if (int(got) > D) overflow.store(true, std::memory_order_relaxed);
+                        const int safe = D - int(got);
+                        if (safe >= 0) {
+                            tclass[tid][std::size_t(safe)] += 1;
+                            tconfig[tid][std::size_t(safe)] += std::uint64_t(orbit);
+                            take_best(tbest[tid], safe, std::uint64_t(orbit), q, show_max);
+                        }
+                        tclasses[tid] += 1;
+                        tpairs[tid] += std::uint64_t(orbit) * got;
+                    }
+                    comb_next(c, k, N);
+                }
+            }
+        };
+        {
+            std::vector<std::jthread> pool;
+            pool.reserve(nt - 1);
+            for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(reduce_worker, tid);
+            reduce_worker(0);
+        }
+        if (overflow.load())
+            throw std::runtime_error("a configuration counted more captured squares "
+                                     "than it has -- the orbit bookkeeping is wrong");
+        for (unsigned tid = 0; tid < nt; ++tid) {
+            for (std::size_t i = 0; i <= std::size_t(D); ++i) {
+                res.by_class[i] += tclass[tid][i];
+                res.by_config[i] += tconfig[tid][i];
+            }
+            res.classes += tclasses[tid];
+            res.caught_pairs += tpairs[tid];
+            merge_best(best, tbest[tid], show_max);
+        }
+        ::munmap(mem, span);
+        if (verbose && shards > 1)
+            std::cout << "  shard " << (s + 1) << " / " << shards << " done, "
+                      << ms_since(t0) << " ms\n" << std::flush;
+    }
+
+    res.min_safe         = best.safe < 0 ? 0 : best.safe;
+    res.tightest         = best.ranks;
+    res.tightest_classes = best.classes;
+    res.tightest_configs = best.configs;
+    for (int i = D; i >= 0; --i)
+        if (res.by_class[std::size_t(i)]) { res.max_safe = i; break; }
+    std::ranges::sort(res.tightest);
+    return res;
+}
+
+// The safe squares of one configuration, recomputed independently of the scan:
+// board-based ranking through SymIndex, one probe per square. Used to print a
+// tightest configuration, and as a check that its popcount is the one the scan
+// counted.
+static std::vector<Square> safe_squares(const TableMap& t, const SymIndex& idx, int k,
+                                        const int* trolls) {
+    Board base;
+    for (int j = 0; j < k; ++j) base.set(nth_square(trolls[j]), Cell::Troll);
+    std::vector<Square> out;
+    for (int i = 0; i < num_squares(); ++i) {
+        const Square s = nth_square(i);
+        if (base.at(s) == Cell::Troll) continue;
+        Board b = base;
+        b.set(s, Cell::Dwarf);
+        // The dwarf survives exactly at the two EVEN offsets from M -- M itself
+        // and M+4 -- the odd ones (-1 and +3) being the two ways of ending up
+        // captured. (In 2-bit codes that parity is the other way round, since
+        // VAL_DEC maps code 0 to offset -1.)
+        const int v = t.value[idx.rank(b, Side::Troll)];
+        if (((v - (1 - 4 * k)) & 1) == 0) out.push_back(s);
+    }
+    return out;
+}
+
+// Board picture of one configuration: trolls, safe squares, and the squares on
+// which the dwarf is hunted down.
+static std::string cover_map(const std::vector<Square>& safe, int k, const int* trolls) {
+    std::array<char, NUM_CELLS> g{};
+    for (int r = 0; r < BOARD_DIM; ++r)
+        for (int c = 0; c < BOARD_DIM; ++c)
+            g[sq(r, c)] = !on_board(r, c) ? ' ' : is_stone(r, c) ? '#' : 'x';
+    for (const Square s : safe) g[s] = '.';
+    for (int j = 0; j < k; ++j) g[nth_square(trolls[j])] = 'T';
+
+    std::ostringstream os;
+    os << "    ";
+    for (int c = 0; c < BOARD_DIM; ++c) os << std::setw(3) << file_char(c);
+    os << '\n';
+    for (int r = 0; r < BOARD_DIM; ++r) {
+        os << std::setw(2) << rank_num(r) << ' ';
+        for (int c = 0; c < BOARD_DIM; ++c) os << std::setw(3) << g[sq(r, c)];
+        os << '\n';
+    }
+    return os.str();
+}
+
+// The safe-square histogram over configurations, as the streaming scan builds
+// it -- the suite's handle on cover_scan.
+static std::vector<std::uint64_t> cover_by_config(const TableMap& t, int k, unsigned nt) {
+    return cover_scan(t, k, nt, 1, 0, false).by_config;
+}
+
+// The same histogram the direct way: every configuration, every dwarf square,
+// one board-based probe each, with no symmetry reasoning anywhere. That is the
+// point -- the scan sees each position class exactly once, from one folded
+// slot, and has to reconstruct all 8 images' contributions from it, so this is
+// what says the orbit bookkeeping is right. O(C(164,k) * (164-k)) probes, so
+// the suite runs it at k <= 2.
+static std::vector<std::uint64_t> cover_reference(const TableMap& t, int k) {
+    const int      N = num_squares(), D = N - k;
+    const SymIndex idx(k);
+    std::vector<std::uint64_t> hist(std::size_t(D) + 1, 0);
+    int                        c[MAX_K] = {};
+    for (int j = 0; j < k; ++j) c[j] = j;
+    do {
+        hist[safe_squares(t, idx, k, c).size()] += 1;
+    } while (comb_next(c, k, N));
+    return hist;
+}
+
+// How much of the board k trolls can deny a lone dwarf: the histogram of safe-
+// square counts over every troll configuration, and the tightest ones.
+static int cmd_cover(const std::string& dir, int k, int shards, std::size_t show_max) {
+    const TableMap t(ctable_path(dir, k));
+    const SymIndex idx(k);
+    const int      N = num_squares(), D = N - k;
+
+    unsigned nt = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* e = std::getenv("THUD_THREADS"))
+        if (const long v = std::strtol(e, nullptr, 10); v > 0)
+            nt = std::clamp(unsigned(v), 1u, 1024u);
+
+    const std::uint64_t NC   = binomial(N, k);
+    const std::uint64_t span = (NC + std::uint64_t(shards) - 1) / std::uint64_t(shards);
+    std::cout << "cover k=" << k << ": " << NC << " troll configurations, " << D
+              << " dwarf squares each, over " << (idx.size() / 2)
+              << " folded troll-to-move positions\n"
+              << "  " << span << " counter bytes per shard x " << shards << " shard(s), "
+              << nt << " threads\n";
+
+    const auto     t0  = sclock::now();
+    const CoverResult r = cover_scan(t, k, nt, shards, show_max, true);
+    const long     ms  = ms_since(t0);
+
+    const std::uint64_t pairs = NC * std::uint64_t(D);
+    std::cout << "\nscanned in " << ms << " ms\n"
+              << "  configurations   " << r.configs << " (" << r.classes
+              << " symmetry classes)\n"
+              << "  hunted squares   " << r.caught_pairs << " of " << pairs << " ("
+              << std::fixed << std::setprecision(2)
+              << 100.0 * double(r.caught_pairs) / double(pairs) << "%)\n"
+              << std::defaultfloat;
+    // Two independent counts of the same quantity: the scan added up each
+    // position class's orbit as it went, the reduction multiplied out the
+    // finished counters. They disagree only if the orbit bookkeeping is wrong.
+    check(r.caught_pairs == r.caught_pairs_scan,
+          "cross-check: scan and reduction agree on the hunted-square count");
+
+    // With THUD_FULL, and for a class small enough to afford it, the same
+    // histogram again with no symmetry reasoning in it at all (k <= 3: the
+    // reference is one probe per (configuration, dwarf square) pair).
+    if (std::getenv("THUD_FULL") && NC * std::uint64_t(D) <= (1ULL << 28)) {
+        const auto t1 = sclock::now();
+        check(cover_reference(t, k) == r.by_config,
+              "cover: streaming scan matches a direct probe of every configuration");
+        std::cout << "  (direct probe: " << ms_since(t1) << " ms)\n";
+    }
+
+    std::cout << "\nsafe squares per configuration (popcount of the safe bitboard):\n"
+              << "  safe   symmetry classes        configurations\n";
+    for (int i = 0; i <= D; ++i)
+        if (r.by_class[std::size_t(i)])
+            std::cout << std::setw(6) << i << std::setw(19) << r.by_class[std::size_t(i)]
+                      << std::setw(22) << r.by_config[std::size_t(i)] << '\n';
+    std::cout << "\nk=" << k << ": minimum " << r.min_safe << " safe square(s) in "
+              << r.tightest_configs << " configuration(s) (" << r.tightest_classes
+              << " class(es)); maximum " << r.max_safe << '\n';
+
+    int c[MAX_K] = {};
+    for (std::size_t i = 0; i < r.tightest.size(); ++i) {
+        comb_unrank(r.tightest[i], k, N, c);
+        const std::vector<Square> safe = safe_squares(t, idx, k, c);
+        std::cout << "\n[" << (i + 1) << "] " << safe.size() << " safe square(s)";
+        if (int(safe.size()) != r.min_safe)
+            std::cout << "  !! the scan said " << r.min_safe;
+        std::cout << ":";
+        for (const Square s : safe) std::cout << ' ' << coord_str(s);
+        std::cout << "\n" << cover_map(safe, k, c) << "  show " << dir << " t D"
+                  << (safe.empty() ? std::string("??") : coord_str(safe[0]));
+        for (int j = 0; j < k; ++j) std::cout << " T" << coord_str(nth_square(c[j]));
+        std::cout << '\n';
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 // Walk the optimal value-preserving line from a concrete position, printing
 // each ply until the capture. Uses probes so the displayed boards are exactly
 // the ones played (no symmetry canonicalization of what is shown).
@@ -1542,6 +2099,10 @@ int main(int argc, char** argv) {
         if (cmd == "deepest" && argc >= 4)
             return cmd_deepest(argv[2], std::stoi(argv[3]),
                                argc >= 5 ? std::stoull(argv[4]) : 64ULL);
+        if (cmd == "cover" && argc >= 4)
+            return cmd_cover(argv[2], std::stoi(argv[3]),
+                             argc >= 5 ? std::max(1, std::stoi(argv[4])) : 1,
+                             argc >= 6 ? std::stoull(argv[5]) : 4ULL);
         if (cmd == "demo"  && argc >= 4) return cmd_demo(argv[2], std::stoi(argv[3]));
         if (cmd == "show"  && argc >= 5)
             return cmd_show(argv[2], std::vector<std::string>(argv + 3, argv + argc));
@@ -1556,6 +2117,7 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " verify <dir> <k> [samples]     (samples 0 = full sweep; default 5M)\n"
                  "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " deepest <dir> <k> [show_max]   (max-DTC positions; default shows 64)\n"
+                 "  " << argv[0] << " cover <dir> <k> [shards] [show_max]  (safe-square histogram; C(164,k) counter bytes / shards)\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"
                  "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show tables t Dh15 Tf12 Tf11 Ta10 Tm10\n"
                  "                                                 (pieces are D/T plus a file a..o and a rank 1..15)\n";

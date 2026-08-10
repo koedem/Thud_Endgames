@@ -71,6 +71,13 @@ public:
     // the whole value region.
     void block_exceptions(std::uint64_t b, std::vector<DtcException>& out) const;
 
+    // The decompressed packed value words of block b, so an index-ordered scan
+    // can walk 2^CT_BLOCK_SHIFT codes out of one decompression instead of
+    // paying a cache lookup per position. The words live in this thread's block
+    // cache (or in the materialized region, if there is one), so the pointer is
+    // valid until this thread probes a different block.
+    const std::uint64_t* value_block(std::uint64_t b) const;
+
     // Decompresses the value region once into anonymous RAM and probes it
     // there afterwards, so `value[i]` becomes a single array read and no block
     // is ever decompressed again. `dtc[i]` is unaffected: it keeps deriving

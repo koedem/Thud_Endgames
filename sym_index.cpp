@@ -85,6 +85,9 @@ const detail::SymData& sym() {
 
 } // namespace
 
+const int* sym_perm(int t)  { return sym().perm[t].data(); }
+const int* sym_canon()      { return sym().canon.data(); }
+
 Board sym_transform(const Board& b, int t) {
     Board nb;
     const int N = num_squares();

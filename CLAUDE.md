@@ -61,7 +61,7 @@ numbers from them.
 | `solver.h` | `solve_endgame_retro` — the graph-free retrograde solver — plus its packed-storage primitives (`Pack2`, `Bit1`, `ValueView`) and `par_sort`/`par_sweep` |
 | `ctable.h/.cpp` | the table format: block-compressed values, derived DTC with a stored exception list, and `write_ctable`, which the solver hands its finished arrays to |
 | `tablebase.h/.cpp` | `TableMap`, the read-only mapping every consumer probes a table through, and the `Tablebase` probe API for arbitrary boards |
-| `main.cpp` | test suite, CLI commands, and the independent verifier |
+| `main.cpp` | test suite, CLI commands, the independent verifier, and the `cover` analysis |
 
 Environment variables:
 
@@ -69,7 +69,7 @@ Environment variables:
 |---|---|
 | `THUD_TIMING=1` | per-phase timing, op counters, and RSS/peak-RSS for the solver |
 | `THUD_THREADS=n` | thread count for the solver's gang — including the table writer and the previous-class decompression — and for `verify` and `deepest` (default: hardware concurrency) |
-| `THUD_FULL=1` | enables the slow parts of `test` |
+| `THUD_FULL=1` | enables the slow parts of `test`, and `cover`'s direct-probe cross-check where the class is small enough (k ≤ 3) |
 | `THUD_CACHE_BLOCKS=n` | decompressed blocks cached per thread per table (default 64, 64 KiB each) |
 | `THUD_MATERIALIZE=1` | `verify` decompresses both value regions into RAM up front instead of probing blocks — 2 bits per position of each class (0.34 GiB at k = 4, 10.9 at k = 5, 287 at k = 6) |
 | `THUD_VERIFY_CKPT=path` | where a full-sweep `verify` keeps its checkpoint (default `<dir>/verify_k<k>.ckpt`) |
@@ -469,6 +469,118 @@ holds 53 positions, DTC 60 holds 7, and a single position sits at DTC 61.
   71% → 65.2% → 60.0%; conversion via a hurl creeps up 8% → 10.2% → 12.0%.
   Captures stay overwhelmingly immediate: 99.89% of the 493 billion decided
   k = 6 positions have DTC = 1.
+
+## Coverage: how much of the board k trolls deny
+
+`cover <dir> <k>` answers "how close do k trolls get to catching a lone dwarf,
+if they are allowed to stand wherever they like". Fix a troll configuration —
+k squares, **trolls to move** — and each of the other 164−k squares is either
+**safe** (a dwarf placed there is never captured under optimal play) or hunted.
+That safe set is a bitboard; its popcount is the metric, and the smallest one
+over all configurations is the tightest net k trolls can weave.
+
+"Never captured" is a parity test on the value and nothing more. The dwarf ends
+up captured at exactly two of the four values — `M−1 = −4k` (caught outright)
+and `M+3 = −4(k−1)` (it forces a hurl first and is caught after it) — which are
+the two **even 2-bit codes**, `VAL_DEC` mapping code 0 to offset −1. `M` and
+`M+4` leave it alive forever and are the odd codes. So the scan's test is
+`(code & 1) == 0` and the board-level one is `(value − M) & 1`, with opposite
+parities; the two have been mixed up once already.
+
+| k | dwarf squares | min safe | max hunted | 24k | configurations at the minimum | hunted, all placements |
+|--:|--:|--:|--:|--:|--:|--:|
+| 0 | 164 | 164 | 0 | 0 | 1 | 0% |
+| 1 | 163 | 139 | 24 | 24 | 36 | 12.11% |
+| 2 | 162 | 114 | 48 | 48 | 310 | 22.88% |
+| 3 | 161 | 89 | 72 | 72 | 480 | 32.45% |
+| 4 | 160 | **64** | 96 | 96 | 21 | 40.93% |
+| 5 | 159 | **45** | 114 | 120 | 148 | 48.44% |
+
+**Through k = 4 the tightest net is exactly k disjoint one-move kill zones, and
+nothing cleverer.** A single troll hunts precisely the squares within Chebyshev
+distance 2 — it steps one square and captures everything adjacent to where it
+lands — which is 24 squares when the whole 5×5 is on the board. `24k` is
+therefore the trivial packing bound, and k = 1..4 hit it exactly: both k = 4
+minima are four pairwise-disjoint unclipped boxes (`t Th13 Tc8 Tm8 Th5` is the
+symmetric one). Multi-ply hunting exists from k = 3 and deep cages from k = 4,
+but neither buys a square over the packing at the optimum.
+
+k = 5 is where it breaks, and geometry rather than play is what breaks it: 114
+against the bound's 120. The optimum is still five pairwise-disjoint boxes
+(`t Tj12 Te11 Tm7 Tc6 Th5`), but the octagon has no room for five unclipped
+ones — those five lose 1 + 1 + 3 + 1 + 0 = 6 squares to the cut corners, which
+is the whole of the shortfall. The interesting question at k = 6 and 7 is
+whether cooperation ever beats packing, or whether the answer stays "as many
+disjoint boxes as the corners allow".
+
+The average tells a different story from the minimum: the hunted share of all
+(configuration, square) placements climbs about 8–10 points per troll and is
+still under half at k = 5, so a *typical* five-troll placement leaves the dwarf
+82% of the board.
+
+### Why it is a scan and not a probe
+
+The obvious loop — configuration by configuration, 164−k probes each — is the
+scattered access the block format is worst at, and 3.9 × 10¹² probes at k = 6
+besides. `cover` runs the other way: **one index-ordered streaming pass over the
+troll-to-move half**, each block decompressed exactly once, scattering into a
+counter per configuration. The counters are the only random access and there is
+exactly one increment per captured position. At k = 3, where the direct probe is
+still affordable, that is 570 ms against 122 s — 214x, and the gap grows with k.
+
+What keeps it to *one* increment is keying on the **canonical** configuration.
+A folded slot stands for a whole D4 orbit of (dwarf square, configuration)
+pairs; all 8 images share one canonical configuration, so they collapse onto a
+single counter, incremented by the number of distinct dwarf squares the
+transforms reaching it produce. The counter then holds that configuration's
+hunted-square count outright, and its images are known to have the same one.
+Two things have to be right here and are the entire difficulty:
+
+- **the twin-slot rule again.** A dwarf rep on a mirror axis leaves the class of
+  (rep, T) stored at two slots, (rep, T) and (rep, t2·T). Retrograde propagation
+  has to write *both* (over-delivery is self-healing there); counting has to
+  take *one*, or every such class is counted twice. `cover` keeps the
+  lower-ranking troll set.
+- **multiplicity.** The contribution is `#{u·w : u·T = canonical}`, not 8 and
+  not 1: a configuration with a nontrivial stabilizer collects several dwarf
+  squares from one class, and one whose stabilizer also fixes the dwarf square
+  collects fewer.
+
+Memory **reserved** is a byte per configuration, `C(164,k)`: 29 MB at k = 4,
+0.93 GB at k = 5, 24.6 GB at k = 6. A byte is enough because the count cannot
+exceed 164−k, and the reduction throws if one does.
+
+Memory **resident** is roughly half of that, and the reason is worth knowing
+before sizing a machine: a canonical configuration is the colex-*minimum* of its
+orbit, so canonical ranks are not spread uniformly over `C(164,k)` — they
+cluster low, and the top of the array is never written at all. Under
+`MAP_NORESERVE` those pages cost address space rather than memory. Measured at
+k = 5: 521 MB peak RSS against a 929 MB array (and ~115 MB of that is the block
+caches and the mapping, not counters). Expect k = 6 to sit near 11–13 GB of a
+24.6 GB reservation, which is what makes it a desktop job at all.
+
+`cover <dir> <k> [shards]` splits the counter range into that many passes over
+the table, trading a re-scan per shard for 1/shards of the reservation. Shard
+counts are cross-checked against one shard: identical at k = 4 (3 shards) and
+k = 5 (6 shards).
+
+Times on 24 desktop threads: k = 4 3.5 s, k = 5 **2 min 30 s** — measure these
+uncontended, a competing run put the same k = 5 scan at 5 min 10 s. Scaling by
+positions and threads puts k = 6 on the 128-thread server at a quarter of an
+hour or so.
+
+Three checks, and they are independent of each other:
+
+- the **direct probe** — every configuration, every dwarf square, board-based
+  ranking, no symmetry reasoning anywhere — reproduces the histogram exactly at
+  k = 0, 1, 2 (in the suite) and k = 3 (`THUD_FULL=1 cover tables 3`, 122 s).
+  This is the check on the orbit bookkeeping, and it is the one that matters:
+  both of the traps above are invisible to any self-consistency test.
+- **scan against reduction**: the scan adds up each position class's own orbit
+  size as it goes, the reduction multiplies the finished counters by their
+  configurations' orbit sizes. Same quantity, disjoint code paths.
+- each printed tightest configuration has its safe set **recomputed by probing**,
+  and its popcount has to be the one the scan reported.
 
 ## Status and non-goals
 

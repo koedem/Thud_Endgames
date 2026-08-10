@@ -66,6 +66,14 @@ What the tables say:
 
   Six trolls do not build a better cage than four. They are needed because the
   dwarf can make them build it twice.
+- **Six trolls cannot cover the board, and the best they do is packing.** Put
+  k trolls wherever you like, with them to move, and ask how many of the other
+  squares a dwarf can still survive on. The best k = 1..4 manage is exactly
+  `24k` hunted squares — k disjoint copies of one troll's own kill zone, the
+  5×5 box it can reach in a single move — with multi-ply cages and deep hunts
+  buying nothing over that. At k = 5 the octagon runs out of room for five
+  unclipped boxes and the answer drops to 114 of a possible 120, leaving the
+  dwarf **45 safe squares** at worst. `cover <dir> <k>` computes it.
 - **The hunt gets more decisive with material, slowly.** Over k = 4, 5, 6 the
   dwarf is caught in 21% → 24.6% → 28.0% of positions and draws 71% → 65.2% →
   60.0%. Even with six trolls most placements are still drawn, and 99.89% of
@@ -89,6 +97,7 @@ Thud_Endgames solve   <max_k> <dir>             solve k = 0..max_k into <dir>
 Thud_Endgames verify  <dir> <k> [samples]       independent verification; 0 = full sweep
 Thud_Endgames probe   <dir> <max_k>             histograms and forced captures (small k)
 Thud_Endgames deepest <dir> <k> [show_max]      the max-DTC positions of a class
+Thud_Endgames cover   <dir> <k> [shards]        safe-square histogram over troll placements
 Thud_Endgames demo    <dir> <max_k>             play out a short forced capture
 Thud_Endgames show    <dir> <side> <piece...>   play out one concrete position
 ```
