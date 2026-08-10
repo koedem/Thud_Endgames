@@ -2025,20 +2025,79 @@ struct GroupEntry {
     std::uint64_t own[3];
 };
 
-struct PairBest {
-    int           score  = -1;
-    std::uint64_t rank_a = 0, rank_b = 0, count = 0;
+// A winning split, keyed on the configuration it builds rather than on itself.
+// One target configuration decomposes many ways -- 42 under 6+6 sharing 5, 140
+// under 4+4 sharing 1 -- so a raw pair count says almost nothing about how many
+// distinct candidates were found. Deduplicating on the CANONICAL rank of the
+// union collapses those, and collapses symmetry images with them.
+struct BestPair {
+    std::uint64_t canon;      // canonical colex rank of A u B: the identity
+    std::uint64_t rank_a, rank_b; // the split that found it, in its own frame
 };
 
-void take_pair(PairBest& b, int score, std::uint64_t ra, std::uint64_t rb) {
-    if (b.score >= 0 && score > b.score) return;
-    if (b.score < 0 || score < b.score) { b = PairBest{score, ra, rb, 0}; }
-    ++b.count;
+// Distinct configurations kept per thread. Small on purpose: this is a
+// candidate list for a follow-up search, not a census, and the dedup is a
+// linear scan. Saturating it is reported rather than hidden.
+inline constexpr std::size_t PAIR_KEEP = 256;
+
+struct PairBest {
+    int                    score = -1;
+    std::uint64_t          count = 0; // pairs, not configurations
+    std::vector<BestPair>  hits;
+    bool                   saturated = false;
+};
+
+// The union of two parts, and the canonical rank that identifies it.
+std::uint64_t union_of(std::uint64_t ra, int ka, std::uint64_t rb, int kb,
+                       const int* const* perm, int* uni, int& nu) {
+    int ca[MAX_K] = {}, cb[MAX_K] = {};
+    comb_unrank(ra, ka, num_squares(), ca);
+    comb_unrank(rb, kb, num_squares(), cb);
+    nu = 0;
+    for (int i = 0, j = 0; i < ka || j < kb;) {
+        const int v = (j >= kb || (i < ka && ca[i] <= cb[j])) ? ca[i] : cb[j];
+        if (i < ka && ca[i] == v) ++i;
+        if (j < kb && cb[j] == v) ++j;
+        uni[nu++] = v;
+    }
+    std::uint64_t best = comb_rank(uni, nu);
+    for (int u = 1; u < 8; ++u) best = std::min(best, image_rank(perm[u], uni, nu));
+    return best;
 }
+
+void take_pair(PairBest& b, int score, std::uint64_t ra, std::uint64_t rb,
+               int ka, int kb, const int* const* perm) {
+    if (b.score >= 0 && score > b.score) return;
+    if (b.score < 0 || score < b.score) {
+        b.score = score;
+        b.count = 0;
+        b.hits.clear();
+        b.saturated = false;
+    }
+    ++b.count;
+    // Gate the canonicalization on there being room, so a plateau costs at most
+    // PAIR_KEEP of them per score level rather than one per tying pair.
+    if (b.hits.size() >= PAIR_KEEP) { b.saturated = true; return; }
+    int                 uni[MAX_K] = {}, nu = 0;
+    const std::uint64_t c = union_of(ra, ka, rb, kb, perm, uni, nu);
+    for (const BestPair& h : b.hits)
+        if (h.canon == c) return;
+    b.hits.push_back({c, ra, rb});
+}
+
 void merge_pair(PairBest& into, const PairBest& b) {
     if (b.score < 0) return;
     if (into.score < 0 || b.score < into.score) { into = b; return; }
-    if (b.score == into.score) into.count += b.count;
+    if (b.score != into.score) return;
+    into.count += b.count;
+    into.saturated = into.saturated || b.saturated;
+    for (const BestPair& h : b.hits) {
+        if (into.hits.size() >= PAIR_KEEP) { into.saturated = true; break; }
+        bool dup = false;
+        for (const BestPair& e : into.hits)
+            if (e.canon == h.canon) { dup = true; break; }
+        if (!dup) into.hits.push_back(h);
+    }
 }
 
 } // namespace
@@ -2244,14 +2303,14 @@ static void build_group_list(const std::vector<SafeBits>& boards, int k, int s,
 static void score_pairs(const GroupEntry* la, const std::uint64_t* ranks_a,
                         std::uint64_t alo, std::uint64_t ahi, const GroupEntry* lb,
                         const std::uint64_t* ranks_b, std::uint64_t nb,
-                        const int* const* perm, int k, PairBest& best) {
+                        const int* const* perm, int ka, int kb, PairBest& best) {
     int c[MAX_K] = {};
     for (std::uint64_t i = alo; i < ahi; ++i) {
         const std::uint64_t rka = ranks_a[i];
-        comb_unrank(rka, k, num_squares(), c);
+        comb_unrank(rka, ka, num_squares(), c);
         bool canonical = true;
         for (int u = 1; u < 8 && canonical; ++u)
-            if (image_rank(perm[u], c, k) < rka) canonical = false;
+            if (image_rank(perm[u], c, ka) < rka) canonical = false;
         if (!canonical) continue;
 
         const GroupEntry& a = la[i];
@@ -2260,13 +2319,14 @@ static void score_pairs(const GroupEntry* la, const std::uint64_t* ranks_a,
             if (intersects(a.own, b.own)) continue; // the union would be smaller
             const int score = and_popcount(a.safe, b.safe);
             if (best.score < 0 || score <= best.score)
-                take_pair(best, score, rka, ranks_b[j]);
+                take_pair(best, score, rka, ranks_b[j], ka, kb, perm);
         }
     }
 }
 
 // Estimate class ka+kb-s by combining two solved classes.
-static int cmd_combine(const std::string& dir, int ka, int kb, int s) {
+static int cmd_combine(const std::string& dir, int ka, int kb, int s,
+                       std::size_t show_max) {
     if (s < 0 || s >= ka || s >= kb)
         throw std::runtime_error("the shared count must be below both part sizes");
     const int target = ka + kb - s;
@@ -2347,7 +2407,7 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s) {
                 score_pairs(la.data(), rka.data(), 0, na,
                             same ? la.data() : lb.data(),
                             same ? rka.data() : rkb.data(), same ? na : nb, perm, ka,
-                            tbest[tid]);
+                            kb, tbest[tid]);
                 const std::uint64_t d = done.fetch_add(1, std::memory_order_relaxed) + 1;
                 const std::uint64_t step = std::max<std::uint64_t>(1, NG / 20);
                 // Whichever thread crosses the mark reports it. Testing
@@ -2404,7 +2464,7 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s) {
                     score_pairs(la.data(), rka.data(), lo, std::min(na, lo + CHUNK),
                                 same ? la.data() : lb.data(),
                                 same ? rka.data() : rkb.data(), same ? na : nb, perm,
-                                ka, tbest[tid]);
+                                ka, kb, tbest[tid]);
                 }
             };
             std::vector<std::jthread> pool;
@@ -2423,39 +2483,53 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s) {
     if (best.score < 0) { std::cout << "no admissible pair\n"; return 1; }
 
     std::cout << "k=" << target << " estimate: minimum " << best.score
-              << " safe square(s), reached by " << best.count
-              << " pair(s) (canonical first part)\n";
+              << " safe square(s), from " << best.count << " split(s) of "
+              << (best.saturated ? "at least " : "") << best.hits.size()
+              << " distinct configuration(s)\n";
+    if (best.saturated)
+        std::cout << "  (the candidate list is capped at " << PAIR_KEEP << ")\n";
 
-    // The winning configuration, its two halves, and the estimated safe set.
-    int ca[MAX_K] = {}, cb[MAX_K] = {}, uni[MAX_K] = {};
-    comb_unrank(best.rank_a, ka, N, ca);
-    comb_unrank(best.rank_b, kb, N, cb);
-    int nu = 0;
-    for (int i = 0, j = 0; i < ka || j < kb;) {
-        const int v = (j >= kb || (i < ka && ca[i] <= cb[j])) ? ca[i] : cb[j];
-        if (i < ka && ca[i] == v) ++i;
-        if (j < kb && cb[j] == v) ++j;
-        uni[nu++] = v;
+    // Every distinct winning configuration, up to show_max of them: the split
+    // that found it, the union, and the safe set the estimate is the size of.
+    const std::size_t shown = std::min(show_max, best.hits.size());
+    for (std::size_t i = 0; i < shown; ++i) {
+        const BestPair& h = best.hits[i];
+        int             ca[MAX_K] = {}, cb[MAX_K] = {}, uni[MAX_K] = {}, nu = 0;
+        comb_unrank(h.rank_a, ka, N, ca);
+        comb_unrank(h.rank_b, kb, N, cb);
+        union_of(h.rank_a, ka, h.rank_b, kb, perm, uni, nu);
+
+        const SafeBits&     sa = boards_a[h.rank_a];
+        const SafeBits&     sb = boards_b[h.rank_b];
+        std::vector<Square> safe;
+        for (int q = 0; q < N; ++q)
+            if (((sa.w[q >> 6] & sb.w[q >> 6]) >> (q & 63)) & 1u)
+                safe.push_back(nth_square(q));
+
+        std::cout << "\n[" << (i + 1) << " of " << best.hits.size() << "] " << nu
+                  << " trolls, " << safe.size() << " estimated safe";
+        if (int(safe.size()) != best.score)
+            std::cout << "  !! the search said " << best.score;
+        std::cout << " (parts: " << ka << " trolls with "
+                  << (std::popcount(sa.w[0]) + std::popcount(sa.w[1]) +
+                      std::popcount(sa.w[2]))
+                  << " safe, " << kb << " with "
+                  << (std::popcount(sb.w[0]) + std::popcount(sb.w[1]) +
+                      std::popcount(sb.w[2]))
+                  << "):";
+        for (const Square q : safe) std::cout << ' ' << coord_str(q);
+        std::cout << '\n' << cover_map(safe, nu, uni) << "  show " << dir << " t D"
+                  << (safe.empty() ? std::string("??") : coord_str(safe[0]));
+        for (int j = 0; j < nu; ++j) std::cout << " T" << coord_str(nth_square(uni[j]));
+        std::cout << "\n  split:";
+        for (int j = 0; j < ka; ++j) std::cout << " T" << coord_str(nth_square(ca[j]));
+        std::cout << "  |";
+        for (int j = 0; j < kb; ++j) std::cout << " T" << coord_str(nth_square(cb[j]));
+        std::cout << '\n';
     }
-    const SafeBits& sa = boards_a[best.rank_a];
-    const SafeBits& sb = boards_b[best.rank_b];
-    std::vector<Square> safe;
-    for (int i = 0; i < N; ++i)
-        if (((sa.w[i >> 6] & sb.w[i >> 6]) >> (i & 63)) & 1u)
-            safe.push_back(nth_square(i));
-
-    std::cout << "\nparts: " << ka << " trolls with "
-              << (std::popcount(sa.w[0]) + std::popcount(sa.w[1]) + std::popcount(sa.w[2]))
-              << " safe, " << kb << " trolls with "
-              << (std::popcount(sb.w[0]) + std::popcount(sb.w[1]) + std::popcount(sb.w[2]))
-              << " safe; union " << nu << " trolls with " << safe.size()
-              << " estimated safe\n";
-    for (const Square q : safe) std::cout << ' ' << coord_str(q);
-    std::cout << '\n' << cover_map(safe, nu, uni) << "  parts:";
-    for (int i = 0; i < ka; ++i) std::cout << " T" << coord_str(nth_square(ca[i]));
-    std::cout << "  |";
-    for (int i = 0; i < kb; ++i) std::cout << " T" << coord_str(nth_square(cb[i]));
-    std::cout << '\n';
+    if (best.hits.size() > shown)
+        std::cout << "\n(" << (best.hits.size() - shown)
+                  << " further configuration(s) not shown; raise show_max)\n";
     return 0;
 }
 
@@ -2614,7 +2688,8 @@ int main(int argc, char** argv) {
                              argc >= 6 ? std::stoull(argv[5]) : 4ULL);
         if (cmd == "combine" && argc >= 6)
             return cmd_combine(argv[2], std::stoi(argv[3]), std::stoi(argv[4]),
-                               std::stoi(argv[5]));
+                               std::stoi(argv[5]),
+                               argc >= 7 ? std::stoull(argv[6]) : 8ULL);
         if (cmd == "demo"  && argc >= 4) return cmd_demo(argv[2], std::stoi(argv[3]));
         if (cmd == "show"  && argc >= 5)
             return cmd_show(argv[2], std::vector<std::string>(argv + 3, argv + argc));
@@ -2630,7 +2705,7 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " deepest <dir> <k> [show_max]   (max-DTC positions; default shows 64)\n"
                  "  " << argv[0] << " cover <dir> <k> [shards] [show_max]  (safe-square histogram; C(164,k) counter bytes / shards)\n"
-                 "  " << argv[0] << " combine <dir> <ka> <kb> <shared>  (estimate class ka+kb-shared from two solved ones)\n"
+                 "  " << argv[0] << " combine <dir> <ka> <kb> <shared> [show_max]  (estimate class ka+kb-shared from two solved ones)\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"
                  "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show tables t Dh15 Tf12 Tf11 Ta10 Tm10\n"
                  "                                                 (pieces are D/T plus a file a..o and a rank 1..15)\n";
