@@ -708,32 +708,23 @@ Note also that the split counts overstate the candidates badly and must not be
 read as configuration counts: one target configuration decomposes 42 ways under
 6+6∩5, 140 under 4+4∩1, 210 under 5+5∩3.
 
-**The floor does not move with the split shape, and 5+5∩4 is what settles
-that.** The obvious hope is that bigger parts do better, since a k ≤ 4 class is
-a pure packing and has no cooperation in it to contribute. It is false: parts of
-size 5 — which do hunt cooperatively, and whose winning halves here are near
-their own class optimum at 46 and 52 safe against a minimum of 45 — return the
-same 26 as 3+3 does. The reason is visible in `cover`'s k = 6 optimum: the 10
+**Part size does not move the floor at target 6 — and does move it a lot at
+target 7.** The natural hope is that bigger parts do better, since a k ≤ 4 class
+is a pure packing with no cooperation in it to contribute. At target 6 that is
+false: 5+5∩4, whose halves are one troll short of the target and whose winners
+sit near their own class optimum (46 and 52 safe against a minimum of 45),
+returns the same 26 as 3+3 does. `cover`'s k = 6 optimum shows why — the 10
 squares it hunts cooperatively are hunted by *neither* half under *any* split,
-so every split scores them safe.
+so every split scores them safe, and the 5+5∩4 search proves it by having scored
+all 15 ways of cutting that optimum and still reporting 26 against its true 21.
 
-This matters for what to run at k = 7, because **5+5∩4 → 6 is the same shape as
-6+6∩5 → 7** — each half one troll short of the target. It is the closest
-available proxy, and it says the 550 GiB of k = 6 bitboards would buy nothing
-that 3+4 or 4+4∩1 does not already give. Run the cheap splits first.
-
-The counter-argument is worth stating, because it is not silly: k = 6 is the
-first class whose *optimum* hunts cooperatively, so 6-troll halves are drawn
-from a qualitatively richer class than 5-troll ones, and 5+5∩4 may simply have
-had nothing good to work with. What answers it is that the 5+5∩4 search
-minimizes over every pair, so it also scored all 15 ways of splitting `cover`'s
-true optimum `Tg13 Tl10 Tg8 Tc7 Tl5 Tg4` into two 5-subsets — and the global
-minimum came back 26 against that configuration's true 21. Every split of it
-therefore misses at least 5 squares. Cooperation is not absent from the k = 5
-class either (it has forced captures out to DTC 37); what is special about k = 6
-is only that cooperation wins at the coverage optimum. Still, the argument is
-about a number, and with the scan builder 6+6∩5 costs 550 GiB rather than
-838.
+**That did not extrapolate, and the k = 7 numbers are the correction.** 5+5∩4 → 6
+and 6+6∩5 → 7 are the same shape, so the target-6 result was used to argue that
+the 550 GiB of k = 6 bitboards would buy nothing over 3+4. It bought a factor of
+three: 3+4 estimates k = 7 at **12**, 6+6∩5 at **4**. Whatever makes the
+target-6 floor shape-independent is not a general property of the intersection,
+and a same-shape proxy one class down is not evidence about the class above.
+Prefer the finest split that fits the machine.
 
 The errors can in principle go the other way too — B's trolls can block the
 maneuver A would have hunted with, and they add hurl targets, so the dwarf may
@@ -782,16 +773,54 @@ reports over the A list instead.
 
 ### The k = 7 estimate
 
-3+4 disjoint: **12 safe squares, from 28 splits of 18 distinct configurations**
-(36 min on 24 threads). Against the measured +5 bias that points at a true value
-near 7, so seven trolls very likely do *not* cover the board either — for zero,
-the estimate would have to be biased by 12, more than double its k = 6 error.
+| split | estimate | splits at it | distinct configurations | where |
+|---|--:|--:|--:|---|
+| 3+4 disjoint | 12 | 28 | 18 | 36 min, 24 threads |
+| 6+6∩5 | **4** | 6 | **3** | 48 min build + 48 min search, 128 threads |
 
-The candidate structure is nothing like k = 6's, and that is the interesting
-part. At target 6 the splits collapsed onto 2-5 configurations; at target 7,
-28 splits carry 18 distinct configurations, nearly one apiece. Several share the
-same safe set — `e14 k14 d3 e3 k3 l3 e2 k2 f1 g1 i1 j1` — and differ by one
-troll, e.g. `Th14 Tc11 Tm11 Th9 Tc6 Tm6 Th4` against the same with `Th13`.
+**4 is the number to reason from**, and against the +5 bias measured at target 6
+it does not leave much room above zero — so the conjecture that seven trolls
+cover the whole board is very much open, and is the thing a reachable-subgraph
+search should now settle. (The bias is not measured for this shape at this
+target and cannot be: there is no exact k = 7 to compare against. What is known
+is that the same shape one class down was +5.)
+
+The two searches also disagree about the shape of the answer. 3+4 spreads across
+18 near-equivalent configurations, several sharing the safe set
+`e14 k14 d3 e3 k3 l3 e2 k2 f1 g1 i1 j1` and differing by one troll. 6+6∩5 finds
+3, each from exactly one of its 21 part pairs — a sharp optimum, and only **two
+structural families**, since candidates 1 and 2 are the same configuration up to
+the main diagonal with one troll moved one square.
+
+### The three k = 7 candidates
+
+`candidate <dir> <troll...>` rebuilds an estimate from the n parts of size n−1 by
+probing directly, and labels every denied square with the shortest DTC any part
+achieves on it. All three reproduce exactly — 4 safe squares each, the squares
+the search named. In a common frame:
+
+| # | configuration | safe | DTC 1 | longer | max | conversions |
+|--:|---|---|--:|--:|--:|--:|
+| 1 | `Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3` | e14 k14 o10 f1 | 142 | 11 | 21 | 0 |
+| 2 | `Th13 Tl11 Tb9 Tg8 Tl6 Td4 Ti3` | e14 k14 o10 f1 | 141 | 12 | 21 | 0 |
+| 3 | `Tk13 Td12 Th9 Tm8 Tc7 Tf4 Tk3` | g12 n11 i6 n5 | 139 | 14 | 23 | 7 double-digit |
+
+(2 is the mirror of the search's second candidate, `Tg14 Tl12 Th9 Tc8 Tm7 Te4
+Tj4`, brought into 1's frame.) Three things matter for what comes next:
+
+- **~92% of the denied board falls in one ply.** These are packings with a few
+  deep pockets, and every pocket sits directly against a surviving square.
+- **Not one conversion anywhere**, on denied or safe squares. All four open
+  squares of candidate 1 are value −23 = M in both parts: pure perpetual draw.
+  With seven trolls the dwarf never wins material, so this is clean pursuit and
+  evasion with no material subtlety.
+- **1 and 2 differ by a single troll step, b9 ↔ c9, and have identical safe
+  sets** — the only difference in the whole map is e11 going from DTC 1 to 9.
+  That is a **waiting move**: the trolls can shuffle indefinitely and hand the
+  move back without conceding a square. It matters because the canonical way
+  trolls lose a caging fight in this family is zugzwang against *them* — the
+  k = 4 corner-enclosure witnesses, where four trolls must vacate and concede a
+  hurl. A spare tempo defeats that whole mechanism.
 
 ## Status and non-goals
 
