@@ -1,0 +1,88 @@
+./build/Thud_Endgames combine /Thud_TB/newer_tables/ 6 6 5
+combine k=6 + k=6 sharing 5 troll(s) -> an estimate for k=7
+  929632032 shared set(s) x 159 part(s), 128 threads
+  built 24635248848  safe bitboards in 2529848 ms
+  one group per thread, 0 MiB of list per group
+  ... 46481601 / 929632032 groups, 2564418 ms
+  ... 92963202 / 929632032 groups, 2594982 ms
+  ... 139444803 / 929632032 groups, 2634066 ms
+  ... 185926404 / 929632032 groups, 2654239 ms
+  ... 232408005 / 929632032 groups, 2690961 ms
+  ... 278889606 / 929632032 groups, 2707871 ms
+  ... 325371207 / 929632032 groups, 2728962 ms
+  ... 371852808 / 929632032 groups, 2751031 ms
+  ... 418334409 / 929632032 groups, 2764295 ms
+  ... 464816010 / 929632032 groups, 2776058 ms
+  ... 511297611 / 929632032 groups, 2791101 ms
+  ... 557779212 / 929632032 groups, 2803275 ms
+  ... 604260813 / 929632032 groups, 2814102 ms
+  ... 650742414 / 929632032 groups, 2825125 ms
+  ... 697224015 / 929632032 groups, 2836095 ms
+  ... 743705616 / 929632032 groups, 2846623 ms
+  ... 790187217 / 929632032 groups, 2857072 ms
+  ... 836668818 / 929632032 groups, 2867404 ms
+  ... 883150419 / 929632032 groups, 2877608 ms
+  ... 929632020 / 929632032 groups, 2887713 ms
+
+searched in 2887715 ms
+k=7 estimate: minimum 4 safe square(s), from 6 split(s) of 3 distinct configuration(s)
+
+[1 of 3] 7 trolls, 4 estimated safe (parts: 6 trolls with 29 safe, 6 with 27): e14 k14 o10 f1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  x
+14               .  x  x  x  x  x  .
+13            x  x  x  x  T  x  x  x  x
+12         x  x  x  x  x  x  x  x  x  x  x
+11      x  x  x  x  x  x  x  x  x  x  T  x  x
+10   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 9   x  x  T  x  x  x  x  x  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  T  #  x  x  x  x  x  x  x
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 6   x  x  x  x  x  x  x  x  x  x  x  T  x  x  x
+ 5      x  x  x  x  x  x  x  x  x  x  x  x  x
+ 4         x  T  x  x  x  x  x  x  x  x  x
+ 3            x  x  x  x  x  T  x  x  x
+ 2               x  x  x  x  x  x  x
+ 1                  .  x  x  x  x
+  show /Thud_TB/newer_tables/ t De14 Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3
+  split: Th13 Tl11 Tc9 Tg8 Tl6 Td4  | Th13 Tl11 Tc9 Tg8 Tl6 Ti3
+
+[2 of 3] 7 trolls, 4 estimated safe (parts: 6 trolls with 28 safe, 6 with 29): b11 o10 b5 f1
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  x
+14               x  x  T  x  x  x  x
+13            x  x  x  x  x  x  x  x  x
+12         x  x  x  x  x  x  x  x  x  T  x
+11      .  x  x  x  x  x  x  x  x  x  x  x  x
+10   x  x  x  x  x  x  x  x  x  x  x  x  x  x  .
+ 9   x  x  x  x  x  x  x  T  x  x  x  x  x  x  x
+ 8   x  x  T  x  x  x  x  #  x  x  x  x  x  x  x
+ 7   x  x  x  x  x  x  x  x  x  x  x  x  T  x  x
+ 6   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 5      .  x  x  x  x  x  x  x  x  x  x  x  x
+ 4         x  x  T  x  x  x  x  T  x  x  x
+ 3            x  x  x  x  x  x  x  x  x
+ 2               x  x  x  x  x  x  x
+ 1                  .  x  x  x  x
+  show /Thud_TB/newer_tables/ t Db11 Tg14 Tl12 Th9 Tc8 Tm7 Te4 Tj4
+  split: Tg14 Th9 Tc8 Tm7 Te4 Tj4  | Tg14 Tl12 Th9 Tc8 Te4 Tj4
+
+[3 of 3] 7 trolls, 4 estimated safe (parts: 6 trolls with 28 safe, 6 with 30): g12 n11 i6 n5
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  x  x  x  x  x
+14               x  x  x  x  x  x  x
+13            x  x  x  x  x  x  x  T  x
+12         x  T  x  x  .  x  x  x  x  x  x
+11      x  x  x  x  x  x  x  x  x  x  x  x  .
+10   x  x  x  x  x  x  x  x  x  x  x  x  x  x  x
+ 9   x  x  x  x  x  x  x  T  x  x  x  x  x  x  x
+ 8   x  x  x  x  x  x  x  #  x  x  x  x  T  x  x
+ 7   x  x  T  x  x  x  x  x  x  x  x  x  x  x  x
+ 6   x  x  x  x  x  x  x  x  .  x  x  x  x  x  x
+ 5      x  x  x  x  x  x  x  x  x  x  x  x  .
+ 4         x  x  x  T  x  x  x  x  x  x  x
+ 3            x  x  x  x  x  x  x  T  x
+ 2               x  x  x  x  x  x  x
+ 1                  x  x  x  x  x
+  show /Thud_TB/newer_tables/ t Dg12 Tk13 Td12 Th9 Tm8 Tc7 Tf4 Tk3
+  split: Tk13 Td12 Th9 Tm8 Tc7 Tf4  | Tk13 Th9 Tm8 Tc7 Tf4 Tk3

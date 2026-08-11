@@ -2546,6 +2546,146 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s,
     return 0;
 }
 
+static void parse_coord(const std::string& s, int& r, int& c); // defined below
+
+// Inspect one candidate configuration of n trolls through the n parts of size
+// n-1 that `combine` estimates it from: verify the estimate against the tables
+// directly, and show what the trolls are actually doing on each square they
+// deny. A square the estimate calls hunted is hunted in both halves of some
+// split, but the DEPTH is what says whether that is a one-move kill zone or a
+// long cage, so each such square is labelled with the shortest DTC any part
+// achieves on it.
+//
+// One caveat on reading those numbers: DTC counts plies to the next CAPTURE,
+// not to the dwarf's death. At the two even offsets the dwarf survives, and at
+// M+3 it hurls a troll first and is caught later in the smaller class -- so a
+// square labelled 1 whose value is M+3 means "the dwarf takes a troll at once",
+// not "the dwarf dies at once". The two are counted separately below.
+static int cmd_candidate(const std::string& dir, const std::vector<std::string>& tokens) {
+    // Trolls only -- the dwarf is what gets placed on every other square, so
+    // parse_pieces' "exactly one dwarf" contract is the wrong one here.
+    Board board;
+    for (std::string tok : tokens) {
+        while (!tok.empty() && (tok.back() == ',' || std::isspace((unsigned char)tok.back())))
+            tok.pop_back();
+        if (tok.empty()) continue;
+        if (std::toupper(static_cast<unsigned char>(tok[0])) != 'T')
+            throw std::runtime_error("give troll squares only, e.g. Th13: " + tok);
+        int r = 0, c = 0;
+        parse_coord(tok.substr(1), r, c);
+        if (!on_board(r, c)) throw std::runtime_error("off-board square in " + tok);
+        if (is_stone(r, c))
+            throw std::runtime_error("the Thudstone cannot be occupied: " + tok);
+        if (board.at(r, c) != Cell::Empty)
+            throw std::runtime_error("two trolls on the same square: " + tok);
+        board.set(r, c, Cell::Troll);
+    }
+    const int N = num_squares();
+
+    std::vector<int> tr;
+    for (int i = 0; i < N; ++i)
+        if (board.at(nth_square(i)) == Cell::Troll) tr.push_back(i);
+    const int n = static_cast<int>(tr.size());
+    if (n < 2) throw std::runtime_error("need at least two trolls");
+    const int kp = n - 1; // the part size the estimate is built from
+
+    const TableMap t(ctable_path(dir, kp));
+    const SymIndex idx(kp);
+    const int      M = 1 - 4 * kp;
+
+    std::cout << "candidate: " << n << " trolls, estimated through the " << n
+              << " parts of " << kp << "\n\n";
+
+    // Per part (drop troll i): is each square hunted, and at what DTC.
+    std::vector<std::vector<char>> hunted(n, std::vector<char>(N, 0));
+    std::vector<std::vector<int>>  depth(n, std::vector<int>(N, 0));
+    std::vector<std::vector<char>> converts(n, std::vector<char>(N, 0));
+    std::vector<int>               part_safe(n, 0);
+    for (int i = 0; i < n; ++i) {
+        int part[MAX_K], pc = 0;
+        for (int j = 0; j < n; ++j)
+            if (j != i) part[pc++] = tr[j];
+        for (int d = 0; d < N; ++d) {
+            bool on_troll = false;
+            for (int j = 0; j < pc; ++j) on_troll = on_troll || part[j] == d;
+            if (on_troll) continue;
+            const std::uint64_t code = idx.rank_pieces(d, part, pc, Side::Troll);
+            const int           v    = t.value[code];
+            if (((v - M) & 1) == 0) { ++part_safe[i]; continue; } // dwarf survives
+            hunted[i][d]   = 1;
+            depth[i][d]    = int(t.dtc[code]);
+            converts[i][d] = (v == M + 3); // hurls a troll, then is caught
+        }
+    }
+
+    // The estimate itself: the smallest intersection over every pair of parts.
+    int best = N + 1, bi = 0, bj = 1, ties = 0;
+    for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j) {
+            int m = 0;
+            for (int d = 0; d < N; ++d)
+                if (!hunted[i][d] && !hunted[j][d] && board.at(nth_square(d)) != Cell::Troll)
+                    ++m;
+            if (m < best) { best = m; bi = i; bj = j; ties = 1; }
+            else if (m == best) ++ties;
+        }
+    std::cout << "estimate = " << best << " safe square(s), from " << ties
+              << " of the " << (n * (n - 1) / 2) << " part pairs; best drops T"
+              << coord_str(nth_square(tr[bi])) << " / T" << coord_str(nth_square(tr[bj]))
+              << " (parts safe: " << part_safe[bi] << " and " << part_safe[bj] << ")\n";
+    std::cout << "safe:";
+    for (int d = 0; d < N; ++d)
+        if (!hunted[bi][d] && !hunted[bj][d] && board.at(nth_square(d)) != Cell::Troll)
+            std::cout << ' ' << coord_str(nth_square(d));
+    std::cout << "\n\n";
+
+    // The map: '.' where the estimate leaves the dwarf alive, otherwise the
+    // shortest DTC any single part achieves on that square.
+    std::array<std::string, NUM_CELLS> cell;
+    std::map<int, int>                 hist;
+    int                                imm = 0, conv = 0, deep = 0;
+    for (int r = 0; r < BOARD_DIM; ++r)
+        for (int c = 0; c < BOARD_DIM; ++c)
+            cell[sq(r, c)] = !on_board(r, c) ? " " : is_stone(r, c) ? "#" : "?";
+    for (int d = 0; d < N; ++d) {
+        const Square q = nth_square(d);
+        if (board.at(q) == Cell::Troll) { cell[q] = "T"; continue; }
+        if (!hunted[bi][d] && !hunted[bj][d]) { cell[q] = "."; continue; }
+        int bestd = 0, bestp = -1;
+        for (int i = 0; i < n; ++i)
+            if (hunted[i][d] && (bestp < 0 || depth[i][d] < bestd)) {
+                bestd = depth[i][d];
+                bestp = i;
+            }
+        cell[q] = std::to_string(bestd);
+        ++hist[bestd];
+        if (converts[bestp][d]) ++conv;
+        else if (bestd == 1)    ++imm;
+        else                    ++deep;
+    }
+
+    std::cout << "shortest DTC over the " << n << " parts, on every square the "
+                 "estimate denies:\n    ";
+    for (int c = 0; c < BOARD_DIM; ++c) std::cout << std::setw(3) << file_char(c);
+    std::cout << '\n';
+    for (int r = 0; r < BOARD_DIM; ++r) {
+        std::cout << std::setw(2) << rank_num(r) << ' ';
+        for (int c = 0; c < BOARD_DIM; ++c) std::cout << std::setw(3) << cell[sq(r, c)];
+        std::cout << '\n';
+    }
+
+    int denied = 0;
+    for (const auto& [dd, cnt] : hist) denied += cnt;
+    std::cout << "\n" << denied << " denied square(s): " << imm
+              << " captured outright in one ply, " << deep
+              << " needing a longer hunt, " << conv
+              << " where the dwarf hurls a troll first (DTC is to the hurl)\n";
+    std::cout << "DTC histogram:";
+    for (const auto& [dd, cnt] : hist) std::cout << "  " << dd << ":" << cnt;
+    std::cout << '\n';
+    return 0;
+}
+
 // Walk the optimal value-preserving line from a concrete position, printing
 // each ply until the capture. Uses probes so the displayed boards are exactly
 // the ones played (no symmetry canonicalization of what is shown).
@@ -2704,6 +2844,8 @@ int main(int argc, char** argv) {
                                std::stoi(argv[5]),
                                argc >= 7 ? std::stoull(argv[6]) : 8ULL);
         if (cmd == "demo"  && argc >= 4) return cmd_demo(argv[2], std::stoi(argv[3]));
+        if (cmd == "candidate" && argc >= 4)
+            return cmd_candidate(argv[2], std::vector<std::string>(argv + 3, argv + argc));
         if (cmd == "show"  && argc >= 5)
             return cmd_show(argv[2], std::vector<std::string>(argv + 3, argv + argc));
         if (cmd == "test") return run_tests();
@@ -2721,6 +2863,7 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " combine <dir> <ka> <kb> <shared> [show_max]  (estimate class ka+kb-shared from two solved ones)\n"
                  "  " << argv[0] << " demo  <dir> <max_k>\n"
                  "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show tables t Dh15 Tf12 Tf11 Ta10 Tm10\n"
+                 "  " << argv[0] << " candidate <dir> <troll...>     check a combine candidate through its n-1 parts\n"
                  "                                                 (pieces are D/T plus a file a..o and a rank 1..15)\n";
     return 2;
 }
