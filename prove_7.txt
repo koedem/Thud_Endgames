@@ -1,0 +1,68 @@
+k = 7 coverage: seven trolls catch a lone dwarf on every square.
+
+Configuration: t Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3  (combine's candidate 1).
+Proof trees in prove_7.tree; recheck with
+  ./build/Thud_Endgames provecheck tables prove_7.tree
+
+The tree file proves each square at a depth PNS could build a tree for,
+which for the three deepest squares is looser than the exact depth below;
+a proof at a looser depth is still a proof, and provecheck checks validity
+rather than minimality.
+
+-- coverage run (THUD_PROVE_MINN=15 THUD_PROVE_MAXN=15, 12 threads) --
+  N 15..15, 10000000 nodes per search, 12 thread(s), hurls answered by k=6
+  no solved k=7 table to check against
+
+
+plies to the forced capture, on every square (`~` = upper bound only, `.` = no
+capture found, `?` = out of nodes):
+       a   b   c   d   e   f   g   h   i   j   k   l   m   n   o
+15                       15~ 15~ 15~ 15~ 15~                    
+14                   15~ 15~ 15~ 15~ 15~ 15~ 15~                
+13               15~ 15~ 15~ 15~   T 15~ 15~ 15~ 15~            
+12           15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~        
+11       15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~   T 15~ 15~    
+10   15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~
+ 9   15~ 15~   T 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~
+ 8   15~ 15~ 15~ 15~ 15~ 15~   T   # 15~ 15~ 15~ 15~ 15~ 15~ 15~
+ 7   15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~
+ 6   15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~   T 15~ 15~ 15~
+ 5       15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~    
+ 4           15~   T 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~ 15~        
+ 3               15~ 15~ 15~ 15~ 15~   T 15~ 15~ 15~            
+ 2                   15~ 15~ 15~ 15~ 15~ 15~ 15~                
+ 1                       15~ 15~ 15~ 15~ 15~                    
+
+157 square(s) proved lost for the dwarf, 0 at an exact depth (deepest 15), 0 with no capture within N=15
+  4865879 nodes, 0 table probes, 3335 ms
+N histogram:  15:157
+
+-- exact depth map (THUD_PROVE_DTC=1 MAXN=15 TT=2000, 2 threads) --
+  N 1..15, 20000000 nodes per search, 2 thread(s), hurls answered by k=6
+  no solved k=7 table to check against
+
+
+plies to the forced capture, on every square (`~` = upper bound only, `.` = no
+capture found, `?` = out of nodes):
+       a   b   c   d   e   f   g   h   i   j   k   l   m   n   o
+15                         1   1   1   1   1                    
+14                    11   1   1   1   1   1  13                
+13                 9   9   1   1   T   1   1   1   1            
+12             9   7   9   1   1   1   1   1   1   1   1        
+11         1   1   1   1   1   1   1   1   1   1   T   1   1    
+10     1   1   1   1   1   1   1   1   1   1   1   1   1   1  11
+ 9     1   1   T   1   1   1   1   1   1   1   1   1   1   1   7
+ 8     1   1   1   1   1   1   T   #   1   1   1   1   1   1   7
+ 7     1   1   1   1   1   1   1   1   1   1   1   1   1   1   7
+ 6     3   1   1   1   1   1   1   1   1   1   1   T   1   1   7
+ 5         1   1   1   1   1   1   1   1   1   1   1   1   1    
+ 4             1   T   1   1   1   1   1   1   1   1   1        
+ 3                 1   1   1   1   1   T   1   1   3            
+ 2                     1   1   1   1   1   1   1                
+ 1                         5   1   1   1   1                    
+  3 square(s) needed the depth-first refuter (2000 MB of table per thread)
+
+157 square(s) proved lost for the dwarf, 157 at an exact depth (deepest 13), 0 with no capture within N=15
+  701642771 nodes, 2062082 table probes, 523492 ms
+N histogram:  1:142  3:2  5:1  7:5  9:4  11:2  13:1
+proof trees written to /tmp/claude-1000/-home-claude-CLionProjects-Thud-Endgames/fdc49fde-f150-4499-9b9d-a005ff1055e3/scratchpad/p7d.tree

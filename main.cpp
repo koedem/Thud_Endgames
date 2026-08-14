@@ -2686,6 +2686,1130 @@ static int cmd_candidate(const std::string& dir, const std::vector<std::string>&
     return 0;
 }
 
+// ============================================================================
+// prove: proof-number search for "these k trolls catch a lone dwarf"
+// ============================================================================
+//
+// `cover` and `combine` answer the coverage question by table lookup, which
+// stops where the tables do. This is the other way in, and the only one open
+// at k = 7: fix the k troll squares of a candidate configuration, put the
+// dwarf on each remaining square in turn, and SEARCH for a forced capture
+// instead of looking one up. Nothing is folded, indexed, or enumerated over
+// the class here -- the state is one position at a time, so the cost is the
+// search tree rather than the 17 TiB the class would need.
+//
+// What is proved is "the trolls force a capture with at most N plies played
+// in this class". Two things about that formulation:
+//
+//  - N is a search device, not part of the claim. A forced capture has some
+//    finite depth, so iterating N upward finds it, and the smallest N that
+//    proves a square is exactly its DTC -- the same "plies to the next
+//    capture" the tables store, since a dwarf's hurl is a capture too. That
+//    is what makes the k <= 6 cross-check below an equality and not a
+//    one-sided comparison.
+//  - the bound counts only plies inside this class. A hurl LEAVES it, landing
+//    in a (k-1)-troll position the tables answer exactly, so a hurl is a leaf
+//    resolved by one probe rather than a subtree. Depth accounting therefore
+//    never has to cross a class boundary, and the tables carry all the
+//    material reasoning.
+//
+// Why PNS and not a solve of some restricted state space: the tree is
+// enormously lopsided. At a dwarf node nearly every move walks into a capture
+// and dies one ply later, so the effective branching on the AND side is only
+// the few moves that do not, and proof-number search spends its nodes exactly
+// there. The k = 4 record line is the extreme case -- the dwarf shuttles
+// between two squares because its other forty moves all lose at once.
+//
+// The one thing this cannot do is prove the dwarf SURVIVES. Survival is
+// infinite play and has no terminal to bottom out on, so a disproof at N
+// means "no capture within N plies", never "safe". The search is one-sided by
+// construction, which is fine, because the conjecture it is aimed at says the
+// trolls win everywhere.
+namespace pns {
+
+constexpr std::uint32_t PN_INF   = 0xFFFFFFFFu;
+constexpr int           MAX_TR   = 8;   // trolls in a configuration under test
+constexpr int           MAX_PLY  = 254; // fits the uint8 depth field
+
+// One position of the class: square-INDICES (0..163), not board squares, so
+// it is 10 bytes and the tree stays affordable.
+struct Pos {
+    std::uint8_t dwarf = 0;
+    std::uint8_t nt    = 0;
+    std::uint8_t tr[MAX_TR]{};
+};
+
+// How a leaf was resolved. Only the three real ones are proof-bearing; UNKNOWN
+// marks an interior or unexpanded node and DEPTH_OUT a node that ran out of
+// budget rather than out of moves.
+enum class Leaf : std::uint8_t { UNKNOWN, TROLL_CAPTURE, HURL_CAUGHT, HURL_ESCAPE, DEPTH_OUT };
+
+struct Node {
+    std::uint32_t pn = 1, dn = 1;
+    std::int32_t  parent = -1, child = -1, sibling = -1;
+    Pos           pos;
+    std::uint8_t  depth = 0;    // plies still available from here
+    bool          troll_to_move = false;
+    Leaf          leaf = Leaf::UNKNOWN;
+    std::uint8_t  mv_from = 0, mv_to = 0; // the move INTO this node, as indices
+};
+
+// ---- the depth-first refuter's transposition table ----
+//
+// One entry per position, NOT per (position, depth). "The trolls capture
+// within d" is monotone in d -- a strategy winning within d also wins within
+// d+1 -- so for each position there is a single threshold D (its DTC) with the
+// value true exactly for d >= D. Two bytes bracket it:
+//
+//     max_no_win  <  D  <=  min_win
+//
+// and a lookup at depth d answers WIN when d >= min_win, NOT-WIN when
+// d <= max_no_win, and "search it" in between. Refuting at 3 therefore never
+// claims anything about 5; it only closes the band from below.
+//
+// Keying on (position, depth) instead would be both larger and weaker: it
+// needs an entry per depth, and having proved the win within 7 it still could
+// not answer 9, which here follows immediately. Both directions of the
+// implication come free from the bracket.
+//
+// Soundness rests on the value being a pure function of (board, side, d) --
+// true because depth is bounded rather than repetition detected, which is also
+// why graph-history interaction cannot arise -- and on hurl leaves carrying no
+// depth of their own, since the k-1 table states the eventual outcome rather
+// than a distance.
+//
+// The key is `EndgameIndex`, not a Zobrist hash. Ranking a piece list is
+// dearer than an incremental XOR, but it is a bijection onto [0, 2*C(164,k)*
+// (164-k)) -- 1.75e14 at k = 7 -- so storing the full rank alongside the entry
+// makes a slot match EXACT. There is no such thing as a key collision here,
+// and therefore no chance of the table returning another position's verdict.
+// Nothing about the refuter's correctness has to be argued probabilistically.
+//
+// (`SymIndex` would fold 8 positions onto one entry, since the value is D4
+// invariant, and is a standing upgrade -- but it canonicalizes by ranking all
+// eight transforms, which is 8x the work on the hot path.)
+struct TTEntry {
+    std::uint64_t key = ~0ULL;    // the EndgameIndex rank, or ~0 for empty
+    std::uint8_t  min_win = 0xFF; // smallest depth known to win (0xFF: unknown)
+    std::uint8_t  max_no_win = 0; // largest depth known not to (0: none)
+};
+
+// Outcome of one (root square, N) search.
+enum class Res : std::uint8_t { PROVEN, DISPROVEN, BUDGET };
+
+struct Stats {
+    std::uint64_t nodes = 0, expansions = 0, probes = 0, distinct = 0;
+};
+
+// How many of the tree's nodes are distinct (position, side, remaining depth)
+// triples. The search holds a TREE, so a position reached by two move orders
+// is searched twice over; this is the measurement that says what a
+// transposition table would be worth before one is built. Diagnostic only.
+std::uint64_t count_distinct(const std::vector<Node>& v) {
+    std::vector<std::uint64_t> key;
+    key.reserve(v.size());
+    for (const Node& n : v) {
+        // The trolls are a SET, so sort before hashing or two orderings of the
+        // same position look different.
+        std::uint8_t t[MAX_TR];
+        std::copy_n(n.pos.tr, n.pos.nt, t);
+        std::sort(t, t + n.pos.nt);
+        std::uint64_t h = 1469598103934665603ULL;
+        auto          mix = [&](std::uint64_t x) { h = (h ^ x) * 1099511628211ULL; };
+        mix(n.pos.dwarf);
+        for (int i = 0; i < n.pos.nt; ++i) mix(t[i]);
+        mix(std::uint64_t(n.depth) << 1 | std::uint64_t(n.troll_to_move));
+        key.push_back(h);
+    }
+    std::sort(key.begin(), key.end());
+    return std::uint64_t(std::unique(key.begin(), key.end()) - key.begin());
+}
+
+// A search over one root position. The (k-1) table is the oracle for hurls and
+// is read-only, so several searches share one and run in parallel.
+class Search {
+public:
+    Search(const TableMap& tb, const SymIndex& idx, int m_prev, std::uint64_t cap)
+        : tb_(tb), idx_(idx), M_(m_prev), cap_(cap) {
+        // Reserve the whole cap once, per thread, rather than letting the
+        // vector double into it: a growth step briefly holds the old block and
+        // the new one, so the transient peak is ~3x the live tree and a run
+        // sized to fit memory would be killed on the way there. Reserved pages
+        // are untouched until used, so this costs address space, not RAM, and
+        // it makes the budget mean what it says -- cap x sizeof(Node) a thread.
+        nodes_.reserve(cap);
+    }
+
+    Res run(const Pos& root, int max_depth);
+
+    // The refutation side, and only that. PNS is best-first, so its tree has
+    // to stay resident (36 B a node) -- fine for a proof, which is narrow and
+    // shallow, and fatal for a refutation, which has to visit EVERY troll move
+    // at every troll node and was OOM-killed at 150 M nodes and 10.4 GB.
+    //
+    // A refutation cuts nothing on the troll side no matter how it is ordered,
+    // so nothing is lost by walking it depth-first instead: the value is one
+    // bit, an alpha-beta over one bit is a zero-window search by construction,
+    // and it degenerates to a plain AND/OR walk with immediate cutoffs. What
+    // is gained is the whole memory model -- O(depth) state, so memory becomes
+    // the transposition table's size rather than a budget that kills the run.
+    //
+    // Returns PROVEN/DISPROVEN, or BUDGET if the node limit ran out first.
+    Res refute(const Pos& root, int max_depth);
+
+    // The refuter gets its own, far larger limit: its cost is time, not the
+    // resident tree that bounds PNS, so the two budgets are not the same kind
+    // of thing and must not share a number.
+    void set_dfs_cap(std::uint64_t n) { dfs_cap_ = n; }
+
+    void   tt_resize(std::size_t entries);
+    double tt_hit_rate() const {
+        return tt_probes_ ? double(tt_hits_) / double(tt_probes_) : 0.0;
+    }
+
+    const std::vector<Node>& nodes() const { return nodes_; }
+    const Stats&             stats() const { return st_; }
+
+    // The proof tree of a PROVEN search, as preorder lines "<ply> <side>
+    // <from> <to> [tag]". At a troll node one move is enough (the trolls only
+    // need a strategy); at a dwarf node every legal move is listed, which is
+    // what makes the dump checkable -- an omitted dwarf move is exactly the
+    // hole a wrong proof would have.
+    void dump(std::ostream& os, std::int32_t n, int ply) const;
+
+    // Does the proof rest on a hurl anywhere? Only then can its depth be even,
+    // which is what the odd-only sweep in cmd_prove needs to know.
+    bool proof_has_hurl(std::int32_t n) const;
+
+    // The deepest leaf of the proof, in plies. Every leaf of a proof at N sits
+    // at ply <= N, so the proof is equally a proof within THIS number -- which
+    // makes it a free upper bound on the true depth, and usually a far tighter
+    // one than the N that was searched. A square the trolls take at once comes
+    // back as 1 no matter how deep the search was allowed to go.
+    int proof_depth(std::int32_t n, int ply = 0) const;
+
+private:
+    Board board_of(const Pos& p) const {
+        Board b;
+        b.set(nth_square(p.dwarf), Cell::Dwarf);
+        for (int i = 0; i < p.nt; ++i) b.set(nth_square(p.tr[i]), Cell::Troll);
+        return b;
+    }
+
+    // Does the dwarf survive the (k-1) position a hurl of the troll on `t_idx`
+    // leads to? The dwarf lands on the dead troll's square and the trolls move.
+    //
+    // The parity is the one `cover` documents and it is easy to invert: the
+    // dwarf is caught at M-1 and at M+3, the two ODD offsets from M, so an
+    // EVEN offset means it lives. (`cmd_candidate` spells the same test.)
+    bool hurl_escapes(const Pos& p, int t_idx);
+
+    void evaluate(Node& n);
+    void expand(std::int32_t n);
+    void update(std::int32_t n);
+    std::int32_t select() const;
+    std::int32_t add_child(std::int32_t parent, const Pos& p, bool troll_to_move,
+                           int depth, int from, int to);
+
+    // The depth-first boolean walk behind refute(). True iff the trolls force a
+    // capture from this position within `d` plies played in the class.
+    bool wins_within(const Pos& p, bool troll_to_move, int d);
+
+    const TableMap&   tb_;
+    const SymIndex&   idx_;
+    int               M_;
+    std::uint64_t     cap_;
+    std::vector<Node> nodes_;
+    Stats             st_;
+
+    EndgameIndex          key_{7};  // rebuilt per root; k comes from the position
+    int                   key_k_ = 7;
+    std::vector<TTEntry>  tt_;
+    std::uint64_t         tt_mask_ = 0, tt_probes_ = 0, tt_hits_ = 0;
+    std::uint64_t         dfs_nodes_ = 0, dfs_cap_ = 4'000'000'000ULL;
+    bool                  dfs_abort_ = false;
+};
+
+void Search::tt_resize(std::size_t entries) {
+    std::size_t n = 1;
+    while (n < entries) n <<= 1; // power of two so the slot is a mask
+    tt_.assign(n, TTEntry{});
+    tt_mask_ = n - 1;
+}
+
+bool Search::wins_within(const Pos& p, bool troll_to_move, int d) {
+    if (d <= 0) return false;
+    if (++dfs_nodes_ >= dfs_cap_) { dfs_abort_ = true; return false; }
+
+    // Exact key: a bijective rank, so a slot whose stored key matches IS this
+    // position. Probing costs a rank; a wrong answer is impossible.
+    int tro[MAX_K];
+    for (int i = 0; i < p.nt; ++i) tro[i] = p.tr[i];
+    const std::uint64_t key = key_.rank_pieces(p.dwarf, tro, p.nt,
+                                               troll_to_move ? Side::Troll : Side::Dwarf);
+    // Mix before masking: ranks are highly structured, and the low bits alone
+    // would pile the whole search onto a few slots.
+    const std::uint64_t slot = (key * 0x9E3779B97F4A7C15ULL) >> 32 & tt_mask_;
+    TTEntry&            e    = tt_[slot];
+    ++tt_probes_;
+    if (e.key == key) {
+        if (d >= e.min_win)    { ++tt_hits_; return true; }
+        if (d <= e.max_no_win) { ++tt_hits_; return false; }
+    }
+
+    bool win;
+    const Board b = board_of(p);
+    if (troll_to_move) {
+        win = false;
+        for (const auto& m : generate_moves(b, Side::Troll)) {
+            if (m.n_captures > 0) { win = true; break; } // takes the dwarf: over
+            Pos c = p;
+            const int from = square_index(m.from), to = square_index(m.to);
+            for (int i = 0; i < c.nt; ++i)
+                if (c.tr[i] == from) { c.tr[i] = std::uint8_t(to); break; }
+            if (wins_within(c, false, d - 1)) { win = true; break; } // first cut
+            if (dfs_abort_) return false;
+        }
+    } else {
+        win = true;
+        for (const auto& m : generate_moves(b, Side::Dwarf)) {
+            Pos       c  = p;
+            const int to = square_index(m.to);
+            if (m.n_captures > 0) { // a hurl: a leaf the k-1 table decides
+                int t_idx = -1;
+                for (int i = 0; i < c.nt; ++i)
+                    if (c.tr[i] == to) { t_idx = i; break; }
+                if (hurl_escapes(c, t_idx)) { win = false; break; } // this reply saves it
+                continue;                                          // still caught after it
+            }
+            c.dwarf = std::uint8_t(to);
+            if (!wins_within(c, true, d - 1)) { win = false; break; } // first cut
+            if (dfs_abort_) return false;
+        }
+    }
+    if (dfs_abort_) return false;
+
+    // Close the bracket from whichever side this call settled.
+    if (e.key != key) e = TTEntry{key, 0xFF, 0};
+    if (win) { if (d < e.min_win)    e.min_win    = std::uint8_t(d); }
+    else     { if (d > e.max_no_win) e.max_no_win = std::uint8_t(d); }
+    return win;
+}
+
+Res Search::refute(const Pos& root, int max_depth) {
+    if (key_k_ != root.nt) { key_ = EndgameIndex(root.nt); key_k_ = root.nt; }
+    if (tt_.empty()) tt_resize(1u << 22); // 4 M entries if nobody sized it
+    dfs_nodes_ = 0;
+    dfs_abort_ = false;
+    st_        = Stats{};
+    const bool w = wins_within(root, true, max_depth);
+    st_.nodes  = dfs_nodes_;
+    if (dfs_abort_) return Res::BUDGET;
+    return w ? Res::PROVEN : Res::DISPROVEN;
+}
+
+bool Search::hurl_escapes(const Pos& p, int t_idx) {
+    int part[MAX_K], pc = 0;
+    for (int i = 0; i < p.nt; ++i)
+        if (i != t_idx) part[pc++] = p.tr[i];
+    const std::uint64_t code = idx_.rank_pieces(p.tr[t_idx], part, pc, Side::Troll);
+    ++st_.probes;
+    return ((tb_.value[code] - M_) & 1) == 0; // even offset from M: the dwarf lives
+}
+
+// Terminal test and initial bounds for a node that has just been created.
+// Children are NOT generated here -- expansion does that, and only for nodes
+// the search actually visits.
+//
+// The unresolved bounds are seeded from mobility rather than from 1/1: a dwarf
+// node needs every one of its moves proved, so its pn starts at the move
+// count, and a troll node needs every one of its moves refuted, so its dn
+// does. It costs one extra move generation per node (expansion regenerates)
+// and is the first thing to fold together if this ever needs to be fast.
+void Search::evaluate(Node& n) {
+    n.leaf = Leaf::UNKNOWN;
+    if (n.depth == 0) { // out of plies: no capture in time, which is not "safe"
+        n.pn = PN_INF, n.dn = 0, n.leaf = Leaf::DEPTH_OUT;
+        return;
+    }
+    const Board b  = board_of(n.pos);
+    const auto  mv = generate_moves(b, n.troll_to_move ? Side::Troll : Side::Dwarf);
+    if (n.troll_to_move) {
+        for (const auto& m : mv)
+            if (m.n_captures > 0) { // a troll lands next to the dwarf: over
+                n.pn = 0, n.dn = PN_INF, n.leaf = Leaf::TROLL_CAPTURE;
+                return;
+            }
+        // The trolls must move; with no move at all we cannot claim anything.
+        if (mv.empty()) { n.pn = PN_INF, n.dn = 0; return; }
+        n.pn = 1, n.dn = std::uint32_t(mv.size());
+    } else {
+        // A lone dwarf adjacent to a troll can always hurl, and one that is not
+        // adjacent to a troll can always slide, so it is never immobile.
+        if (mv.empty()) throw std::runtime_error("prove: dwarf with no legal move");
+        n.pn = std::uint32_t(mv.size()), n.dn = 1;
+    }
+}
+
+std::int32_t Search::add_child(std::int32_t parent, const Pos& p, bool troll_to_move,
+                               int depth, int from, int to) {
+    Node c;
+    c.pos           = p;
+    c.troll_to_move = troll_to_move;
+    c.depth         = std::uint8_t(depth);
+    c.parent        = parent;
+    c.mv_from       = std::uint8_t(from);
+    c.mv_to         = std::uint8_t(to);
+    evaluate(c);
+    nodes_.push_back(c);
+    const std::int32_t id = std::int32_t(nodes_.size()) - 1;
+    // Appended, not prepended: the dumped dwarf replies then come out in
+    // generation order, so a checker can compare them against generate_moves
+    // position by position instead of as a set.
+    if (nodes_[parent].child < 0) {
+        nodes_[parent].child = id;
+    } else {
+        std::int32_t t = nodes_[parent].child;
+        while (nodes_[t].sibling >= 0) t = nodes_[t].sibling;
+        nodes_[t].sibling = id;
+    }
+    return id;
+}
+
+void Search::expand(std::int32_t id) {
+    ++st_.expansions;
+    const Pos   p = nodes_[id].pos;
+    const bool  T = nodes_[id].troll_to_move;
+    const int   d = nodes_[id].depth;
+    const Board b = board_of(p);
+    for (const auto& m : generate_moves(b, T ? Side::Troll : Side::Dwarf)) {
+        const int from = square_index(m.from), to = square_index(m.to);
+        Pos       c    = p;
+        if (T) {
+            // Only quiet troll moves reach here: a capturing one would have
+            // made this node a TROLL_CAPTURE leaf, which is never expanded.
+            for (int i = 0; i < c.nt; ++i)
+                if (c.tr[i] == from) { c.tr[i] = std::uint8_t(to); break; }
+            add_child(id, c, false, d - 1, from, to);
+        } else if (m.n_captures > 0) {
+            // A hurl: the dwarf takes the troll on `to` and stands there. The
+            // rest of the game is a solved (k-1) position, so this is a leaf.
+            int t_idx = -1;
+            for (int i = 0; i < c.nt; ++i)
+                if (c.tr[i] == to) { t_idx = i; break; }
+            const bool escapes = hurl_escapes(c, t_idx);
+            c.dwarf            = std::uint8_t(to);
+            for (int i = t_idx; i + 1 < c.nt; ++i) c.tr[i] = c.tr[i + 1];
+            --c.nt;
+            const std::int32_t cid = add_child(id, c, true, d - 1, from, to);
+            nodes_[cid].pn   = escapes ? PN_INF : 0;
+            nodes_[cid].dn   = escapes ? 0 : PN_INF;
+            nodes_[cid].leaf = escapes ? Leaf::HURL_ESCAPE : Leaf::HURL_CAUGHT;
+        } else {
+            c.dwarf = std::uint8_t(to);
+            add_child(id, c, true, d - 1, from, to);
+        }
+    }
+}
+
+// pn/dn from the children: a troll (OR) node needs one proved child and all
+// children refuted; a dwarf (AND) node is the mirror image.
+void Search::update(std::int32_t id) {
+    while (id >= 0) {
+        std::uint64_t sum = 0;
+        std::uint32_t mn  = PN_INF;
+        const bool    T   = nodes_[id].troll_to_move;
+        for (std::int32_t c = nodes_[id].child; c >= 0; c = nodes_[c].sibling) {
+            const std::uint32_t p = T ? nodes_[c].pn : nodes_[c].dn;
+            const std::uint32_t q = T ? nodes_[c].dn : nodes_[c].pn;
+            mn = std::min(mn, p);
+            sum += q;
+        }
+        const std::uint32_t nmin = mn;
+        const std::uint32_t nsum = std::uint32_t(std::min<std::uint64_t>(sum, PN_INF));
+        const std::uint32_t npn  = T ? nmin : nsum;
+        const std::uint32_t ndn  = T ? nsum : nmin;
+        if (npn == nodes_[id].pn && ndn == nodes_[id].dn) return; // nothing moved
+        nodes_[id].pn = npn;
+        nodes_[id].dn = ndn;
+        id            = nodes_[id].parent;
+    }
+}
+
+// The most-proving node: descend by min pn at troll nodes and min dn at dwarf
+// nodes. An unsolved node has no solved child on the branch that carries its
+// bound, so this always lands on an unexpanded, unresolved leaf.
+std::int32_t Search::select() const {
+    std::int32_t id = 0;
+    while (nodes_[id].child >= 0) {
+        const bool    T    = nodes_[id].troll_to_move;
+        std::int32_t  best = -1;
+        std::uint32_t bv   = PN_INF;
+        for (std::int32_t c = nodes_[id].child; c >= 0; c = nodes_[c].sibling) {
+            const std::uint32_t v = T ? nodes_[c].pn : nodes_[c].dn;
+            if (best < 0 || v < bv) { best = c, bv = v; }
+        }
+        id = best;
+    }
+    return id;
+}
+
+Res Search::run(const Pos& root, int max_depth) {
+    nodes_.clear();
+    st_ = Stats{};
+    Node r;
+    r.pos           = root;
+    r.troll_to_move = true;
+    r.depth         = std::uint8_t(max_depth);
+    evaluate(r);
+    nodes_.push_back(r);
+
+    while (nodes_[0].pn != 0 && nodes_[0].dn != 0) {
+        if (nodes_.size() >= cap_) { st_.nodes = nodes_.size(); return Res::BUDGET; }
+        const std::int32_t mpn = select();
+        expand(mpn);
+        update(mpn);
+    }
+    st_.nodes = nodes_.size();
+    if (std::getenv("THUD_PROVE_UNIQ")) st_.distinct = count_distinct(nodes_);
+    return nodes_[0].pn == 0 ? Res::PROVEN : Res::DISPROVEN;
+}
+
+bool Search::proof_has_hurl(std::int32_t id) const {
+    const Node& n = nodes_[id];
+    if (n.leaf == Leaf::HURL_CAUGHT) return true;
+    if (n.leaf == Leaf::TROLL_CAPTURE) return false;
+    if (n.troll_to_move) { // one proving child carries the whole strategy
+        for (std::int32_t c = n.child; c >= 0; c = nodes_[c].sibling)
+            if (nodes_[c].pn == 0) return proof_has_hurl(c);
+        return false;
+    }
+    for (std::int32_t c = n.child; c >= 0; c = nodes_[c].sibling)
+        if (proof_has_hurl(c)) return true;
+    return false;
+}
+
+int Search::proof_depth(std::int32_t id, int ply) const {
+    const Node& n = nodes_[id];
+    if (n.leaf == Leaf::TROLL_CAPTURE) return ply + 1; // the capture is one more ply
+    if (n.leaf == Leaf::HURL_CAUGHT) return ply;       // already the move into this node
+    if (n.troll_to_move) {
+        for (std::int32_t c = n.child; c >= 0; c = nodes_[c].sibling)
+            if (nodes_[c].pn == 0) return proof_depth(c, ply + 1);
+        return ply;
+    }
+    int d = ply;
+    for (std::int32_t c = n.child; c >= 0; c = nodes_[c].sibling)
+        d = std::max(d, proof_depth(c, ply + 1));
+    return d;
+}
+
+void Search::dump(std::ostream& os, std::int32_t id, int ply) const {
+    const Node& n = nodes_[id];
+    if (n.troll_to_move) {
+        if (n.leaf == Leaf::TROLL_CAPTURE) {
+            // Regenerate to name a capturing move; any one of them ends it.
+            for (const auto& m : generate_moves(board_of(n.pos), Side::Troll))
+                if (m.n_captures > 0) {
+                    os << ply << " T " << coord_str(m.from) << ' ' << coord_str(m.to)
+                       << " capture\n";
+                    return;
+                }
+            throw std::runtime_error("prove: capture leaf with no capture");
+        }
+        for (std::int32_t c = n.child; c >= 0; c = nodes_[c].sibling)
+            if (nodes_[c].pn == 0) { // one proving move is the whole strategy
+                os << ply << " T " << coord_str(nth_square(nodes_[c].mv_from)) << ' '
+                   << coord_str(nth_square(nodes_[c].mv_to)) << '\n';
+                dump(os, c, ply + 1);
+                return;
+            }
+        throw std::runtime_error("prove: proved troll node with no proved child");
+    }
+    // Dwarf node: every legal move, in generation order, all of them proved.
+    for (std::int32_t c = n.child; c >= 0; c = nodes_[c].sibling) {
+        if (nodes_[c].pn != 0) throw std::runtime_error("prove: unproved dwarf reply");
+        os << ply << " D " << coord_str(nth_square(nodes_[c].mv_from)) << ' '
+           << coord_str(nth_square(nodes_[c].mv_to));
+        if (nodes_[c].leaf == Leaf::HURL_CAUGHT) { os << " hurl\n"; continue; }
+        os << '\n';
+        dump(os, c, ply + 1);
+    }
+}
+
+} // namespace pns
+
+// `prove <dir> <troll...>`: put the dwarf on every square the trolls leave and
+// search each one. Knobs, all environment because they are tuning rather than
+// interface: THUD_PROVE_MAXN (deepest N tried, default 25), THUD_PROVE_NODES
+// (per-search node cap), THUD_PROVE_SQ (one square, for drilling into a hard
+// one), THUD_PROVE_TREE (write the proof trees there).
+//
+// With k <= 6 trolls the class this is searching is itself solved, so the run
+// is checked against it square by square -- not "does it agree about who wins"
+// but "does it agree about the DEPTH", since the smallest N that proves a
+// square must be its DTC exactly. That is the calibration: the machinery has
+// to reproduce a known class before a k = 7 answer from it means anything.
+static int cmd_prove(const std::string& dir, const std::vector<std::string>& tokens) {
+    Board board;
+    for (std::string tok : tokens) {
+        while (!tok.empty() && (tok.back() == ',' || std::isspace((unsigned char)tok.back())))
+            tok.pop_back();
+        if (tok.empty()) continue;
+        if (std::toupper(static_cast<unsigned char>(tok[0])) != 'T')
+            throw std::runtime_error("give troll squares only, e.g. Th13: " + tok);
+        int r = 0, c = 0;
+        parse_coord(tok.substr(1), r, c);
+        if (!on_board(r, c)) throw std::runtime_error("off-board square in " + tok);
+        if (is_stone(r, c)) throw std::runtime_error("the Thudstone cannot be occupied: " + tok);
+        if (board.at(r, c) != Cell::Empty)
+            throw std::runtime_error("two trolls on the same square: " + tok);
+        board.set(r, c, Cell::Troll);
+    }
+    const int        N = num_squares();
+    std::vector<int> tr;
+    for (int i = 0; i < N; ++i)
+        if (board.at(nth_square(i)) == Cell::Troll) tr.push_back(i);
+    const int k = static_cast<int>(tr.size());
+    if (k < 1 || k > pns::MAX_TR) throw std::runtime_error("need 1.." +
+        std::to_string(pns::MAX_TR) + " trolls");
+
+    int           minn  = 1;
+    int           maxn  = 25;
+    std::uint64_t cap   = 20'000'000;
+    int           only  = -1;
+    if (const char* e = std::getenv("THUD_PROVE_MAXN"))
+        maxn = std::clamp(int(std::strtol(e, nullptr, 10)), 1, pns::MAX_PLY);
+    maxn -= 1 - (maxn & 1); // the sweep is odd-only, so an even bound is its predecessor
+    // Where the sweep STARTS. Sweeping from 1 pays for a failed level below
+    // every proof, and failing is much dearer than succeeding, so a run that
+    // only wants "do the trolls win" rather than the exact DTC should start
+    // high and skip them entirely.
+    if (const char* e = std::getenv("THUD_PROVE_MINN"))
+        minn = std::clamp(int(std::strtol(e, nullptr, 10)), 1, maxn);
+    minn -= 1 - (minn & 1);
+    if (minn < 1) minn = 1;
+    if (const char* e = std::getenv("THUD_PROVE_NODES"))
+        cap = std::max<std::uint64_t>(1024, std::strtoull(e, nullptr, 10));
+    if (const char* e = std::getenv("THUD_PROVE_SQ")) {
+        int r = 0, c = 0;
+        parse_coord(e, r, c);
+        only = square_index(sq(r, c));
+        if (only < 0) throw std::runtime_error(std::string("not a playable square: ") + e);
+    }
+    const char* tree_path = std::getenv("THUD_PROVE_TREE");
+    const bool  dtc_mode  = std::getenv("THUD_PROVE_DTC") != nullptr;
+    // Transposition table for the depth-first refuter, per thread. It is the
+    // only place the refuter spends memory, the search itself being O(depth).
+    std::size_t tt_mb = 256;
+    if (const char* e = std::getenv("THUD_PROVE_TT"))
+        tt_mb = std::max<std::size_t>(1, std::strtoull(e, nullptr, 10));
+    std::uint64_t dfs_cap = 4'000'000'000ULL;
+    if (const char* e = std::getenv("THUD_PROVE_DFSNODES"))
+        dfs_cap = std::max<std::uint64_t>(1024, std::strtoull(e, nullptr, 10));
+
+    unsigned nt = std::max(1u, std::thread::hardware_concurrency());
+    if (const char* e = std::getenv("THUD_THREADS"))
+        if (const long v = std::strtol(e, nullptr, 10); v > 0)
+            nt = std::clamp(unsigned(v), 1u, 1024u);
+
+    // The oracle for hurls: the class one troll down, which is always solved
+    // when this class is the frontier.
+    const TableMap prev(ctable_path(dir, k - 1));
+    const SymIndex pidx(k - 1);
+    const int      Mprev = 1 - 4 * (k - 1);
+
+    // The exact answers for this class, when it happens to have them.
+    const std::string exact_path = ctable_path(dir, k);
+    const bool        have_exact = std::filesystem::exists(exact_path);
+    std::unique_ptr<TableMap> exact;
+    std::unique_ptr<SymIndex> eidx;
+    if (have_exact) {
+        exact = std::make_unique<TableMap>(exact_path);
+        eidx  = std::make_unique<SymIndex>(k);
+    }
+
+    std::cout << "prove: " << k << " trolls,";
+    for (int i : tr) std::cout << " T" << coord_str(nth_square(i));
+    std::cout << "\n  N " << minn << ".." << maxn << ", " << cap << " nodes per search, " << nt
+              << " thread(s), hurls answered by k=" << (k - 1) << "\n"
+              << (have_exact ? "  cross-checking every square against the solved k="
+                             : "  no solved k=")
+              << k << " table" << (have_exact ? "\n" : " to check against\n") << '\n';
+
+    struct RootRes {
+        int           sq = -1;
+        int           depth = -1;     // proved within this many plies
+        bool          exact = false;  // ... and NOT within one fewer
+        bool          dfs = false;    // the depth-first refuter finished it
+        pns::Res      res = pns::Res::DISPROVEN;
+        std::uint64_t nodes = 0, probes = 0, distinct = 0;
+        std::string   tree;
+    };
+    std::vector<int> roots;
+    for (int d = 0; d < N; ++d) {
+        if (board.at(nth_square(d)) == Cell::Troll) continue;
+        if (only >= 0 && d != only) continue;
+        roots.push_back(d);
+    }
+    std::vector<RootRes> out(roots.size());
+
+    const auto             t0 = sclock::now();
+    std::atomic<size_t>    next{0};
+    std::vector<std::thread> gang;
+    for (unsigned t = 0; t < nt; ++t)
+        gang.emplace_back([&] {
+            pns::Search s(prev, pidx, Mprev, cap);
+            s.tt_resize(tt_mb * 1000000 / sizeof(pns::TTEntry));
+            s.set_dfs_cap(dfs_cap);
+            for (size_t i = next++; i < roots.size(); i = next++) {
+                pns::Pos p;
+                p.dwarf = std::uint8_t(roots[i]);
+                p.nt    = std::uint8_t(k);
+                for (int j = 0; j < k; ++j) p.tr[j] = std::uint8_t(tr[j]);
+
+                RootRes r;
+                r.sq = roots[i];
+                if (dtc_mode) {
+                    // The depth map, built from above rather than from below.
+                    //
+                    // Sweeping N upward pays for a failed level under every
+                    // proof, and failing is the expensive direction -- so this
+                    // proves the square once at the deepest N allowed and then
+                    // walks the bound DOWN. Each step is nearly free: a proof
+                    // within N is equally a proof within its own tree's depth,
+                    // so the bound tightens without searching anything, and a
+                    // square the trolls take at once collapses to 1 on the
+                    // first shot however deep the search was allowed to go.
+                    // Only the single failure that finally stops the descent is
+                    // dear, and that failure is exactly what makes the number
+                    // exact rather than an upper bound.
+                    pns::Res res = s.run(p, maxn);
+                    r.nodes += s.stats().nodes;
+                    r.probes += s.stats().probes;
+                    r.distinct += s.stats().distinct;
+                    r.res = res;
+                    if (res == pns::Res::PROVEN) {
+                        r.depth   = s.proof_depth(0);
+                        bool hurl = s.proof_has_hurl(0);
+                        // The deepest bound PNS itself proved. The refuter can
+                        // settle depths PNS cannot reach, so r.depth may end up
+                        // below anything PNS can produce a tree for -- and the
+                        // dump needs a real proving tree, not the minimal one.
+                        // A proof at a looser depth is still a valid proof.
+                        int tree_depth = r.depth;
+                        while (r.depth > 1) {
+                            // Down by two: a capture at an even ply has to be a
+                            // hurl, and a hurl is a leaf while a quiet reply at
+                            // the same node runs a ply longer, so a proof is of
+                            // even depth only where the dwarf has no quiet move
+                            // at all. Rare enough to be worth checking rather
+                            // than assuming, which is what the odd/even pair at
+                            // the bottom of the descent does.
+                            const int nxt = r.depth - (hurl ? 1 : 2);
+                            if (nxt < 1) break;
+                            pns::Res d = s.run(p, nxt);
+                            r.nodes += s.stats().nodes;
+                            r.probes += s.stats().probes;
+                            r.distinct += s.stats().distinct;
+                            if (d == pns::Res::PROVEN) {
+                                r.depth    = s.proof_depth(0);
+                                tree_depth = r.depth;
+                                hurl       = s.proof_has_hurl(0);
+                                continue;
+                            }
+                            if (d == pns::Res::BUDGET) {
+                                // PNS ran out of TREE, which is what happens on
+                                // a refutation: it has to visit every troll move
+                                // at every troll node, and best-first search has
+                                // to hold all of that. Hand this one to the
+                                // depth-first walk, which needs O(depth) state
+                                // and a transposition table sized to taste.
+                                d = s.refute(p, nxt);
+                                r.nodes += s.stats().nodes;
+                                r.probes += s.stats().probes;
+                                r.dfs = true;
+                                if (d == pns::Res::PROVEN) { r.depth = nxt; hurl = false; continue; }
+                                if (d == pns::Res::BUDGET) break; // bound, not a depth
+                            }
+                            // Refuted two below, so this depth is it. The even
+                            // level in between is NOT searched, and that is the
+                            // single most valuable omission in the whole
+                            // descent -- it was costing more than everything
+                            // else together and it cannot succeed except in one
+                            // degenerate case. A capture on an even ply is a
+                            // dwarf hurl, and for the trolls to force one, every
+                            // legal dwarf move at that node must be a hurl --
+                            // i.e. the dwarf has no empty neighbour at all, boxed
+                            // in on all eight sides. Then the trolls have no
+                            // capture either (no empty square adjacent to land
+                            // on), so it is a position where neither side can do
+                            // anything but the dwarf must self-destruct. It does
+                            // not arise in any configuration examined; if one
+                            // ever does, a depth here would read one too high,
+                            // never too low, and the coverage claim is untouched
+                            // either way.
+                            r.exact = true;
+                            break;
+                        }
+                        if (r.depth == 1) r.exact = true;
+                        if (tree_path && s.run(p, tree_depth) == pns::Res::PROVEN) {
+                            std::ostringstream os;
+                            os << "root " << coord_str(nth_square(r.sq)) << " depth "
+                               << tree_depth << '\n';
+                            s.dump(os, 0, 0);
+                            os << "end\n";
+                            r.tree = os.str();
+                        }
+                    }
+                    out[i] = std::move(r);
+                    continue;
+                }
+                // Odd N only. From a troll-to-move root a troll capture always
+                // lands on an odd ply and only a hurl can end on an even one,
+                // and a proof within an even N is a proof within N+1 anyway --
+                // so the odd sweep loses no completeness. It is worth a great
+                // deal: the even levels cannot succeed and failing costs far
+                // more than succeeding, so on the first configuration measured
+                // they were 89% of all nodes (level 6 alone ran 15x the proof
+                // at level 7 that followed it).
+                for (int n = minn; n <= maxn; n += 2) {
+                    pns::Res res = s.run(p, n);
+                    r.nodes += s.stats().nodes;
+                    r.probes += s.stats().probes;
+                    r.distinct += s.stats().distinct;
+                    r.res = res;
+                    if (res == pns::Res::PROVEN) {
+                        r.depth = n;
+                        r.exact = (minn == 1);
+                        if (tree_path) {
+                            std::ostringstream os;
+                            os << "root " << coord_str(nth_square(r.sq)) << " depth " << r.depth
+                               << '\n';
+                            s.dump(os, 0, 0);
+                            os << "end\n";
+                            r.tree = os.str();
+                        }
+                        break;
+                    }
+                    if (res == pns::Res::BUDGET) break;
+                }
+                out[i] = std::move(r);
+            }
+        });
+    for (auto& th : gang) th.join();
+
+    // Report, and hold every square against the exact table where there is one.
+    std::array<std::string, NUM_CELLS> cell;
+    for (int r = 0; r < BOARD_DIM; ++r)
+        for (int c = 0; c < BOARD_DIM; ++c)
+            cell[sq(r, c)] = !on_board(r, c) ? " " : is_stone(r, c) ? "#" : "-";
+    for (int i : tr) cell[nth_square(i)] = "T";
+
+    int proven = 0, open = 0, budget = 0, mismatch = 0, maxd = 0, exactd = 0;
+    std::map<int, int> hist;
+    for (const auto& r : out) {
+        const Square q = nth_square(r.sq);
+        if (r.res == pns::Res::PROVEN) {
+            ++proven;
+            ++hist[r.depth];
+            maxd       = std::max(maxd, r.depth);
+            cell[q]    = std::to_string(r.depth) + (r.exact ? "" : "~");
+            if (r.exact) ++exactd;
+        } else if (r.res == pns::Res::BUDGET) {
+            ++budget;
+            cell[q] = "?";
+        } else {
+            ++open;
+            cell[q] = ".";
+        }
+        if (!have_exact) continue;
+        int tset[MAX_K];
+        for (int j = 0; j < k; ++j) tset[j] = tr[j];
+        const std::uint64_t code = eidx->rank_pieces(r.sq, tset, k, Side::Troll);
+        const int           v    = exact->value[code];
+        const bool          hunted = ((v - (1 - 4 * k)) & 1) != 0;
+        const int           edtc   = int(exact->dtc[code]);
+        // A search that ran out of nodes has no opinion, so it cannot disagree;
+        // only an ANSWER can be wrong. A proof must land on the table's DTC
+        // exactly, and finding nothing within N is only consistent with a
+        // square that is safe or deeper than N.
+        if (r.res == pns::Res::BUDGET) continue;
+        // Depth is only claimed when the sweep started at 1, since minimality
+        // rests on every shallower level having been tried and failed. Starting
+        // higher still proves the SQUARE, which is the part that must agree.
+        // An exact depth must equal the table's DTC; a depth that is only an
+        // upper bound (the descent ran out of budget, or the sweep started
+        // above 1) must merely not undercut it.
+        const bool ok = (r.res == pns::Res::PROVEN)
+                            ? (hunted && (r.exact ? edtc == r.depth : edtc <= r.depth))
+                            : (!hunted || edtc > maxn);
+        if (!ok) {
+            ++mismatch;
+            std::cout << "  MISMATCH " << coord_str(q) << ": search "
+                      << (r.res == pns::Res::PROVEN ? "proved at N=" + std::to_string(r.depth)
+                          : r.res == pns::Res::BUDGET ? std::string("hit the node cap")
+                                                      : "found nothing within N=" + std::to_string(maxn))
+                      << ", table says " << (hunted ? "hunted at DTC " + std::to_string(edtc)
+                                                    : std::string("safe")) << '\n';
+        }
+    }
+
+    std::cout << "\nplies to the forced capture, on every square (`~` = upper bound "
+                 "only, `.` = no\ncapture found, `?` = out of nodes):\n    ";
+    for (int c = 0; c < BOARD_DIM; ++c) std::cout << std::setw(4) << file_char(c);
+    std::cout << '\n';
+    for (int r = 0; r < BOARD_DIM; ++r) {
+        std::cout << std::setw(2) << rank_num(r) << "  ";
+        for (int c = 0; c < BOARD_DIM; ++c) std::cout << std::setw(4) << cell[sq(r, c)];
+        std::cout << '\n';
+    }
+
+    std::uint64_t nodes = 0, probes = 0, distinct = 0;
+    for (const auto& r : out) nodes += r.nodes, probes += r.probes, distinct += r.distinct;
+    if (distinct)
+        std::cout << "  " << distinct << " distinct (position, side, depth) of " << nodes
+                  << " nodes -- " << std::fixed << std::setprecision(2)
+                  << double(nodes) / double(distinct) << "x repetition\n";
+    int dfsn = 0;
+    for (const auto& r : out) dfsn += r.dfs ? 1 : 0;
+    if (dfsn)
+        std::cout << "  " << dfsn
+                  << " square(s) needed the depth-first refuter (" << tt_mb
+                  << " MB of table per thread)\n";
+    std::cout << "\n" << proven << " square(s) proved lost for the dwarf, " << exactd
+              << " at an exact depth (deepest " << maxd
+              << "), " << open << " with no capture within N=" << maxn;
+    if (budget) std::cout << ", " << budget << " undecided at the node cap";
+    std::cout << "\n  " << nodes << " nodes, " << probes << " table probes, "
+              << ms_since(t0) << " ms\n";
+    std::cout << "N histogram:";
+    for (const auto& [d, c] : hist) std::cout << "  " << d << ":" << c;
+    std::cout << '\n';
+    if (have_exact)
+        std::cout << (mismatch ? "CROSS-CHECK FAILED: " + std::to_string(mismatch) + " square(s)\n"
+                               : "cross-check against the solved table: all squares agree\n");
+    if (open || budget)
+        std::cout << "\nNote: a square with no capture within N is NOT proved safe -- the search\n"
+                     "      is one-sided and only ever proves the trolls win.\n";
+
+    if (tree_path) {
+        std::ofstream os(tree_path);
+        if (!os) throw std::runtime_error(std::string("cannot write ") + tree_path);
+        os << "# thud prove tree\nconfig";
+        for (int i : tr) os << " T" << coord_str(nth_square(i));
+        os << '\n';
+        for (const auto& r : out) os << r.tree;
+        std::cout << "proof trees written to " << tree_path << '\n';
+    }
+    return (have_exact && mismatch) ? 1 : 0;
+}
+
+// `provecheck <dir> <tree>`: re-verify a proof tree written by `prove`, with
+// no part of the search involved.
+//
+// This is the same split the project uses everywhere else -- `verify` rechecks
+// the solver through `generate_moves` because none of the solver's fast paths
+// can validate themselves, and a proof-number search is in exactly that
+// position. Everything here goes through the spec move generator and a table
+// probe, so a bug in the PNS bookkeeping cannot hide in a proof it produced.
+//
+// What is actually checked, at each node:
+//
+//   troll to move -- exactly one move is given (the trolls only owe a
+//     strategy), it is legal, and it is quiet unless tagged `capture`, in
+//     which case it must really take the dwarf;
+//   dwarf to move -- the moves given are EXACTLY the legal ones, in number and
+//     in content. This is the load-bearing check: a wrong proof is precisely
+//     one that forgot a dwarf reply.
+//   `hurl` -- the move takes a troll, and the (k-1) position it lands in is
+//     re-probed and must still lose for the dwarf.
+namespace {
+
+struct TreeLine {
+    int  ply = 0;
+    char side = 'T';
+    int  from = 0, to = 0; // board squares
+    std::string tag;
+};
+
+Square parse_square(const std::string& s) {
+    int r = 0, c = 0;
+    parse_coord(s, r, c);
+    if (!on_board(r, c)) throw std::runtime_error("off-board square: " + s);
+    return sq(r, c);
+}
+
+// Recursive descent over the preorder dump. `i` is the cursor; every call
+// consumes exactly the lines of the subtree rooted at (b, stm).
+void check_node(const Board& b, Side stm, int ply, const std::vector<TreeLine>& L,
+                size_t& i, const TableMap& prev, const SymIndex& pidx, int Mprev,
+                std::uint64_t& leaves) {
+    const auto legal = generate_moves(b, stm);
+    if (stm == Side::Troll) {
+        if (i >= L.size() || L[i].ply != ply || L[i].side != 'T')
+            throw std::runtime_error("expected a troll move at ply " + std::to_string(ply));
+        const TreeLine ln = L[i++];
+        const Move*    m  = nullptr;
+        for (const auto& c : legal)
+            if (c.from == ln.from && c.to == ln.to) { m = &c; break; }
+        if (!m)
+            throw std::runtime_error("illegal troll move " + coord_str(ln.from) + "-" +
+                                     coord_str(ln.to) + " at ply " + std::to_string(ply));
+        if (ln.tag == "capture") {
+            bool takes_dwarf = false;
+            for (int j = 0; j < m->n_captures; ++j)
+                takes_dwarf = takes_dwarf || b.at(m->captures[j]) == Cell::Dwarf;
+            if (!takes_dwarf)
+                throw std::runtime_error("move tagged capture takes no dwarf at ply " +
+                                         std::to_string(ply));
+            ++leaves;
+            return;
+        }
+        if (m->n_captures)
+            throw std::runtime_error("untagged troll capture at ply " + std::to_string(ply));
+        check_node(apply_move(b, *m, stm), Side::Dwarf, ply + 1, L, i, prev, pidx, Mprev, leaves);
+        return;
+    }
+
+    // Dwarf: consume every child at this ply and then insist they were all of
+    // them. Duplicates are caught by the count, omissions by the lookup.
+    std::vector<char> seen(legal.size(), 0);
+    size_t            given = 0;
+    while (i < L.size() && L[i].ply == ply && L[i].side == 'D') {
+        const TreeLine ln = L[i++];
+        int            mi = -1;
+        for (size_t j = 0; j < legal.size(); ++j)
+            if (legal[j].from == ln.from && legal[j].to == ln.to) { mi = int(j); break; }
+        if (mi < 0)
+            throw std::runtime_error("illegal dwarf move " + coord_str(ln.from) + "-" +
+                                     coord_str(ln.to) + " at ply " + std::to_string(ply));
+        if (seen[mi]) throw std::runtime_error("duplicate dwarf move at ply " + std::to_string(ply));
+        seen[mi] = 1;
+        ++given;
+        const Move& m = legal[mi];
+        if (ln.tag == "hurl") {
+            if (m.n_captures != 1)
+                throw std::runtime_error("move tagged hurl takes " +
+                                         std::to_string(m.n_captures) + " pieces");
+            // Re-probe: after the hurl the dwarf stands on the dead troll's
+            // square and the trolls move. Even offset from M means it lives,
+            // which would break the proof here.
+            const Board nb = apply_move(b, m, Side::Dwarf);
+            int         part[MAX_K], pc = 0, dw = -1;
+            for (int s = 0; s < num_squares(); ++s) {
+                const Cell cc = nb.at(nth_square(s));
+                if (cc == Cell::Troll) part[pc++] = s;
+                else if (cc == Cell::Dwarf) dw = s;
+            }
+            const std::uint64_t code = pidx.rank_pieces(dw, part, pc, Side::Troll);
+            if (((prev.value[code] - Mprev) & 1) == 0)
+                throw std::runtime_error("hurl at ply " + std::to_string(ply) +
+                                         " reaches a position the dwarf survives");
+            ++leaves;
+            continue;
+        }
+        if (m.n_captures)
+            throw std::runtime_error("untagged dwarf hurl at ply " + std::to_string(ply));
+        check_node(apply_move(b, m, Side::Dwarf), Side::Troll, ply + 1, L, i, prev, pidx,
+                   Mprev, leaves);
+    }
+    if (given != legal.size())
+        throw std::runtime_error("dwarf node at ply " + std::to_string(ply) + " lists " +
+                                 std::to_string(given) + " of " + std::to_string(legal.size()) +
+                                 " legal moves");
+}
+
+} // namespace
+
+static int cmd_provecheck(const std::string& dir, const std::string& path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("cannot read " + path);
+
+    std::vector<Square> trolls;
+    struct Root { Square sq; int depth; std::vector<TreeLine> lines; };
+    std::vector<Root> roots;
+
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream is(line);
+        std::string        tok;
+        if (!(is >> tok) || tok[0] == '#') continue;
+        if (tok == "config") {
+            while (is >> tok) {
+                if (std::toupper(static_cast<unsigned char>(tok[0])) != 'T')
+                    throw std::runtime_error("bad config entry: " + tok);
+                trolls.push_back(parse_square(tok.substr(1)));
+            }
+        } else if (tok == "root") {
+            std::string s, kw;
+            int         d = 0;
+            is >> s >> kw >> d;
+            roots.push_back({parse_square(s), d, {}});
+        } else if (tok == "end") {
+            continue;
+        } else {
+            if (roots.empty()) throw std::runtime_error("tree line before any root");
+            TreeLine ln;
+            ln.ply = std::stoi(tok);
+            std::string sd, a, b2;
+            is >> sd >> a >> b2 >> ln.tag;
+            ln.side = sd[0];
+            ln.from = parse_square(a);
+            ln.to   = parse_square(b2);
+            roots.back().lines.push_back(ln);
+        }
+    }
+    if (trolls.empty()) throw std::runtime_error("no config line");
+
+    const int      k = static_cast<int>(trolls.size());
+    const TableMap prev(ctable_path(dir, k - 1));
+    const SymIndex pidx(k - 1);
+    const int      Mprev = 1 - 4 * (k - 1);
+
+    std::cout << "provecheck " << path << ": " << k << " trolls,";
+    for (Square s : trolls) std::cout << " T" << coord_str(s);
+    std::cout << "\n  " << roots.size() << " proof tree(s), rechecked through generate_moves\n";
+
+    std::uint64_t leaves = 0;
+    int           bad    = 0;
+    std::set<Square> proved;
+    for (const auto& r : roots) {
+        Board b;
+        b.set(r.sq, Cell::Dwarf);
+        for (Square s : trolls) {
+            if (s == r.sq) throw std::runtime_error("root square holds a troll");
+            b.set(s, Cell::Troll);
+        }
+        size_t i = 0;
+        try {
+            check_node(b, Side::Troll, 0, r.lines, i, prev, pidx, Mprev, leaves);
+            if (i != r.lines.size())
+                throw std::runtime_error("trailing lines after the tree");
+            proved.insert(r.sq);
+        } catch (const std::exception& e) {
+            std::cout << "  BAD " << coord_str(r.sq) << ": " << e.what() << '\n';
+            ++bad;
+        }
+    }
+
+    // Which squares the file says nothing about. Not an error -- a proof set is
+    // allowed to be partial -- but it is the number the coverage claim rests on.
+    int silent = 0;
+    for (int s = 0; s < num_squares(); ++s) {
+        const Square q = nth_square(s);
+        if (std::find(trolls.begin(), trolls.end(), q) != trolls.end()) continue;
+        if (!proved.count(q)) ++silent;
+    }
+    std::cout << "  " << proved.size() << " square(s) verified lost for the dwarf, " << leaves
+              << " terminal leaves, " << bad << " bad tree(s)\n"
+              << "  " << silent << " square(s) with no proof in this file\n";
+    if (bad) { std::cout << "PROVECHECK FAILED\n"; return 1; }
+    std::cout << (silent ? "trees verified (the configuration is NOT shown to cover the board)\n"
+                         : "trees verified: these trolls catch the dwarf on EVERY square\n");
+    return 0;
+}
+
 // Walk the optimal value-preserving line from a concrete position, printing
 // each ply until the capture. Uses probes so the displayed boards are exactly
 // the ones played (no symmetry canonicalization of what is shown).
@@ -2846,6 +3970,9 @@ int main(int argc, char** argv) {
         if (cmd == "demo"  && argc >= 4) return cmd_demo(argv[2], std::stoi(argv[3]));
         if (cmd == "candidate" && argc >= 4)
             return cmd_candidate(argv[2], std::vector<std::string>(argv + 3, argv + argc));
+        if (cmd == "prove" && argc >= 4)
+            return cmd_prove(argv[2], std::vector<std::string>(argv + 3, argv + argc));
+        if (cmd == "provecheck" && argc >= 4) return cmd_provecheck(argv[2], argv[3]);
         if (cmd == "show"  && argc >= 5)
             return cmd_show(argv[2], std::vector<std::string>(argv + 3, argv + argc));
         if (cmd == "test") return run_tests();
@@ -2864,6 +3991,8 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " demo  <dir> <max_k>\n"
                  "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show tables t Dh15 Tf12 Tf11 Ta10 Tm10\n"
                  "  " << argv[0] << " candidate <dir> <troll...>     check a combine candidate through its n-1 parts\n"
+                 "  " << argv[0] << " prove   <dir> <troll...>       search for a forced capture on every dwarf square\n"
+                 "  " << argv[0] << " provecheck <dir> <tree>        recheck a prove tree through the spec move generator\n"
                  "                                                 (pieces are D/T plus a file a..o and a rank 1..15)\n";
     return 2;
 }
