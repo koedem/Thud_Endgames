@@ -5,7 +5,9 @@ the asymmetric board game from Terry Pratchett's Discworld. The project solves
 the **1 dwarf vs k trolls** family (k ≤ 6) exactly: for every legal position it
 stores the game-theoretic value and the distance to the first capture under
 optimal play. All 1.234 trillion positions of the largest class are solved and
-verified.
+verified — and the k = 7 question those tables were built to answer, whether
+seven trolls can deny a lone dwarf the whole board, is settled by search on top
+of them: they can.
 
 C++23; libzstd is the only dependency beyond the standard library.
 
@@ -78,6 +80,23 @@ What the tables say:
   packing**, hunting 10 squares more than its six kill zones cover.
   `cover <dir> <k>` computes it, and `combine` estimates the unsolved k = 7
   from it.
+- **Seven trolls do cover it — the sequence ends 21 → 0.** Seven is the
+  critical number, and it was settled *without* the k = 7 table, which will
+  never exist. `prove` runs a proof-number search from one fixed troll
+  placement, putting the dwarf on each of the other 157 squares and forcing a
+  capture on every one — 13 plies at the worst square, and 142 of the 157 in a
+  single ply:
+
+  ```
+  ./Thud_Endgames prove tables Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3
+  ```
+
+  It emits a proof tree that `provecheck` re-verifies through the plain move
+  generator, listing every legal dwarf reply at every dwarf node, so the claim
+  can be checked without trusting the search. Both are in `prove_7.txt` and
+  `prove_7.tree`. The estimate from `combine` had said four squares would
+  survive; three of those four turned out to be the three *deepest* squares on
+  the board, which is exactly the cooperation the estimate is blind to.
 - **The hunt gets more decisive with material, slowly.** Over k = 4, 5, 6 the
   dwarf is caught in 21% → 24.6% → 28.0% of positions and draws 71% → 65.2% →
   60.0%. Even with six trolls most placements are still drawn, and 99.89% of
@@ -103,6 +122,8 @@ Thud_Endgames probe   <dir> <max_k>             histograms and forced captures (
 Thud_Endgames deepest <dir> <k> [show_max]      the max-DTC positions of a class
 Thud_Endgames cover   <dir> <k> [shards]        safe-square histogram over troll placements
 Thud_Endgames combine <dir> <ka> <kb> <shared>  estimate class ka+kb-shared from two solved ones
+Thud_Endgames prove   <dir> <troll...>          search for a forced capture on every dwarf square
+Thud_Endgames provecheck <dir> <tree>           recheck a prove tree through the spec move generator
 Thud_Endgames demo    <dir> <max_k>             play out a short forced capture
 Thud_Endgames show    <dir> <side> <piece...>   play out one concrete position
 ```
@@ -140,7 +161,10 @@ Every class in the family has passed a full sweep — k = 6's took a little over
 a day on 128 threads.
 
 The family stops at k = 6: k = 7 would need a ~17 TiB working set, which is a
-memory wall rather than a patience one.
+memory wall rather than a patience one. The one k = 7 question worth asking did
+not need the class — whether seven trolls cover the board is about a single
+troll placement, and `prove` settles it by search, holding one position at a
+time instead of 29 trillion.
 
 **`CLAUDE.md` has the details** — solver phases, the working-set model and its
 measurements, the table format, the verification methodology, and the full
