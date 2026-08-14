@@ -3048,10 +3048,19 @@ bool Search::extract(std::ostream& os, const Pos& p, bool troll_to_move, int d, 
            << coord_str(nth_square(best_to)) << '\n';
         return extract(os, best, false, d - 1, ply + 1);
     }
-    // Dwarf: every legal reply, all of which must lose.
+    // Dwarf: only the replies needing a subtree (see Search::dump).
     for (const auto& m : generate_moves(b, Side::Dwarf)) {
         Pos       c  = p;
         const int to = square_index(m.to);
+        if (m.n_captures == 0) {
+            Pos probe = p;
+            probe.dwarf = std::uint8_t(to);
+            const Board nb = board_of(probe);
+            bool        imm = false;
+            for (const auto& t : generate_moves(nb, Side::Troll))
+                if (t.n_captures > 0) { imm = true; break; }
+            if (imm) continue; // omitted; the checker re-derives it
+        }
         os << ply << " D " << coord_str(m.from) << ' ' << coord_str(m.to);
         if (m.n_captures > 0) {
             int t_idx = -1;
@@ -3298,9 +3307,18 @@ void Search::dump(std::ostream& os, std::int32_t id, int ply) const {
             }
         throw std::runtime_error("prove: proved troll node with no proved child");
     }
-    // Dwarf node: every legal move, in generation order, all of them proved.
+    // Dwarf node: only the replies that need a subtree.
+    //
+    // A reply the trolls answer by capturing at once is omitted, because the
+    // checker re-derives it -- it enumerates the legal moves itself and any it
+    // does not find listed it must SHOW to lose immediately. Nothing is taken
+    // on trust, and the file keeps only the part where the trolls have to play
+    // a quiet move. Hurls stay listed: they are refuted by a table probe rather
+    // than by an immediate capture, so they are not re-derivable under that
+    // rule, and they are also the only places the tablebase is load-bearing.
     for (std::int32_t c = n.child; c >= 0; c = nodes_[c].sibling) {
         if (nodes_[c].pn != 0) throw std::runtime_error("prove: unproved dwarf reply");
+        if (nodes_[c].leaf == Leaf::TROLL_CAPTURE) continue; // re-derivable
         os << ply << " D " << coord_str(nth_square(nodes_[c].mv_from)) << ' '
            << coord_str(nth_square(nodes_[c].mv_to));
         if (nodes_[c].leaf == Leaf::HURL_CAUGHT) { os << " hurl\n"; continue; }
@@ -3572,7 +3590,11 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
                                 have_dfs && (!have_pns || lines(dt) < lines(pt));
                             r.pns_lines = have_pns ? int(lines(pt)) : -1;
                             r.dfs_lines = have_dfs ? int(lines(dt)) : -1;
-                            if (use_dfs || have_pns) {
+                            // A square the trolls take in one ply carries no
+                            // tree at all: the whole proof is "some troll move
+                            // captures", which the checker finds for itself. At
+                            // candidate 1 that is 142 of the 157 squares.
+                            if ((use_dfs || have_pns) && r.depth > 1) {
                                 std::ostringstream os;
                                 os << "root " << coord_str(nth_square(r.sq)) << " depth "
                                    << (use_dfs ? r.depth : tree_depth) << '\n'
@@ -3602,7 +3624,7 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
                     if (res == pns::Res::PROVEN) {
                         r.depth = n;
                         r.exact = (minn == 1);
-                        if (tree_path) {
+                        if (tree_path && s.proof_depth(0) > 1) {
                             std::ostringstream os;
                             os << "root " << coord_str(nth_square(r.sq)) << " depth " << r.depth
                                << '\n';
@@ -3760,6 +3782,14 @@ struct TreeLine {
     std::string tag;
 };
 
+// Do the trolls have a move that takes the dwarf right now? The spec generator
+// answers it; this is what every omission in the file is checked against.
+bool trolls_can_capture(const Board& b) {
+    for (const auto& m : generate_moves(b, Side::Troll))
+        if (m.n_captures > 0) return true;
+    return false;
+}
+
 Square parse_square(const std::string& s) {
     int r = 0, c = 0;
     parse_coord(s, r, c);
@@ -3799,8 +3829,12 @@ void check_node(const Board& b, Side stm, int ply, const std::vector<TreeLine>& 
         return;
     }
 
-    // Dwarf: consume every child at this ply and then insist they were all of
-    // them. Duplicates are caught by the count, omissions by the lookup.
+    // Dwarf: consume every child listed at this ply, then account for the rest.
+    // The file carries only the replies that need a subtree, so an unlisted one
+    // is a CLAIM that the trolls take the dwarf at once -- and it is checked
+    // here, by generating the trolls' moves in the resulting position and
+    // finding a capture. Omission is therefore not a hole in the proof: a reply
+    // that neither appears nor loses immediately fails the check.
     std::vector<char> seen(legal.size(), 0);
     size_t            given = 0;
     while (i < L.size() && L[i].ply == ply && L[i].side == 'D') {
@@ -3841,10 +3875,18 @@ void check_node(const Board& b, Side stm, int ply, const std::vector<TreeLine>& 
         check_node(apply_move(b, m, Side::Dwarf), Side::Troll, ply + 1, L, i, prev, pidx,
                    Mprev, leaves);
     }
-    if (given != legal.size())
-        throw std::runtime_error("dwarf node at ply " + std::to_string(ply) + " lists " +
-                                 std::to_string(given) + " of " + std::to_string(legal.size()) +
-                                 " legal moves");
+    (void)given;
+    for (std::size_t j = 0; j < legal.size(); ++j) {
+        if (seen[j]) continue;
+        if (legal[j].n_captures)
+            throw std::runtime_error("unlisted dwarf hurl at ply " + std::to_string(ply) +
+                                     " (a hurl is never re-derivable)");
+        if (!trolls_can_capture(apply_move(b, legal[j], Side::Dwarf)))
+            throw std::runtime_error("dwarf move " + coord_str(legal[j].from) + "-" +
+                                     coord_str(legal[j].to) + " at ply " + std::to_string(ply) +
+                                     " is neither listed nor lost at once");
+        ++leaves;
+    }
 }
 
 } // namespace
@@ -3920,20 +3962,28 @@ static int cmd_provecheck(const std::string& dir, const std::string& path) {
         }
     }
 
-    // Which squares the file says nothing about. Not an error -- a proof set is
-    // allowed to be partial -- but it is the number the coverage claim rests on.
-    int silent = 0;
+    // Squares with no tree in the file. Under the compact format that is a
+    // claim in itself -- the trolls take the dwarf in one ply -- so each is
+    // checked here rather than counted as a gap. Only a square that has neither
+    // a tree nor an immediate capture is genuinely unproved.
+    int immediate = 0, silent = 0;
     for (int s = 0; s < num_squares(); ++s) {
         const Square q = nth_square(s);
         if (std::find(trolls.begin(), trolls.end(), q) != trolls.end()) continue;
-        if (!proved.count(q)) ++silent;
+        if (proved.count(q)) continue;
+        Board b;
+        b.set(q, Cell::Dwarf);
+        for (Square t : trolls) b.set(t, Cell::Troll);
+        if (trolls_can_capture(b)) { ++immediate; ++leaves; }
+        else                       { ++silent; }
     }
-    std::cout << "  " << proved.size() << " square(s) verified lost for the dwarf, " << leaves
-              << " terminal leaves, " << bad << " bad tree(s)\n"
+    std::cout << "  " << proved.size() << " square(s) verified through a tree, " << immediate
+              << " by an immediate capture, " << leaves << " terminal leaves, " << bad
+              << " bad tree(s)\n"
               << "  " << silent << " square(s) with no proof in this file\n";
     if (bad) { std::cout << "PROVECHECK FAILED\n"; return 1; }
-    std::cout << (silent ? "trees verified (the configuration is NOT shown to cover the board)\n"
-                         : "trees verified: these trolls catch the dwarf on EVERY square\n");
+    std::cout << (silent ? "verified (the configuration is NOT shown to cover the board)\n"
+                         : "verified: these trolls catch the dwarf on EVERY square\n");
     return 0;
 }
 

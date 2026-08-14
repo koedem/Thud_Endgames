@@ -39,8 +39,8 @@ current one (peak 756,617 MB); the others are superseded runs, so do not quote
 numbers from them. `prove_7.txt` is the k = 7 coverage result and its depth
 map, and `prove_7.tree` the proof trees behind it.
 
-`prove_7.tree` doubles as a fourth gate, and a cheap one — it needs no table
-above k = 6 and no solve:
+`prove_7.tree` doubles as a fourth gate, and a cheap one — 3 kB, needing no
+table above k = 6 and no solve:
 
 ```
 ./build/Thud_Endgames provecheck tables prove_7.tree   # ~1 s, exit 0/1
@@ -1041,6 +1041,37 @@ The standing constant-factor item applies to both searches: two
 `troll_can_capture_1d` and `quiet_moves_1d` into a stack buffer, plus the
 make/unmake a depth-first walk allows, would give ~3–4x.
 
+### Only the non-trivial part is written down
+
+The file carries the skeleton where the trolls must play a **quiet** move, and
+nothing else. Two omissions do the work, and neither is a matter of trust:
+
+- a dwarf reply the trolls answer by capturing at once is not listed;
+- a root square the trolls take in one ply gets no tree at all — 142 of the 157
+  at candidate 1.
+
+`provecheck` enumerates the legal moves itself, and anything it does not find
+listed it must **show** to lose immediately: a reply that neither appears nor
+falls to a capture fails the check, and so does a square with no tree and no
+immediate capture. Omission is a claim the checker discharges, not a gap.
+Hurls stay listed, since they are refuted by a table probe rather than by a
+capture and so are not re-derivable under that rule — which also makes them the
+visible marks of where the tablebase is load-bearing.
+
+It is worth 29x: **89,057 bytes to 3,042**, 5,619 move lines to 233. The
+verification does not shrink with it — both forms check the same **2,764**
+terminal facts, because every omission is re-derived. A k = 3 DTC-3 win that
+took 143 lines to state now reads in full as
+
+```
+config Ti14 Tc12 Tf12
+root f15 depth 3
+0 T i14 h13
+```
+
+(The tree sizes quoted in *Depth-minimal is not proof-minimal* below are in the
+older full form, and are a comparison between trees rather than a file size.)
+
 ### The depth map, built downward
 
 `THUD_PROVE_DTC=1` produces the k = 7 equivalent of a class's DTC map **without
@@ -1130,13 +1161,14 @@ the result that is usually a bug. Four independent things hold it up.
   the search involved — the same split as solver-versus-`verify`, since a PNS
   bookkeeping bug cannot be caught by the PNS. Everything goes through
   `generate_moves`/`apply_move` and a fresh probe. At a troll node one move is
-  required (the trolls owe only a strategy); at a dwarf node **the moves listed
-  must be exactly the legal ones**, which is the load-bearing check, because a
-  wrong proof is precisely one that forgot a dwarf reply. Negative-tested: an
-  omitted reply and a non-capturing move tagged `capture` are both rejected.
-- **The proofs are small and readable.** All 157 trees of candidate 1 are 95 kB.
-  The shallow ones say what they mean at a glance — one preparatory troll move
-  and then a capture answering each of the dwarf's nine replies.
+  required (the trolls owe only a strategy); at a dwarf node **every legal reply
+  must be either listed or shown to lose at once**, which is the load-bearing
+  check, because a wrong proof is precisely one that forgot a dwarf reply.
+  Negative-tested: a dropped reply, a dropped root, a near-miss troll move and a
+  non-capturing move tagged `capture` are all rejected.
+- **The proofs are small and readable.** The whole k = 7 result is **3.0 kB**:
+  233 move lines over 15 trees. The DTC-3 wins are a single move each, and the
+  DTC-7 win at o9 is seven lines one can follow by eye.
 
 ## Status and non-goals
 

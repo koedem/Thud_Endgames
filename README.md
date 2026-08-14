@@ -92,8 +92,10 @@ What the tables say:
   ```
 
   It emits a proof tree that `provecheck` re-verifies through the plain move
-  generator, listing every legal dwarf reply at every dwarf node, so the claim
-  can be checked without trusting the search. Both are in `prove_7.txt` and
+  generator, so the claim can be checked without trusting the search. The file
+  keeps only the non-trivial skeleton — squares the trolls take in one ply, and
+  dwarf replies that lose at once, are omitted and re-derived by the checker —
+  which puts the entire result in **3 kB**. Both are in `prove_7.txt` and
   `prove_7.tree`. The estimate from `combine` had said four squares would
   survive; three of those four turned out to be the three *deepest* squares on
   the board, which is exactly the cooperation the estimate is blind to.

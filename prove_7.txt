@@ -4,10 +4,11 @@ Configuration: t Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3  (combine's candidate 1).
 Proof trees in prove_7.tree; recheck with
   ./build/Thud_Endgames provecheck tables prove_7.tree
 
-The tree file proves each square at a depth PNS could build a tree for,
-which for the three deepest squares is looser than the exact depth below;
-a proof at a looser depth is still a proof, and provecheck checks validity
-rather than minimality.
+The tree file carries only the non-trivial part: a square the trolls take
+in one ply has no entry, and neither does a dwarf reply that loses at once.
+The checker re-derives every omission through generate_moves and rejects
+any that does not hold, so the 3 kB file verifies the same 2764 terminal
+facts the 89 kB full form did.
 
 -- coverage run (THUD_PROVE_MINN=15 THUD_PROVE_MAXN=15, 12 threads) --
   N 15..15, 10000000 nodes per search, 12 thread(s), hurls answered by k=6
@@ -34,7 +35,7 @@ capture found, `?` = out of nodes):
  1                       15~ 15~ 15~ 15~ 15~                    
 
 157 square(s) proved lost for the dwarf, 0 at an exact depth (deepest 15), 0 with no capture within N=15
-  4865879 nodes, 0 table probes, 3335 ms
+  4865879 nodes, 0 table probes, 3138 ms
 N histogram:  15:157
 
 -- exact depth map (THUD_PROVE_DTC=1 MAXN=15 TT=2000, 2 threads) --
@@ -63,6 +64,13 @@ capture found, `?` = out of nodes):
   3 square(s) needed the depth-first refuter (2000 MB of table per thread)
 
 157 square(s) proved lost for the dwarf, 157 at an exact depth (deepest 13), 0 with no capture within N=15
-  701642771 nodes, 2062082 table probes, 523492 ms
+  701642771 nodes, 2062082 table probes, 510711 ms
 N histogram:  1:142  3:2  5:1  7:5  9:4  11:2  13:1
-proof trees written to /tmp/claude-1000/-home-claude-CLionProjects-Thud-Endgames/fdc49fde-f150-4499-9b9d-a005ff1055e3/scratchpad/p7d.tree
+proof trees written to /tmp/claude-1000/-home-claude-CLionProjects-Thud-Endgames/fdc49fde-f150-4499-9b9d-a005ff1055e3/scratchpad/p7compact.tree
+
+-- proof check --
+provecheck prove_7.tree: 7 trolls, Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3
+  15 proof tree(s), rechecked through generate_moves
+  15 square(s) verified through a tree, 142 by an immediate capture, 2764 terminal leaves, 0 bad tree(s)
+  0 square(s) with no proof in this file
+verified: these trolls catch the dwarf on EVERY square
