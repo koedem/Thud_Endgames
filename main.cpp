@@ -2862,6 +2862,18 @@ public:
     // of thing and must not share a number.
     void set_dfs_cap(std::uint64_t n) { dfs_cap_ = n; }
 
+    // Emit a proof tree from the depth-first side, at a depth PNS may not be
+    // able to build one for. The refuter already establishes the value; this is
+    // a second walk over a WARM table, so each node costs a probe rather than a
+    // search. Returns false if the position is not a win within `d`.
+    //
+    // At a troll node it takes the winning move whose child has the smallest
+    // min_win, i.e. the one that finishes soonest. PNS picks its move by proof
+    // numbers, which is a size heuristic; this is a depth heuristic, and depth
+    // is what multiplies -- one dwarf node fewer on a line divides the leaves
+    // below it by that node's branching.
+    bool extract(std::ostream& os, const Pos& p, bool troll_to_move, int d, int ply);
+
     void   tt_resize(std::size_t entries);
     double tt_hit_rate() const {
         return tt_probes_ ? double(tt_hits_) / double(tt_probes_) : 0.0;
@@ -2994,6 +3006,66 @@ bool Search::wins_within(const Pos& p, bool troll_to_move, int d) {
     if (win) { if (d < e.min_win)    e.min_win    = std::uint8_t(d); }
     else     { if (d > e.max_no_win) e.max_no_win = std::uint8_t(d); }
     return win;
+}
+
+// min_win for a position if the table holds it, else 0xFF.
+static inline int tt_min_win_of(const std::vector<TTEntry>& tt, std::uint64_t mask,
+                                std::uint64_t key) {
+    const TTEntry& e = tt[(key * 0x9E3779B97F4A7C15ULL) >> 32 & mask];
+    return e.key == key ? e.min_win : 0xFF;
+}
+
+bool Search::extract(std::ostream& os, const Pos& p, bool troll_to_move, int d, int ply) {
+    if (d <= 0) return false;
+    const Board b = board_of(p);
+    if (troll_to_move) {
+        const auto mv = generate_moves(b, Side::Troll);
+        for (const auto& m : mv)
+            if (m.n_captures > 0) {
+                os << ply << " T " << coord_str(m.from) << ' ' << coord_str(m.to)
+                   << " capture\n";
+                return true;
+            }
+        int best_from = -1, best_to = -1, best_key_depth = 0x100;
+        Pos best{};
+        for (const auto& m : mv) {
+            Pos       c    = p;
+            const int from = square_index(m.from), to = square_index(m.to);
+            for (int i = 0; i < c.nt; ++i)
+                if (c.tr[i] == from) { c.tr[i] = std::uint8_t(to); break; }
+            if (!wins_within(c, false, d - 1)) continue;
+            int tro[MAX_K];
+            for (int i = 0; i < c.nt; ++i) tro[i] = c.tr[i];
+            const std::uint64_t key = key_.rank_pieces(c.dwarf, tro, c.nt, Side::Dwarf);
+            const int           mw  = tt_min_win_of(tt_, tt_mask_, key);
+            if (mw < best_key_depth) {
+                best_key_depth = mw;
+                best_from = from, best_to = to, best = c;
+            }
+        }
+        if (best_from < 0) return false;
+        os << ply << " T " << coord_str(nth_square(best_from)) << ' '
+           << coord_str(nth_square(best_to)) << '\n';
+        return extract(os, best, false, d - 1, ply + 1);
+    }
+    // Dwarf: every legal reply, all of which must lose.
+    for (const auto& m : generate_moves(b, Side::Dwarf)) {
+        Pos       c  = p;
+        const int to = square_index(m.to);
+        os << ply << " D " << coord_str(m.from) << ' ' << coord_str(m.to);
+        if (m.n_captures > 0) {
+            int t_idx = -1;
+            for (int i = 0; i < c.nt; ++i)
+                if (c.tr[i] == to) { t_idx = i; break; }
+            if (hurl_escapes(c, t_idx)) return false;
+            os << " hurl\n";
+            continue;
+        }
+        os << '\n';
+        c.dwarf = std::uint8_t(to);
+        if (!extract(os, c, true, d - 1, ply + 1)) return false;
+    }
+    return true;
 }
 
 Res Search::refute(const Pos& root, int max_depth) {
@@ -3304,6 +3376,7 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
     std::size_t tt_mb = 256;
     if (const char* e = std::getenv("THUD_PROVE_TT"))
         tt_mb = std::max<std::size_t>(1, std::strtoull(e, nullptr, 10));
+    const bool    force_dfs_tree = std::getenv("THUD_PROVE_DFSTREE") != nullptr;
     std::uint64_t dfs_cap = 4'000'000'000ULL;
     if (const char* e = std::getenv("THUD_PROVE_DFSNODES"))
         dfs_cap = std::max<std::uint64_t>(1024, std::strtoull(e, nullptr, 10));
@@ -3341,7 +3414,9 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
         int           sq = -1;
         int           depth = -1;     // proved within this many plies
         bool          exact = false;  // ... and NOT within one fewer
-        bool          dfs = false;    // the depth-first refuter finished it
+        bool          dfs = false;      // the depth-first refuter finished it
+        bool          dfs_tree = false; // ... and produced the smaller tree
+        int           pns_lines = -1, dfs_lines = -1;
         pns::Res      res = pns::Res::DISPROVEN;
         std::uint64_t nodes = 0, probes = 0, distinct = 0;
         std::string   tree;
@@ -3453,13 +3528,58 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
                             break;
                         }
                         if (r.depth == 1) r.exact = true;
-                        if (tree_path && s.run(p, tree_depth) == pns::Res::PROVEN) {
-                            std::ostringstream os;
-                            os << "root " << coord_str(nth_square(r.sq)) << " depth "
-                               << tree_depth << '\n';
-                            s.dump(os, 0, 0);
-                            os << "end\n";
-                            r.tree = os.str();
+                        if (tree_path) {
+                            // Two ways to a tree, and PNS wins on size whenever
+                            // it can produce one at all -- so the refuter's is
+                            // built only as a fallback, never as a candidate.
+                            //
+                            // The temptation is the other way round, since the
+                            // refuter can emit at the EXACT depth where PNS may
+                            // only manage a looser one. Measured on o10, whose
+                            // exact depth is 11 and whose committed tree is at
+                            // 15: PNS at 15 is 995 lines, PNS at 11 is 1529, and
+                            // the refuter at 11 is 3559. Depth-minimal is not
+                            // proof-minimal, and the two are 54% apart here.
+                            //
+                            // Neither result is an accident. Size against
+                            // allowed depth is U-shaped -- 11:1529, 13:not
+                            // proved in 60 M, 15:995, 17:1155, 19:1293, 21:1371
+                            // -- because a tight budget forces the trolls into
+                            // the FASTEST win rather than the most forcing one,
+                            // leaving the dwarf more surviving replies at each
+                            // node, while a loose one lets the line wander and
+                            // adds dwarf nodes. And the refuter is a decision
+                            // procedure, not a proof optimiser: it takes the
+                            // first move that works, where a proof number is
+                            // literally an estimate of how many leaves remain.
+                            std::ostringstream pns_os;
+                            bool               have_pns = false;
+                            if (s.run(p, tree_depth) == pns::Res::PROVEN) {
+                                s.dump(pns_os, 0, 0);
+                                have_pns = true;
+                            }
+                            std::ostringstream dfs_os;
+                            bool               have_dfs = false;
+                            if (!have_pns || force_dfs_tree) {
+                                if (s.refute(p, r.depth) == pns::Res::PROVEN)
+                                    have_dfs = s.extract(dfs_os, p, true, r.depth, 0);
+                            }
+                            const auto lines = [](const std::string& t) {
+                                return std::count(t.begin(), t.end(), '\n');
+                            };
+                            const std::string pt = pns_os.str(), dt = dfs_os.str();
+                            const bool use_dfs =
+                                have_dfs && (!have_pns || lines(dt) < lines(pt));
+                            r.pns_lines = have_pns ? int(lines(pt)) : -1;
+                            r.dfs_lines = have_dfs ? int(lines(dt)) : -1;
+                            if (use_dfs || have_pns) {
+                                std::ostringstream os;
+                                os << "root " << coord_str(nth_square(r.sq)) << " depth "
+                                   << (use_dfs ? r.depth : tree_depth) << '\n'
+                                   << (use_dfs ? dt : pt) << "end\n";
+                                r.tree = os.str();
+                                if (use_dfs) r.dfs_tree = true;
+                            }
                         }
                     }
                     out[i] = std::move(r);
@@ -3571,8 +3691,15 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
         std::cout << "  " << distinct << " distinct (position, side, depth) of " << nodes
                   << " nodes -- " << std::fixed << std::setprecision(2)
                   << double(nodes) / double(distinct) << "x repetition\n";
-    int dfsn = 0;
-    for (const auto& r : out) dfsn += r.dfs ? 1 : 0;
+    int dfsn = 0, dfst = 0;
+    for (const auto& r : out) dfsn += r.dfs ? 1 : 0, dfst += r.dfs_tree ? 1 : 0;
+    if (dfst) std::cout << "  " << dfst << " tree(s) taken from the refuter\n";
+    for (const auto& r : out)
+        if (r.pns_lines >= 0 && r.dfs_lines >= 0)
+            std::cout << "  " << coord_str(nth_square(r.sq)) << ": PNS tree " << r.pns_lines
+                      << " lines at depth " << (r.depth > 0 ? r.depth : 0)
+                      << "+, refuter tree " << r.dfs_lines << " lines at depth " << r.depth
+                      << '\n';
     if (dfsn)
         std::cout << "  " << dfsn
                   << " square(s) needed the depth-first refuter (" << tt_mb

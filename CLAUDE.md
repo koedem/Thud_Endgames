@@ -971,6 +971,39 @@ cannot build a tree for, so the dumped proof for such a square is taken at the
 looser depth PNS *can* prove. That is still a proof, and `provecheck` checks
 validity rather than minimality.
 
+#### Depth-minimal is not proof-minimal
+
+The refuter can also emit a proof tree, walking a warm table so each node costs
+a probe rather than a search. It exists as a **fallback** -- it guarantees a
+tree for a square PNS cannot build one for, which is what keeps every square in
+the artifact independently checkable -- and deliberately not as a size
+candidate, because the obvious hope for it does not survive measurement.
+
+The hope was that emitting at the exact depth would give a smaller proof than
+PNS's looser one. On `o10`, whose exact depth is 11 and whose committed tree
+is at 15:
+
+| tree | depth | move lines |
+|---|--:|--:|
+| PNS | 15 | **995** |
+| PNS | 11 | 1529 |
+| refuter | 11 | 3559 |
+
+Both gaps have reasons. Size against allowed depth is **U-shaped** --
+11:1529, 13:not proved in 60 M, 15:**995**, 17:1155, 19:1293, 21:1371 -- because
+a tight budget forces the trolls into the *fastest* win rather than the most
+*forcing* one, leaving the dwarf more surviving replies at every node, while a
+loose budget lets the chosen line wander and adds dwarf nodes, each of which
+multiplies. The optimum sits a little above the true depth. And the refuter is
+a decision procedure, not a proof optimiser: it takes the first move that
+works, whereas a proof number is literally an estimate of how many leaves are
+left to prove, so PNS is optimising very nearly the right quantity.
+
+So `prove` keeps PNS's tree whenever there is one, and the depth printed in the
+map is the exact depth while the depth in the tree file is the one the proof
+was built at. `provecheck` checks validity, not minimality, so the two need not
+agree.
+
 #### The table is keyed on the position, not on (position, depth)
 
 "The trolls capture within d" is **monotone in d** — a strategy winning within
