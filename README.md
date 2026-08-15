@@ -99,6 +99,11 @@ What the tables say:
   `prove_7.tree`. The estimate from `combine` had said four squares would
   survive; three of those four turned out to be the three *deepest* squares on
   the board, which is exactly the cooperation the estimate is blind to.
+
+  One configuration settles all of them. From any placement the trolls can walk
+  to a covering one and finish there, so **every** seven-troll placement covers
+  — which is a statement about placements with the trolls to move, not about the
+  k = 7 class, most of which is still drawn.
 - **The hunt gets more decisive with material, slowly.** Over k = 4, 5, 6 the
   dwarf is caught in 21% → 24.6% → 28.0% of positions and draws 71% → 65.2% →
   60.0%. Even with six trolls most placements are still drawn, and 99.89% of
@@ -161,6 +166,12 @@ plain move generator rather than the solver's fast paths and checks the value,
 the distance, an actual playout to the capture, and all 8 symmetry images.
 Every class in the family has passed a full sweep — k = 6's took a little over
 a day on 128 threads.
+
+The k = 7 result is not a table and rests on `provecheck` instead: it replays
+the emitted proof through that same plain generator, and every dwarf reply the
+file leaves out it must itself *show* to lose at once. So the claim is checkable
+without trusting the search that found it, and a proof with a reply missing is
+rejected rather than believed.
 
 The family stops at k = 6: k = 7 would need a ~17 TiB working set, which is a
 memory wall rather than a patience one. The one k = 7 question worth asking did

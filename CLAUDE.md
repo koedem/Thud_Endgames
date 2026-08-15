@@ -522,20 +522,25 @@ parities; the two have been mixed up once already.
 | 4 | 160 | **64** | 96 | 96 | 21 | 40.93% |
 | 5 | 159 | **45** | 114 | 120 | 148 | 48.44% |
 | 6 | 158 | **21** | 137 | 144 | 8 (**one class**) | 55.09% |
-| 7 | 157 | **0** | 157 | 168 | ≥ 3 known | — |
+| 7 | 157 | **0** | 157 | 168 | all of them | 100% |
 
 **Six trolls do not cover the board.** The minimum is 21 safe squares, not 0,
 and it is reached by a single symmetry class — 8 of 24.6 billion
 configurations, `t Tg13 Tl10 Tg8 Tc7 Tl5 Tg4`. Nothing about shuffle positions
 has to be argued from this; it is the direct statement.
 
-**Seven do.** The k = 7 row is the one line of this table that is not a
-`cover` scan — there is no k = 7 table to scan — but the quantity is the same
-one, and 0 is the floor, so a single configuration achieving it settles the
-minimum. Three do; see *Settling k = 7 by search* below. What that row cannot
-report is the last two columns: how many configurations cover, and the average
-over all placements, both of which need the sweep `cover` does and k = 7
-cannot have.
+**Seven do.** The k = 7 row is the one line of this table that is not a `cover`
+scan — there is no k = 7 table to scan — but the quantity is the same one, and 0
+is the floor, so a single configuration achieving it settles the minimum. Three
+are known to; see *Settling k = 7 by search* below.
+
+Its last two columns are exact rather than unmeasured, and for a reason that
+costs nothing: from any placement the trolls can walk to a configuration known
+to cover and finish there, so **every** seven-troll configuration covers. The
+row is 100% by argument, not by sweep — which is just as well, since the sweep
+would be C(164,7) = 5.6 × 10¹¹ configurations against a table that does not
+exist. Note what this does *not* say: it is about placements with the trolls to
+move, not about the k = 7 class, most of which is still drawn.
 
 **Through k = 4 the tightest net is exactly k disjoint one-move kill zones, and
 nothing cleverer.** A single troll hunts precisely the squares within Chebyshev
@@ -645,6 +650,12 @@ are S plus disjoint complements drawn from the other 164−s squares. At
 shared = 5 a group is the 159 configurations extending one 5-set and the pairs
 within it are exactly the "differs in one troll" neighbours — 929,632,032
 groups of 159, never a quadratic sweep of the 24.6 billion configurations.
+
+Read this section as how the **candidates** were found rather than as how the
+question was answered: `prove` answered it, in *Settling k = 7 by search*, and
+the three configurations it was pointed at are the ones `combine` produced here.
+The estimate landed within 4 of the truth, which the calibration below had
+predicted to within one.
 
 ### Concrete configurations, never folded ones
 
@@ -911,10 +922,82 @@ win; a square it fails on is not shown safe, because survival is infinite play
 and has no terminal to bottom out on. That is fine for the question it was
 pointed at, which asserts the trolls win everywhere.
 
+### The result
+
+`prove tables Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3` — combine's candidate 1 — proves
+**all 157 squares** in 3.74 M nodes and 2.2 s on 12 threads at N = 15. The depth
+map costs 367 M nodes and 3 min 35 s, and pins **all 157 exactly**:
+
+```
+plies to the forced capture
+       a   b   c   d   e   f   g   h   i   j   k   l   m   n   o
+15                         1   1   1   1   1
+14                    11   1   1   1   1   1  13
+13                 9   9   1   1   T   1   1   1   1
+12             9   7   9   1   1   1   1   1   1   1   1
+11         1   1   1   1   1   1   1   1   1   1   T   1   1
+10     1   1   1   1   1   1   1   1   1   1   1   1   1   1  11
+ 9     1   1   T   1   1   1   1   1   1   1   1   1   1   1   7
+ 8     1   1   1   1   1   1   T   #   1   1   1   1   1   1   7
+ 7     1   1   1   1   1   1   1   1   1   1   1   1   1   1   7
+ 6     3   1   1   1   1   1   1   1   1   1   1   T   1   1   7
+ 5         1   1   1   1   1   1   1   1   1   1   1   1   1
+ 4             1   T   1   1   1   1   1   1   1   1   1
+ 3                 1   1   1   1   1   T   1   1   3
+ 2                     1   1   1   1   1   1   1
+ 1                         5   1   1   1   1
+```
+
+Depth histogram `1:142  3:2  5:1  7:5  9:4  11:2  13:1`, so the deepest forced
+capture in the configuration is **13 plies**.
+
+Like the tables, the proof file is **a function of the question alone**: roots
+are independent and each is searched by one thread, so `prove` writes a
+byte-identical tree whatever the thread count (checked at 1, 4 and 12). All three of
+`combine`'s candidates cover, each verified in full: candidate 2
+(`Th13 Tl11 Tb9 Tg8 Tl6 Td4 Ti3`) at N ≤ 17 in 14.4 M nodes, candidate 3
+(`Tk13 Td12 Th9 Tm8 Tc7 Tf4 Tk3`) at N ≤ 17 in 30.8 M.
+
+Two things in that map are worth reading twice. **The four squares `combine`
+called safe are e14, k14, o10 and f1 — at depths 11, 13, 11 and 5.** Three of
+the four are the three deepest squares on the board, which is the estimate's
+blind spot showing up exactly where the calibration said it would: the
+intersection reproduces packing and misses cooperation, and cooperation is what
+long forced lines are made of. And **the run makes zero table probes**, as does
+every other configuration tried: no hurl is ever reached, so this result does
+not rest on the tablebases at all — only on the move generator.
+
+### Why the answer is believable
+
+An affirmative answer to a standing conjecture, from a fresh search, is exactly
+the result that is usually a bug. Four independent things hold it up.
+
+- **The falsification test.** The same search at the same N = 15, pointed at the
+  k = 6 `cover` optimum whose 21 safe squares are known exactly. It proved 129
+  squares — **every one of them genuinely hunted according to the table, and not
+  one of the 21 safe squares among them.** A search that over-proves would have
+  produced a safe square here, and this is the test that would have caught it.
+- **Depth equality at k ≤ 4.** Sweeping from N = 1, the smallest proving N equals
+  the table's DTC on every square of the classes that have one. `prove` runs the
+  cross-check automatically whenever `<dir>` holds a solved table for the class
+  being searched, and exits nonzero on disagreement.
+- **`provecheck <dir> <tree>`,** which re-verifies a proof tree with no part of
+  the search involved — the same split as solver-versus-`verify`, since a PNS
+  bookkeeping bug cannot be caught by the PNS. Everything goes through
+  `generate_moves`/`apply_move` and a fresh probe. At a troll node one move is
+  required (the trolls owe only a strategy); at a dwarf node **every legal reply
+  must be either listed or shown to lose at once**, which is the load-bearing
+  check, because a wrong proof is precisely one that forgot a dwarf reply.
+  Negative-tested: a dropped reply, a dropped root, a near-miss troll move and a
+  non-capturing move tagged `capture` are all rejected.
+- **The proofs are small and readable.** The whole k = 7 result is **3.0 kB**:
+  233 move lines over 15 trees. The DTC-3 wins are a single move each, and the
+  DTC-7 win at o9 is seven lines one can follow by eye.
+
 ### Two loop bounds are worth more than the engine
 
 Both of these are about *which* N to search, not how, and together they are the
-difference between "DTC 21 is unreachable" and a 3.4-second run.
+difference between "DTC 21 is unreachable" and a 2.2-second run.
 
 - **Odd N only.** From a troll-to-move root a troll capture always lands on an
   odd ply, and only a hurl can end on an even one — so even levels cannot
@@ -983,39 +1066,6 @@ spends). One consequence to keep in mind: the refuter can settle a depth PNS
 cannot build a tree for, so the dumped proof for such a square is taken at the
 looser depth PNS *can* prove. That is still a proof, and `provecheck` checks
 validity rather than minimality.
-
-#### Depth-minimal is not proof-minimal
-
-The refuter can also emit a proof tree, walking a warm table so each node costs
-a probe rather than a search. It exists as a **fallback** -- it guarantees a
-tree for a square PNS cannot build one for, which is what keeps every square in
-the artifact independently checkable -- and deliberately not as a size
-candidate, because the obvious hope for it does not survive measurement.
-
-The hope was that emitting at the exact depth would give a smaller proof than
-PNS's looser one. On `o10`, whose exact depth is 11 and whose committed tree
-is at 15:
-
-| tree | depth | move lines |
-|---|--:|--:|
-| PNS | 15 | **995** |
-| PNS | 11 | 1529 |
-| refuter | 11 | 3559 |
-
-Both gaps have reasons. Size against allowed depth is **U-shaped** --
-11:1529, 13:not proved in 60 M, 15:**995**, 17:1155, 19:1293, 21:1371 -- because
-a tight budget forces the trolls into the *fastest* win rather than the most
-*forcing* one, leaving the dwarf more surviving replies at every node, while a
-loose budget lets the chosen line wander and adds dwarf nodes, each of which
-multiplies. The optimum sits a little above the true depth. And the refuter is
-a decision procedure, not a proof optimiser: it takes the first move that
-works, whereas a proof number is literally an estimate of how many leaves are
-left to prove, so PNS is optimising very nearly the right quantity.
-
-So `prove` keeps PNS's tree whenever there is one, and the depth printed in the
-map is the exact depth while the depth in the tree file is the one the proof
-was built at. `provecheck` checks validity, not minimality, so the two need not
-agree.
 
 #### The table is keyed on the position, not on (position, depth)
 
@@ -1098,6 +1148,36 @@ What is left of the constant-factor item: `quiet_moves_1d` into a stack buffer
 in place of the remaining `generate_moves` calls, and the make/unmake that a
 depth-first walk allows instead of rebuilding a 225-byte `Board` per node.
 
+### The depth map, built downward
+
+`THUD_PROVE_DTC=1` produces the k = 7 equivalent of a class's DTC map **without
+the class**. Sweeping N upward would pay for a failed level under every proof,
+so the descent runs the other way: prove the square once at the deepest N
+allowed, then walk the bound down. Each step down is nearly free, because a
+proof within N is equally a proof within *its own tree's* depth — so the bound
+tightens without searching anything, and a square the trolls take at once
+collapses to 1 on the first shot however deep the search was allowed to go.
+
+Only the single failure that finally stops the descent is expensive, and that
+failure is exactly what turns an upper bound into an exact depth. Squares whose
+confirming disproof busts the node cap keep their bound and are printed with a
+trailing `~`. The k = 4 record shows both halves of this cleanly: from N = 25
+the descent reached **21 — the table's exact DTC — for free**, and then spent
+its whole 60 M budget failing to refute 19, so it is reported as `21~`.
+
+The descent steps by **two**, and never searches the even level in between.
+That omission was worth more than everything else in the descent put together:
+at the four depth-9 squares of candidate 1 the odd refutation costs 17.3 M
+nodes and completes, while the even level above it had not finished in 100 M
+and was the sole reason those squares were reported as bounds. It is also very
+nearly free of risk. A capture on an even ply is a dwarf hurl, and for the
+trolls to *force* one, every legal dwarf move at that node has to be a hurl —
+the dwarf boxed in on all eight sides with no empty neighbour to slide to.
+Then the trolls have no capture either, since there is no empty square next to
+the dwarf to land on. No such position turns up in any configuration examined,
+and if one ever did the depth printed would be one too **high**, never too low,
+so nothing about coverage depends on it.
+
 ### Only the non-trivial part is written down
 
 The file carries the skeleton where the trolls must play a **quiet** move, and
@@ -1113,8 +1193,8 @@ falls to a capture fails the check, and so does a square with no tree and no
 immediate capture. Omission is a claim the checker discharges, not a gap.
 Hurls stay listed, since they are refuted by a table probe rather than by a
 capture and so are not re-derivable under that rule. In practice the case never
-comes up — see below — so this is a contract for arbitrary input rather than a
-line the artifact ever contains.
+comes up, for the reason the next paragraph gives, so this is a contract for
+arbitrary input rather than a line the artifact ever contains.
 
 **No search here has ever reached a hurl.** Every run over every configuration
 tried reports zero table probes, and there is an argument for why. A dwarf on
@@ -1153,107 +1233,38 @@ root f15 depth 3
 (The tree sizes quoted in *Depth-minimal is not proof-minimal* below are in the
 older full form, and are a comparison between trees rather than a file size.)
 
-### The depth map, built downward
+#### Depth-minimal is not proof-minimal
 
-`THUD_PROVE_DTC=1` produces the k = 7 equivalent of a class's DTC map **without
-the class**. Sweeping N upward would pay for a failed level under every proof,
-so the descent runs the other way: prove the square once at the deepest N
-allowed, then walk the bound down. Each step down is nearly free, because a
-proof within N is equally a proof within *its own tree's* depth — so the bound
-tightens without searching anything, and a square the trolls take at once
-collapses to 1 on the first shot however deep the search was allowed to go.
+The refuter can also emit a proof tree, walking a warm table so each node costs
+a probe rather than a search. It exists as a **fallback** -- it guarantees a
+tree for a square PNS cannot build one for, which is what keeps every square in
+the artifact independently checkable -- and deliberately not as a size
+candidate, because the obvious hope for it does not survive measurement.
 
-Only the single failure that finally stops the descent is expensive, and that
-failure is exactly what turns an upper bound into an exact depth. Squares whose
-confirming disproof busts the node cap keep their bound and are printed with a
-trailing `~`. The k = 4 record shows both halves of this cleanly: from N = 25
-the descent reached **21 — the table's exact DTC — for free**, and then spent
-its whole 60 M budget failing to refute 19, so it is reported as `21~`.
+The hope was that emitting at the exact depth would give a smaller proof than
+PNS's looser one. On `o10`, whose exact depth is 11 and whose committed tree
+is at 15:
 
-The descent steps by **two**, and never searches the even level in between.
-That omission was worth more than everything else in the descent put together:
-at the four depth-9 squares of candidate 1 the odd refutation costs 17.3 M
-nodes and completes, while the even level above it had not finished in 100 M
-and was the sole reason those squares were reported as bounds. It is also very
-nearly free of risk. A capture on an even ply is a dwarf hurl, and for the
-trolls to *force* one, every legal dwarf move at that node has to be a hurl —
-the dwarf boxed in on all eight sides with no empty neighbour to slide to.
-Then the trolls have no capture either, since there is no empty square next to
-the dwarf to land on. No such position turns up in any configuration examined,
-and if one ever did the depth printed would be one too **high**, never too low,
-so nothing about coverage depends on it.
+| tree | depth | move lines |
+|---|--:|--:|
+| PNS | 15 | **995** |
+| PNS | 11 | 1529 |
+| refuter | 11 | 3559 |
 
-### The result
+Both gaps have reasons. Size against allowed depth is **U-shaped** --
+11:1529, 13:not proved in 60 M, 15:**995**, 17:1155, 19:1293, 21:1371 -- because
+a tight budget forces the trolls into the *fastest* win rather than the most
+*forcing* one, leaving the dwarf more surviving replies at every node, while a
+loose budget lets the chosen line wander and adds dwarf nodes, each of which
+multiplies. The optimum sits a little above the true depth. And the refuter is
+a decision procedure, not a proof optimiser: it takes the first move that
+works, whereas a proof number is literally an estimate of how many leaves are
+left to prove, so PNS is optimising very nearly the right quantity.
 
-`prove tables Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3` — combine's candidate 1 — proves
-**all 157 squares** in 3.74 M nodes and 2.2 s on 12 threads at N = 15. The depth
-map costs 367 M nodes and 3 min 35 s, and pins **all 157 exactly**:
-
-```
-plies to the forced capture
-       a   b   c   d   e   f   g   h   i   j   k   l   m   n   o
-15                         1   1   1   1   1
-14                    11   1   1   1   1   1  13
-13                 9   9   1   1   T   1   1   1   1
-12             9   7   9   1   1   1   1   1   1   1   1
-11         1   1   1   1   1   1   1   1   1   1   T   1   1
-10     1   1   1   1   1   1   1   1   1   1   1   1   1   1  11
- 9     1   1   T   1   1   1   1   1   1   1   1   1   1   1   7
- 8     1   1   1   1   1   1   T   #   1   1   1   1   1   1   7
- 7     1   1   1   1   1   1   1   1   1   1   1   1   1   1   7
- 6     3   1   1   1   1   1   1   1   1   1   1   T   1   1   7
- 5         1   1   1   1   1   1   1   1   1   1   1   1   1
- 4             1   T   1   1   1   1   1   1   1   1   1
- 3                 1   1   1   1   1   T   1   1   3
- 2                     1   1   1   1   1   1   1
- 1                         5   1   1   1   1
-```
-
-Depth histogram `1:142  3:2  5:1  7:5  9:4  11:2  13:1`, so the deepest forced
-capture in the configuration is **13 plies**.
-
-Like the tables, the proof file is **a function of the question alone**: roots
-are independent and each is searched by one thread, so `prove` writes a
-byte-identical tree whatever the thread count (checked at 1, 4 and 12). All three of
-`combine`'s candidates cover, each verified in full: candidate 2
-(`Th13 Tl11 Tb9 Tg8 Tl6 Td4 Ti3`) at N ≤ 17 in 14.4 M nodes, candidate 3
-(`Tk13 Td12 Th9 Tm8 Tc7 Tf4 Tk3`) at N ≤ 17 in 30.8 M.
-
-Two things in that map are worth reading twice. **The four squares `combine`
-called safe are e14, k14, o10 and f1 — at depths 11, 13, 11 and 5.** Three of
-the four are the three deepest squares on the board, which is the estimate's
-blind spot showing up exactly where the calibration said it would: the
-intersection reproduces packing and misses cooperation, and cooperation is what
-long forced lines are made of. And **the run makes zero table probes**, as does
-every other configuration tried: no hurl is ever reached, so this result does
-not rest on the tablebases at all — only on the move generator.
-
-### Why the answer is believable
-
-An affirmative answer to a standing conjecture, from a fresh search, is exactly
-the result that is usually a bug. Four independent things hold it up.
-
-- **The falsification test.** The same search at the same N = 15, pointed at the
-  k = 6 `cover` optimum whose 21 safe squares are known exactly. It proved 129
-  squares — **every one of them genuinely hunted according to the table, and not
-  one of the 21 safe squares among them.** A search that over-proves would have
-  produced a safe square here, and this is the test that would have caught it.
-- **Depth equality at k ≤ 4.** Sweeping from N = 1, the smallest proving N equals
-  the table's DTC on every square of the classes that have one. `prove` runs the
-  cross-check automatically whenever `<dir>` holds a solved table for the class
-  being searched, and exits nonzero on disagreement.
-- **`provecheck <dir> <tree>`,** which re-verifies a proof tree with no part of
-  the search involved — the same split as solver-versus-`verify`, since a PNS
-  bookkeeping bug cannot be caught by the PNS. Everything goes through
-  `generate_moves`/`apply_move` and a fresh probe. At a troll node one move is
-  required (the trolls owe only a strategy); at a dwarf node **every legal reply
-  must be either listed or shown to lose at once**, which is the load-bearing
-  check, because a wrong proof is precisely one that forgot a dwarf reply.
-  Negative-tested: a dropped reply, a dropped root, a near-miss troll move and a
-  non-capturing move tagged `capture` are all rejected.
-- **The proofs are small and readable.** The whole k = 7 result is **3.0 kB**:
-  233 move lines over 15 trees. The DTC-3 wins are a single move each, and the
-  DTC-7 win at o9 is seven lines one can follow by eye.
+So `prove` keeps PNS's tree whenever there is one, and the depth printed in the
+map is the exact depth while the depth in the tree file is the one the proof
+was built at. `provecheck` checks validity, not minimality, so the two need not
+agree.
 
 ## Status and non-goals
 
@@ -1282,16 +1293,21 @@ Two things about that, both cheap to state and easy to over-read:
 - the search is one-sided. It proves the trolls win and can never prove the
   dwarf survives, which cost nothing here only because every square resolved.
 
-What is genuinely still open is narrower and was never the interesting part:
-**how many** seven-troll configurations cover, and what the average placement
-does. Both need the exhaustive sweep `cover` performs, and there is no k = 7
-table to sweep. `prove` could be run over a sample of configurations to
-estimate it, which is a day of compute and nobody's blocking question.
+"**How many** seven-troll configurations cover" looks like the question left
+over, and is not one. From any placement the trolls can walk to a configuration
+already known to cover and finish there, so **every** seven-troll configuration
+covers and exhibiting one settles all of them. The walk must concede no hurl on
+the way — six trolls provably do not cover, so losing one loses the guarantee —
+which is a remark rather than a difficulty: the trolls choose their own moves,
+and a dwarf that comes to them is a dwarf that gets captured.
 
-The remaining engineering on `prove` is recorded in its section: a
-transposition table (measured at 6.1x repetition by N = 7 and growing) and the
-piece-list fast paths (~3–4x). Neither is needed for the result above; both
-would be needed to push exact depths past the handful now reported as bounds.
+Nothing is planned on `prove`. What was open when its section was first written
+— three depths standing as upper bounds — closed with the depth-first refuter,
+and every square now has an exact one. The measurements behind the choices that
+remain are recorded there rather than acted on: the mobility seed, which is
+worth 10x on a tight deep proof and costs more than that on a shallow one; the
+two tree formats; and the constant factors still on the table, which nothing
+needs.
 
 One efficiency idea is recorded so the analysis need not be redone, though
 nothing waits on it: the **swept frontier** of each propagation phase could be
