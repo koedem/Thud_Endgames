@@ -46,16 +46,21 @@ quoted here comes from one of them: `solve_k6.log` is the k = 6 solve (peak
 that produced the three k = 7 candidates, and `prove_7.txt` / `prove_7.tree`
 the k = 7 coverage result with the proof trees behind it.
 
-`prove_7.tree` doubles as a fourth gate, and a cheap one — 3 kB, needing no
-table above k = 6 and no solve:
+`prove_7.tree` doubles as a fourth gate, and the cheapest one there is — 3 kB,
+no solve, and **no tables at all**:
 
 ```
-./build/Thud_Endgames provecheck tables prove_7.tree   # ~1 s, exit 0/1
+./build/Thud_Endgames provecheck tables prove_7.tree   # well under 1 s, exit 0/1
 ```
 
 It re-derives the headline k = 7 result from scratch through `generate_moves`,
-so any change that breaks the move generator, the board, or the probe path
-fails it immediately.
+so any change that breaks the move generator or the board fails it
+immediately. The `<dir>` argument is where a (k−1) table *would* be read if a
+proof contained a hurl; none does, so it is never opened and any path will do.
+That is deliberate — `tables/` is not in the repo, and a gate on the project's
+headline result should not require an 8 h 35 min solve to run. A proof that did
+contain a hurl still gets checked: the open fails loudly and the tree is
+rejected, never quietly passed.
 
 ## Conventions
 

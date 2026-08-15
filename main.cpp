@@ -3632,10 +3632,40 @@ Square parse_square(const std::string& s) {
     return sq(r, c);
 }
 
+// The (k-1) table, opened only if the proof actually needs it -- which in
+// practice means never.
+//
+// A hurl is the one leaf a checker cannot re-derive from the move generator
+// alone: it leaves the class, so the outcome is a table lookup rather than a
+// visible capture. But no search over any configuration has ever reached one
+// (every run reports zero probes, and *Only the non-trivial part is written
+// down* argues a boxed-in dwarf cannot be entered in play), so the file is
+// opened, mapped and never read.
+//
+// That costs nothing at runtime and a great deal in practice: eagerly opening
+// it made checking the k=7 artifact require the 11.4 GB k=6 table, which is
+// not in the repo and is an 8 h 35 min solve to regenerate. Deferring it means
+// `provecheck <anything> prove_7.tree` re-derives the headline result from the
+// 3 kB tree and the move generator, on a fresh checkout, in about a second.
+// A proof that does contain a hurl still works; it just fails at the hurl
+// rather than at startup when the table is missing.
+class LazyPrev {
+public:
+    LazyPrev(std::string dir, int k) : path_(ctable_path(std::move(dir), k)) {}
+    const TableMap& get() const {
+        if (!t_) t_ = std::make_unique<TableMap>(path_);
+        return *t_;
+    }
+
+private:
+    std::string                        path_;
+    mutable std::unique_ptr<TableMap>  t_;
+};
+
 // Recursive descent over the preorder dump. `i` is the cursor; every call
 // consumes exactly the lines of the subtree rooted at (b, stm).
 void check_node(const Board& b, Side stm, int ply, const std::vector<TreeLine>& L,
-                size_t& i, const TableMap& prev, const SymIndex& pidx, int Mprev,
+                size_t& i, const LazyPrev& prev, const SymIndex& pidx, int Mprev,
                 std::uint64_t& leaves) {
     const auto legal = generate_moves(b, stm);
     if (stm == Side::Troll) {
@@ -3699,7 +3729,7 @@ void check_node(const Board& b, Side stm, int ply, const std::vector<TreeLine>& 
                 else if (cc == Cell::Dwarf) dw = s;
             }
             const std::uint64_t code = pidx.rank_pieces(dw, part, pc, Side::Troll);
-            if (((prev.value[code] - Mprev) & 1) == 0)
+            if (((prev.get().value[code] - Mprev) & 1) == 0)
                 throw std::runtime_error("hurl at ply " + std::to_string(ply) +
                                          " reaches a position the dwarf survives");
             ++leaves;
@@ -3767,7 +3797,7 @@ static int cmd_provecheck(const std::string& dir, const std::string& path) {
     if (trolls.empty()) throw std::runtime_error("no config line");
 
     const int      k = static_cast<int>(trolls.size());
-    const TableMap prev(ctable_path(dir, k - 1));
+    const LazyPrev prev(dir, k - 1);
     const SymIndex pidx(k - 1);
     const int      Mprev = 1 - 4 * (k - 1);
 

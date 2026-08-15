@@ -171,6 +171,14 @@ file leaves out it must itself *show* to lose at once. So the claim is checkable
 without trusting the search that found it, and a proof with a reply missing is
 rejected rather than believed.
 
+It is also checkable without the tables. No proof in `prove_7.tree` reaches a
+hurl, so nothing is ever looked up, and a fresh checkout can re-derive the whole
+result from the 3 kB file and the move generator in well under a second:
+
+```
+./Thud_Endgames provecheck . prove_7.tree
+```
+
 The family stops at k = 6: k = 7 would need a ~17 TiB working set, which is a
 memory wall rather than a patience one. The one k = 7 question worth asking did
 not need the class — whether seven trolls cover the board is about a single
