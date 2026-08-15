@@ -154,28 +154,16 @@ int SymIndex::rank_all(int dwarf, const int* trolls_in, int tc, Side stm,
 }
 
 int SymIndex::rank_all(const Board& b, Side stm, std::uint64_t out[2]) const {
-    const int N = num_squares();
-    int dwarf = -1, tc = 0;
+    int                   dwarf = -1;
     std::array<int, KMAX> trolls{};
-    for (int i = 0; i < N; ++i) {
-        const Cell cell = b.at(nth_square(i));
-        if (cell == Cell::Dwarf)      dwarf = i;
-        else if (cell == Cell::Troll) trolls[tc++] = i;
-    }
+    const int             tc = pieces_from_board(b, dwarf, trolls.data());
     return rank_all(dwarf, trolls.data(), tc, stm, out);
 }
 
 std::uint64_t SymIndex::rank(const Board& b, Side stm) const {
-    const int N = num_squares();
-
-    int dwarf = -1;
+    int                   dwarf = -1;
     std::array<int, KMAX> trolls{};
-    int tc = 0;
-    for (int i = 0; i < N; ++i) {
-        const Cell cell = b.at(nth_square(i));
-        if (cell == Cell::Dwarf)      dwarf = i;
-        else if (cell == Cell::Troll) trolls[tc++] = i;
-    }
+    const int             tc = pieces_from_board(b, dwarf, trolls.data());
     return rank_pieces(dwarf, trolls.data(), tc, stm);
 }
 

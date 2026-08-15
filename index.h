@@ -67,6 +67,25 @@ inline Board board_from_pieces(int dwarf, const int* trolls, int tc) {
     return b;
 }
 
+// The inverse: read a board back into a piece list, in square-index order (so
+// the troll list comes out sorted, which every ranking below assumes). Returns
+// the troll count and sets `dwarf`, which stays -1 on a board without one.
+//
+// This is the entry to every board-based rank -- the spec path -- and the only
+// place a Board is scanned for pieces; the solver's fast paths carry the piece
+// list around instead and never come through here.
+inline int pieces_from_board(const Board& b, int& dwarf, int* trolls) {
+    const int N = num_squares();
+    int       tc = 0;
+    dwarf        = -1;
+    for (int i = 0; i < N; ++i) {
+        const Cell cell = b.at(nth_square(i));
+        if (cell == Cell::Dwarf)      dwarf = i;
+        else if (cell == Cell::Troll) trolls[tc++] = i;
+    }
+    return tc;
+}
+
 // Bijective indexing for the "1 dwarf vs k trolls" material class.
 //
 // A position is (side-to-move, dwarf square, unordered set of k troll squares).

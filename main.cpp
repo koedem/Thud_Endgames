@@ -1520,6 +1520,88 @@ inline std::uint64_t image_rank(const int* p, const int* c, int k) {
     return comb_rank(img, k);
 }
 
+// One index-ordered streaming pass over the troll-to-move half of a solved
+// class -- the access pattern the block format is built for, and the reason
+// both `cover` and `combine` scan instead of probing: every block is
+// decompressed exactly once, and the (dwarf slice, troll set) odometer carries
+// from position to position, so nothing is ranked per position either.
+//
+// `make_visit(tid)` is called once per thread and returns that thread's
+// visitor, so per-thread scratch and accumulators live in the visitor's own
+// frame rather than being indexed out of shared memory per position -- which
+// measured ~10% of cover's scan when they were not.
+//
+// `visit(code, T, w, wi)` then runs for every position of the half, in index
+// order within a block:
+//   code -- the 2-bit value code; ODD iff the dwarf is never captured
+//   T    -- the k troll squares as labels, sorted (the dwarf's label is skipped
+//           on the way out of the odometer, which is what keeps them sorted)
+//   w    -- the dwarf's square label, a canonical slice representative
+//   wi   -- which slice, the index the twin-slot test needs
+// `after_chunk(blocks)` runs once per grabbed chunk, for progress reporting.
+//
+// The odometer's slice carry is the delicate part and the reason this is one
+// function rather than two: getting it wrong shifts every position after the
+// first slice boundary, silently, in whichever analysis owned the copy.
+template <class MakeVisit, class AfterChunk>
+static void scan_troll_half(const TableMap& t, int k, std::uint64_t per_side,
+                            std::uint64_t S, const std::vector<int>& reps,
+                            unsigned nt, MakeVisit&& make_visit, AfterChunk&& after_chunk) {
+    const int           N  = num_squares();
+    const std::uint64_t CB = binomial(N - 1, k); // troll sets per dwarf slice
+    const std::uint64_t NB = t.block_count();
+    const std::uint64_t b0 = per_side >> CT_BLOCK_SHIFT;
+
+    std::atomic<std::uint64_t> next{0};
+    constexpr std::uint64_t    GRAB = 64; // blocks per grab
+
+    run_gang(nt, [&](unsigned tid) {
+        auto visit = make_visit(tid);
+        int  c[MAX_K] = {}, T[MAX_K] = {};
+        for (;;) {
+            const std::uint64_t g = next.fetch_add(GRAB, std::memory_order_relaxed);
+            if (b0 + g >= NB) break;
+            const std::uint64_t lo = b0 + g, hi = std::min(NB, lo + GRAB);
+            for (std::uint64_t b = lo; b < hi; ++b) {
+                const std::uint64_t p0 = std::max(per_side, b << CT_BLOCK_SHIFT);
+                const std::uint64_t p1 = std::min(S, (b + 1) << CT_BLOCK_SHIFT);
+                if (p0 >= p1) continue;
+                const std::uint64_t* words = t.value_block(b);
+
+                // Where this block starts in the (dwarf slice, troll set)
+                // enumeration: one unrank, then the odometer carries it.
+                std::uint64_t pos = p0 - per_side;
+                std::uint64_t wi  = pos / CB;
+                std::uint64_t r   = pos - wi * CB;
+                int           w   = reps[wi];
+                comb_unrank(r, k, N - 1, c);
+
+                for (std::uint64_t p = p0; p < p1; ++p) {
+                    // Labels skip the dwarf square, monotonically, so the set
+                    // stays sorted.
+                    for (int j = 0; j < k; ++j) T[j] = c[j] >= w ? c[j] + 1 : c[j];
+
+                    const std::uint64_t o = p & (CT_BLOCK_POS - 1);
+                    const unsigned      code =
+                        unsigned(words[o >> 5] >> ((o & 31) << 1)) & 3u;
+                    visit(code, T, w, wi);
+
+                    if (++r == CB) { // next dwarf slice
+                        r = 0;
+                        if (++wi < reps.size()) {
+                            w = reps[wi];
+                            for (int j = 0; j < k; ++j) c[j] = j;
+                        }
+                    } else {
+                        comb_next(c, k, N - 1);
+                    }
+                }
+            }
+            after_chunk(hi - lo);
+        }
+    });
+}
+
 struct CoverResult {
     int                        k             = 0;
     int                        dwarf_squares = 0; // 164 - k, the bitboard's width
@@ -1571,7 +1653,6 @@ static CoverResult cover_scan(const TableMap& t, int k, unsigned nt, int shards,
     const int           N  = num_squares();
     const int           D  = N - k;              // squares left for the dwarf
     const std::uint64_t NC = binomial(N, k);     // configurations
-    const std::uint64_t CB = binomial(N - 1, k); // troll sets per dwarf slice
     const SymIndex      idx(k);
     const std::uint64_t per_side = idx.per_side();
     const std::uint64_t S        = idx.size();
@@ -1632,106 +1713,69 @@ static CoverResult cover_scan(const TableMap& t, int k, unsigned nt, int shards,
         std::uint8_t* cnt = static_cast<std::uint8_t*>(mem);
 
         // ---- scan: stream the troll-to-move half, scatter into cnt ----
-        std::atomic<std::uint64_t> next{0}, done{0}, pairs{0};
-        constexpr std::uint64_t    GRAB = 64; // blocks per grab
-        const std::uint64_t        b0   = per_side >> CT_BLOCK_SHIFT;
+        // Orbit pairs are accumulated per thread and summed at the end; one
+        // slot per cache line, since the counter is touched once per captured
+        // position and false sharing here would cost more than the scan.
+        struct alignas(64) PairCount { std::uint64_t n = 0; };
+        std::vector<PairCount>     spairs(nt);
+        std::atomic<std::uint64_t> done{0};
+        const std::uint64_t        b0 = per_side >> CT_BLOCK_SHIFT;
 
-        auto scan_worker = [&](unsigned) { // self-coordinating: chunks off `next`
-            int           c[MAX_K] = {}, T[MAX_K] = {};
-            std::uint64_t rank[8];
-            int           dw[8];
-            std::uint64_t local_pairs = 0;
-            for (;;) {
-                const std::uint64_t g = next.fetch_add(GRAB, std::memory_order_relaxed);
-                if (b0 + g >= NB) break;
-                const std::uint64_t lo = b0 + g, hi = std::min(NB, lo + GRAB);
-                for (std::uint64_t b = lo; b < hi; ++b) {
-                    const std::uint64_t p0 = std::max(per_side, b << CT_BLOCK_SHIFT);
-                    const std::uint64_t p1 = std::min(S, (b + 1) << CT_BLOCK_SHIFT);
-                    if (p0 >= p1) continue;
-                    const std::uint64_t* words = t.value_block(b);
-
-                    // Where this block starts in the (dwarf slice, troll set)
-                    // enumeration: one unrank, then the odometer carries it.
-                    std::uint64_t pos = p0 - per_side;
-                    std::uint64_t wi  = pos / CB;
-                    std::uint64_t r   = pos - wi * CB;
-                    int           w   = reps[wi];
-                    comb_unrank(r, k, N - 1, c);
-
-                    for (std::uint64_t p = p0; p < p1; ++p) {
-                        // Labels skip the dwarf square, monotonically, so the
-                        // set stays sorted.
-                        for (int j = 0; j < k; ++j) T[j] = c[j] >= w ? c[j] + 1 : c[j];
-
-                        const std::uint64_t o    = p & (CT_BLOCK_POS - 1);
-                        const unsigned      code =
-                            unsigned(words[o >> 5] >> ((o & 31) << 1)) & 3u;
-                        // Even codes are -4k and -4(k-1): the dwarf is captured
-                        // in the end, with or without a hurl on the way.
-                        if ((code & 1u) == 0) {
-                            for (int u = 0; u < 8; ++u) {
-                                rank[u] = image_rank(perm[u], T, k);
-                                dw[u]   = perm[u][w];
-                            }
-                            const int tw = twin[wi];
-                            if (tw < 0 || rank[tw] >= rank[0]) {
-                                std::uint64_t best_r = rank[0];
-                                for (int u = 1; u < 8; ++u)
-                                    best_r = std::min(best_r, rank[u]);
-                                // The distinct dwarf squares the transforms
-                                // reaching the canonical configuration produce:
-                                // exactly this class's contribution to it.
-                                int m = 0, seen[8];
-                                for (int u = 0; u < 8; ++u)
-                                    if (rank[u] == best_r) {
-                                        bool dup = false;
-                                        for (int i = 0; i < m; ++i)
-                                            if (seen[i] == dw[u]) { dup = true; break; }
-                                        if (!dup) seen[m++] = dw[u];
-                                    }
-                                if (best_r >= rlo && best_r < rhi)
-                                    std::atomic_ref<std::uint8_t>(cnt[best_r - rlo])
-                                        .fetch_add(std::uint8_t(m),
-                                                   std::memory_order_relaxed);
-                                if (s == 0) { // the class's whole orbit, counted once
-                                    int orb = 0;
-                                    for (int u = 0; u < 8; ++u) {
-                                        bool dup = false;
-                                        for (int v = 0; v < u; ++v)
-                                            if (rank[v] == rank[u] && dw[v] == dw[u]) {
-                                                dup = true; break;
-                                            }
-                                        if (!dup) ++orb;
-                                    }
-                                    local_pairs += std::uint64_t(orb);
-                                }
-                            }
-                        }
-
-                        if (++r == CB) { // next dwarf slice
-                            r = 0;
-                            if (++wi < reps.size()) {
-                                w = reps[wi];
-                                for (int j = 0; j < k; ++j) c[j] = j;
-                            }
-                        } else {
-                            comb_next(c, k, N - 1);
-                        }
-                    }
+        scan_troll_half(
+            t, k, per_side, S, reps, nt,
+            [&](unsigned tid) {
+              // Per thread: the image ranks and dwarf squares of one position's
+              // orbit, reused across positions rather than rebuilt per call.
+              return [&, tid, rank = std::array<std::uint64_t, 8>{},
+                      dw = std::array<int, 8>{}](
+                         unsigned code, const int* T, int w, std::uint64_t wi) mutable {
+                // Even codes are -4k and -4(k-1): the dwarf is captured in the
+                // end, with or without a hurl on the way.
+                if (code & 1u) return;
+                for (int u = 0; u < 8; ++u) {
+                    rank[u] = image_rank(perm[u], T, k);
+                    dw[u]   = perm[u][w];
                 }
-                const std::uint64_t d =
-                    done.fetch_add(hi - lo, std::memory_order_relaxed) + (hi - lo);
+                const int tw = twin[wi];
+                if (tw >= 0 && rank[tw] < rank[0]) return;
+                std::uint64_t best_r = rank[0];
+                for (int u = 1; u < 8; ++u) best_r = std::min(best_r, rank[u]);
+                // The distinct dwarf squares the transforms reaching the
+                // canonical configuration produce: exactly this class's
+                // contribution to it.
+                int m = 0, seen[8];
+                for (int u = 0; u < 8; ++u)
+                    if (rank[u] == best_r) {
+                        bool dup = false;
+                        for (int i = 0; i < m; ++i)
+                            if (seen[i] == dw[u]) { dup = true; break; }
+                        if (!dup) seen[m++] = dw[u];
+                    }
+                if (best_r >= rlo && best_r < rhi)
+                    std::atomic_ref<std::uint8_t>(cnt[best_r - rlo])
+                        .fetch_add(std::uint8_t(m), std::memory_order_relaxed);
+                if (s == 0) { // the class's whole orbit, counted once
+                    int orb = 0;
+                    for (int u = 0; u < 8; ++u) {
+                        bool dup = false;
+                        for (int v = 0; v < u; ++v)
+                            if (rank[v] == rank[u] && dw[v] == dw[u]) { dup = true; break; }
+                        if (!dup) ++orb;
+                    }
+                    spairs[tid].n += std::uint64_t(orb);
+                }
+              };
+            },
+            [&](std::uint64_t nb) {
+                const std::uint64_t d = done.fetch_add(nb, std::memory_order_relaxed) + nb;
                 // Every 2%, from whichever thread crosses the mark.
                 const std::uint64_t step = std::max<std::uint64_t>(1, (NB - b0) / 50);
-                if (verbose && d / step != (d - (hi - lo)) / step)
+                if (verbose && d / step != (d - nb) / step)
                     std::cout << "  ... scan " << d << " / " << (NB - b0) << " blocks, "
                               << ms_since(t0) << " ms\n" << std::flush;
-            }
-            pairs.fetch_add(local_pairs, std::memory_order_relaxed);
-        };
-        run_gang(nt, scan_worker);
-        if (s == 0) res.caught_pairs_scan = pairs.load();
+            });
+        if (s == 0)
+            for (const PairCount& p : spairs) res.caught_pairs_scan += p.n;
 
         // ---- reduce: read the counters back in configuration order ----
         std::atomic<std::uint64_t> cursor{0};
@@ -2162,7 +2206,6 @@ static std::vector<SafeBits> build_safe_bits_probe(TableMap& t, int k, unsigned 
 static std::vector<SafeBits> build_safe_bits_scan(const TableMap& t, int k, unsigned nt) {
     const int           N  = num_squares();
     const std::uint64_t NC = binomial(N, k);
-    const std::uint64_t CB = binomial(N - 1, k);
     const SymIndex      idx(k);
     const std::uint64_t per_side = idx.per_side(), S = idx.size();
     if (t.size() != S) throw std::runtime_error("table size does not match k");
@@ -2175,57 +2218,21 @@ static std::vector<SafeBits> build_safe_bits_scan(const TableMap& t, int k, unsi
         if (canon[i] == i) reps.push_back(i);
 
     std::vector<SafeBits> out(NC);
-    const std::uint64_t   NB = t.block_count();
-    const std::uint64_t   b0 = per_side >> CT_BLOCK_SHIFT;
-
-    std::atomic<std::uint64_t> next{0};
-    constexpr std::uint64_t    GRAB = 64; // blocks per grab
-
-    auto worker = [&](unsigned) {
-        int c[MAX_K] = {}, T[MAX_K] = {};
-        for (;;) {
-            const std::uint64_t g = next.fetch_add(GRAB, std::memory_order_relaxed);
-            if (b0 + g >= NB) break;
-            const std::uint64_t lo = b0 + g, hi = std::min(NB, lo + GRAB);
-            for (std::uint64_t b = lo; b < hi; ++b) {
-                const std::uint64_t p0 = std::max(per_side, b << CT_BLOCK_SHIFT);
-                const std::uint64_t p1 = std::min(S, (b + 1) << CT_BLOCK_SHIFT);
-                if (p0 >= p1) continue;
-                const std::uint64_t* words = t.value_block(b);
-
-                std::uint64_t pos = p0 - per_side;
-                std::uint64_t wi  = pos / CB;
-                std::uint64_t r   = pos - wi * CB;
-                int           w   = reps[wi];
-                comb_unrank(r, k, N - 1, c);
-
-                for (std::uint64_t p = p0; p < p1; ++p) {
-                    for (int j = 0; j < k; ++j) T[j] = c[j] >= w ? c[j] + 1 : c[j];
-                    const std::uint64_t o    = p & (CT_BLOCK_POS - 1);
-                    const unsigned      code = unsigned(words[o >> 5] >> ((o & 31) << 1)) & 3u;
-                    // Odd codes are M and M+4: the dwarf is never captured.
-                    if (code & 1u)
-                        for (int u = 0; u < 8; ++u) {
-                            const std::uint64_t rk = image_rank(perm[u], T, k);
-                            const int           d  = perm[u][w];
-                            std::atomic_ref<std::uint64_t>(out[rk].w[d >> 6])
-                                .fetch_or(1ULL << (d & 63), std::memory_order_relaxed);
-                        }
-
-                    if (++r == CB) { // next dwarf slice
-                        r = 0;
-                        if (++wi < reps.size()) {
-                            w = reps[wi];
-                            for (int j = 0; j < k; ++j) c[j] = j;
-                        }
-                    } else {
-                        comb_next(c, k, N - 1);
-                    }
+    scan_troll_half(
+        t, k, per_side, S, reps, nt,
+        [&](unsigned) {
+            return [&](unsigned code, const int* T, int w, std::uint64_t) {
+                // Odd codes are M and M+4: the dwarf is never captured.
+                if (!(code & 1u)) return;
+                for (int u = 0; u < 8; ++u) {
+                    const std::uint64_t rk = image_rank(perm[u], T, k);
+                    const int           d  = perm[u][w];
+                    std::atomic_ref<std::uint64_t>(out[rk].w[d >> 6])
+                        .fetch_or(1ULL << (d & 63), std::memory_order_relaxed);
                 }
-            }
-        }
-    };
-    run_gang(nt, worker);
+            };
+        },
+        [](std::uint64_t) {});
     return out;
 }
 

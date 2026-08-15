@@ -42,16 +42,9 @@ std::uint64_t EndgameIndex::rank_pieces(int dwarf, const int* trolls_in, int tc,
 }
 
 std::uint64_t EndgameIndex::rank(const Board& b, Side stm) const {
-    const int N = num_squares();
-
-    int dwarf = -1;
+    int                   dwarf = -1;
     std::array<int, KMAX> trolls{};
-    int tc = 0;
-    for (int i = 0; i < N; ++i) {
-        const Cell cell = b.at(nth_square(i));
-        if (cell == Cell::Dwarf)      dwarf = i;
-        else if (cell == Cell::Troll) trolls[tc++] = i;
-    }
+    const int             tc = pieces_from_board(b, dwarf, trolls.data());
     return rank_pieces(dwarf, trolls.data(), tc, stm);
 }
 
