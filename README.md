@@ -125,13 +125,12 @@ Needs a C++23 compiler (developed with GCC) and libzstd with headers
 Thud_Endgames test                              self-checks (default)
 Thud_Endgames solve   <max_k> <dir>             solve k = 0..max_k into <dir>
 Thud_Endgames verify  <dir> <k> [samples]       independent verification; 0 = full sweep
-Thud_Endgames probe   <dir> <max_k>             histograms and forced captures (small k)
 Thud_Endgames deepest <dir> <k> [show_max]      the max-DTC positions of a class
 Thud_Endgames cover   <dir> <k> [shards]        safe-square histogram over troll placements
 Thud_Endgames combine <dir> <ka> <kb> <shared>  estimate class ka+kb-shared from two solved ones
+Thud_Endgames candidate <dir> <troll...>        recheck a combine candidate through its parts
 Thud_Endgames prove   <dir> <troll...>          search for a forced capture on every dwarf square
 Thud_Endgames provecheck <dir> <tree>           recheck a prove tree through the spec move generator
-Thud_Endgames demo    <dir> <max_k>             play out a short forced capture
 Thud_Endgames show    <dir> <side> <piece...>   play out one concrete position
 ```
 

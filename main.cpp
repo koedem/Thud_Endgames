@@ -1277,56 +1277,6 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
     return bad == 0 ? 0 : 1;
 }
 
-// Load tables from `dir` and report the forced (non-immediate) captures for the
-// highest class -- the positions where the trolls hunt the dwarf down.
-static int cmd_probe(const std::string& dir, int max_k) {
-    Tablebase tb;
-    tb.load(dir, max_k);
-    std::cout << "loaded tables k=0.." << max_k << " from " << dir << "\n\n";
-
-    const int k = max_k;
-    SymIndex idx(k);
-    const TableMap& t = tb.table(k);
-
-    std::map<int, std::uint64_t> vh, dh;
-    for (std::uint64_t p = 0; p < idx.size(); ++p) {
-        ++vh[t.value[p]];
-        ++dh[t.dtc[p] == DTC_INF ? -1 : int(t.dtc[p])];
-    }
-    std::cout << "value histogram:";
-    for (auto [v, n] : vh) std::cout << "  " << v << ":" << n;
-    std::cout << "\nDTC histogram (-1 = no capture / draw):";
-    for (auto [d, n] : dh) std::cout << "  " << d << ":" << n;
-    std::cout << "\n\n";
-
-    int           deepest = 0;
-    std::uint64_t deepest_p = 0;
-    for (std::uint64_t p = 0; p < idx.size(); ++p)
-        if (t.dtc[p] != DTC_INF && t.dtc[p] > deepest) { deepest = t.dtc[p]; deepest_p = p; }
-
-    std::uint64_t forced = 0, shown = 0;
-    for (std::uint64_t p = idx.per_side(); p < idx.size(); ++p) { // troll to move
-        if (t.value[p] != -4 * k) continue;
-        auto [b, stm] = idx.unrank(p);
-        if (side_can_capture(b, Side::Troll)) continue; // immediate, not forced
-        ++forced;
-        if (shown < 3) {
-            std::cout << "Forced capture #" << forced << " (troll to move, value "
-                      << -4 * k << ", DTC " << t.dtc[p] << "):\n" << b.to_string() << '\n';
-            ++shown;
-        }
-    }
-    std::cout << "k=" << k << ": " << forced
-              << " folded troll-to-move positions where capture is forced but "
-                 "not immediate.\n";
-
-    auto [db, dstm] = idx.unrank(deepest_p);
-    std::cout << "\nDeepest position: DTC = " << deepest << ", "
-              << (dstm == Side::Dwarf ? "dwarf" : "troll") << " to move, value "
-              << t.value[deepest_p] << ":\n" << db.to_string();
-    return 0;
-}
-
 // The argument list that would reproduce a position via `show`.
 static std::string show_args(const Board& b, Side stm) {
     std::string s = (stm == Side::Dwarf ? "d" : "t");
@@ -1342,10 +1292,10 @@ static std::string show_args(const Board& b, Side stm) {
 //
 // The table stores exactly the DTC >= 2 positions and derives the rest, so this
 // reads those records and nothing else: no block is decompressed, no value is
-// looked up, and no move is generated. That is what makes it usable where
-// cmd_probe is not -- at k = 6 it is a read of a few GB rather than a sweep of
-// 1.23 trillion positions, and it runs on a small machine as happily as on a
-// large one.
+// looked up, and no move is generated. That is what makes it usable at every
+// scale -- at k = 6 it is a read of a few GB rather than a sweep of 1.23
+// trillion positions, and it runs on a small machine as happily as on a large
+// one.
 //
 // Positions at the maximum are counted exhaustively, but only the first
 // `show_max` are kept and printed: for k <= 2 the deepest DTC is 1 and is
@@ -4180,25 +4130,6 @@ static int cmd_show(const std::string& dir, const std::vector<std::string>& toke
     return 0;
 }
 
-// demo <dir> <max_k>: auto-pick a DTC-3 forced-capture example and play it out.
-static int cmd_demo(const std::string& dir, int max_k) {
-    Tablebase tb;
-    tb.load(dir, max_k);
-    const int k = max_k;
-    SymIndex idx(k);
-    const TableMap& t = tb.table(k);
-
-    std::uint64_t p = idx.size();
-    for (std::uint64_t i = 0; i < idx.size(); ++i)
-        if (t.dtc[i] == 3) { p = i; break; }
-    if (p == idx.size()) { std::cout << "no DTC-3 position for k=" << k << '\n'; return 0; }
-
-    std::cout << "Forced capture (DTC 3), 1 dwarf vs " << k << " trolls:\n\n";
-    auto [b, stm] = idx.unrank(p);
-    print_line(tb, b, stm);
-    return 0;
-}
-
 int main(int argc, char** argv) {
     const std::string cmd = (argc >= 2) ? argv[1] : "test";
     try {
@@ -4207,7 +4138,6 @@ int main(int argc, char** argv) {
         if (cmd == "verify" && argc >= 4)
             return cmd_verify(argv[2], std::stoi(argv[3]),
                               argc >= 5 ? std::stoull(argv[4]) : 5000000ULL);
-        if (cmd == "probe" && argc >= 4) return cmd_probe(argv[2], std::stoi(argv[3]));
         if (cmd == "deepest" && argc >= 4)
             return cmd_deepest(argv[2], std::stoi(argv[3]),
                                argc >= 5 ? std::stoull(argv[4]) : 64ULL);
@@ -4219,7 +4149,6 @@ int main(int argc, char** argv) {
             return cmd_combine(argv[2], std::stoi(argv[3]), std::stoi(argv[4]),
                                std::stoi(argv[5]),
                                argc >= 7 ? std::stoull(argv[6]) : 8ULL);
-        if (cmd == "demo"  && argc >= 4) return cmd_demo(argv[2], std::stoi(argv[3]));
         if (cmd == "candidate" && argc >= 4)
             return cmd_candidate(argv[2], std::vector<std::string>(argv + 3, argv + argc));
         if (cmd == "prove" && argc >= 4)
@@ -4236,11 +4165,9 @@ int main(int argc, char** argv) {
                  "  " << argv[0] << " test\n"
                  "  " << argv[0] << " solve <max_k> <dir>\n"
                  "  " << argv[0] << " verify <dir> <k> [samples]     (samples 0 = full sweep; default 5M)\n"
-                 "  " << argv[0] << " probe <dir> <max_k>\n"
                  "  " << argv[0] << " deepest <dir> <k> [show_max]   (max-DTC positions; default shows 64)\n"
                  "  " << argv[0] << " cover <dir> <k> [shards] [show_max]  (safe-square histogram; C(164,k) counter bytes / shards)\n"
                  "  " << argv[0] << " combine <dir> <ka> <kb> <shared> [show_max]  (estimate class ka+kb-shared from two solved ones)\n"
-                 "  " << argv[0] << " demo  <dir> <max_k>\n"
                  "  " << argv[0] << " show  <dir> <side> <piece...>   e.g. show tables t Dh15 Tf12 Tf11 Ta10 Tm10\n"
                  "  " << argv[0] << " candidate <dir> <troll...>     check a combine candidate through its n-1 parts\n"
                  "  " << argv[0] << " prove   <dir> <troll...>       search for a forced capture on every dwarf square\n"
