@@ -1210,7 +1210,11 @@ plies to the forced capture
 ```
 
 Depth histogram `1:142  3:2  5:1  7:5  9:4  11:2  13:1`, so the deepest forced
-capture in the configuration is **13 plies**. All three of
+capture in the configuration is **13 plies**.
+
+Like the tables, the proof file is **a function of the question alone**: roots
+are independent and each is searched by one thread, so `prove` writes a
+byte-identical tree whatever the thread count (checked at 1, 4 and 12). All three of
 `combine`'s candidates cover, each verified in full: candidate 2
 (`Th13 Tl11 Tb9 Tg8 Tl6 Td4 Ti3`) at N ≤ 17 in 14.4 M nodes, candidate 3
 (`Tk13 Td12 Th9 Tm8 Tc7 Tf4 Tk3`) at N ≤ 17 in 30.8 M.
