@@ -32,15 +32,17 @@ writer, the reader, or the index:
    5,000,000 random positions); `samples = 0` is the full sweep, which
    checkpoints itself and resumes.
 
-The reference set for gate 2 is `tables/` (k = 0..5). It is **not in the
-repo** — 346 MB is too much for git, so it is ignored and local, and a fresh
-checkout has to bring its own or regenerate one from a commit it trusts.
+The reference set for gate 2 is `tables/`, whatever classes it holds — gate 2
+itself needs only k ≤ 3, and gate 4 below needs k ≤ 6. It is **not in the
+repo** — k ≤ 5 alone is 346 MB, too much for git, so it is ignored and local,
+and a fresh checkout has to bring its own or regenerate one from a commit it
+trusts.
 
-Tracked artifacts, on the other hand: `deepest_6.txt` is the k=6 DTC-61
-playout, and `*_solve_k6.log` are the solve logs — `newer_solve_k6.log` is the
-current one (peak 756,617 MB); the others are superseded runs, so do not quote
-numbers from them. `prove_7.txt` is the k = 7 coverage result and its depth
-map, and `prove_7.tree` the proof trees behind it.
+Tracked artifacts, on the other hand, are one per result and every number
+quoted here comes from one of them: `solve_k6.log` is the k = 6 solve (peak
+756,617 MB), `deepest_6.txt` its DTC-61 playout, `combine_6_6_5.log` the search
+that produced the three k = 7 candidates, and `prove_7.txt` / `prove_7.tree`
+the k = 7 coverage result with the proof trees behind it.
 
 `prove_7.tree` doubles as a fourth gate, and a cheap one — 3 kB, needing no
 table above k = 6 and no solve:
@@ -252,7 +254,7 @@ flat above pass 1 at both scales: the three propagation phases land within
 9.0 GiB at k = 6, where the DTC pass does by roughly the width of its 4.13 GiB
 of exception records. Which of the three leads is close to arbitrary.
 
-### k = 6 phase profile (`newer_solve_k6.log`)
+### k = 6 phase profile (`solve_k6.log`)
 
 Total 8 h 34 min 54 s on 128 threads. pass 1 36 m 44 s | up-pass 43 m 10 s |
 **pass 2 6 h 43 m 41 s** | dtc-init 12 m 22 s | dtc-prop 1 m 14 s | dtc-sort

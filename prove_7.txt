@@ -66,7 +66,7 @@ capture found, `?` = out of nodes):
 157 square(s) proved lost for the dwarf, 157 at an exact depth (deepest 13), 0 with no capture within N=15
   366740971 nodes, 0 table probes, 214510 ms
 N histogram:  1:142  3:2  5:1  7:5  9:4  11:2  13:1
-proof trees written to /tmp/claude-1000/-home-claude-CLionProjects-Thud-Endgames/fdc49fde-f150-4499-9b9d-a005ff1055e3/scratchpad/p7g.tree
+proof trees written to prove_7.tree
 
 -- proof check --
 provecheck prove_7.tree: 7 trolls, Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3
