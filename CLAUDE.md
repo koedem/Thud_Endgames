@@ -653,11 +653,11 @@ shared = 5 a group is the 159 configurations extending one 5-set and the pairs
 within it are exactly the "differs in one troll" neighbours — 929,632,032
 groups of 159, never a quadratic sweep of the 24.6 billion configurations.
 
-Read this section as how the **candidates** were found rather than as how the
-question was answered: `prove` answered it, in *Settling k = 7 by search*, and
-the three configurations it was pointed at are the ones `combine` produced here.
-The estimate landed within 4 of the truth, which the calibration below had
-predicted to within one.
+Read this as how the **candidates** were found, not as how the question was
+answered — `prove` answered it, in *Settling k = 7 by search*. What `combine`
+contributed is the narrowing: C(164,7) = 5.6 × 10¹¹ configurations down to
+**three**, each estimated at 4 safe squares, all three of which turned out to
+cover the board outright.
 
 ### Concrete configurations, never folded ones
 
@@ -698,14 +698,11 @@ merely equal at the minimum).
 
 Each table is also scoped to its own build, so a materialized region is released
 before the search rather than standing next to the board array for its
-duration.
-
-One thing is deliberately *not* stored: the troll set. It is implicit in the
+duration. The troll set is deliberately *not* stored — it is implicit in the
 rank, and a group's list is walked as combinations of the available squares, so
-the overlap mask is the loop variable — it lives in the per-group buffer and
-never in the per-configuration array.
+the overlap mask is the loop variable rather than an array field.
 
-### The calibration says it is conservative
+### What the estimate is worth
 
 Aimed at 5 or 6 trolls the same machinery lands in a class `cover` knows
 exactly, so the bias is measured rather than argued:
@@ -719,114 +716,31 @@ exactly, so the bias is measured rather than argued:
 | 6 | **21** | **26** | 3+3, 2+4, 3+4∩1, 4+4∩2, 5+5∩4 |
 | 7 | **0** | **4** | 6+6∩5 (3+4 says 12) |
 
-Exact through k = 5 and **+5 at k = 6**, where every split agrees on 26 — which
-is not the true optimum. That is the predicted failure mode and it lines up with
-the `cover` finding above: the intersection reproduces packing exactly and is
-blind to cooperation, and k = 6 is exactly where cooperation starts to matter.
-Read a k = 7 estimate as an **upper bound in practice, biased high by at least
-~5**, and treat a configuration with a small estimate as a candidate for a
-targeted search rather than as an answer.
+The estimate is an **upper bound in practice, never yet an under-estimate**,
+and the reason is the one the `cover` section gives: the intersection reproduces
+packing exactly and is blind to cooperation. So it is exact through k = 5, where
+the optimum *is* a packing, and starts drifting at k = 6, which is precisely
+where cooperation begins to matter. Treat a small estimate as a candidate for a
+targeted search, never as an answer.
 
-The target-7 row was written after the fact, and it is the strongest thing this
-table says. The bias there is **+4**, against the +5 predicted from one class
-down, and the true value is 0 — so the reading above was right on both counts:
-the estimate was an upper bound, it was biased high by about five, and its
-residue was small enough that the conjecture came out the way the bias
-suggested. See *Settling k = 7 by search* for how the 0 was established. The
-estimate's four surviving squares turn out to be three of the four deepest
-squares on the board, which is the cooperation blindness in its purest form.
+At target 7 the bias came out at **+4**: `combine` said 4 and the truth is 0.
+Three of the four squares it wrongly called safe turn out to be the three
+*deepest* squares on the board — the blindness in its purest form, since long
+forced lines are exactly what cooperation is made of. *Settling k = 7 by
+search* names them with their depths.
 
-The splits agree on the score and **disagree on the winners**, which is worth
-knowing before reading a candidate list:
+**Finer splits are worth their memory, which target 6 had suggested they would
+not be.** At target 6 every split from 3+3 up to 5+5∩4 returns the same 26
+against a true 21 — the 10 cooperatively hunted squares are hunted by *neither*
+half under *any* cut, so no amount of part size helps. That did not extrapolate:
+at target 7 the same-shaped 3+4 says **12** and 6+6∩5 says **4**, a factor of
+three for the 550 GiB of k = 6 bitboards. Prefer the finest split that fits the
+machine, and do not argue a shape's worth from a proxy one class down.
 
-| split at target 6 | splits at the minimum | distinct configurations |
-|---|--:|--:|
-| 3+3 | 44 | **2** |
-| 2+4 | 37 | 5 |
-| 3+4∩1 | 144 | 5 |
-| 4+4∩2 | 228 | 5 |
-
-The three shapes carrying a 4-troll part find the same 5; 3+3, whose halves are
-both weak, finds only 2 of them. A 4-troll half hunts to DTC 21 where a 3-troll
-half stops at 3, so **one strong half matters more than balance** — and no shape
-dominates another, since going from 3+3 to 2+4 strengthens one part and weakens
-the other. A configuration can therefore score 26 under a 2+4 cut and strictly
-more under all ten of its 3+3 cuts, which is exactly what
-`Te12 Tj12 Tc7 Th7 Tm7 Th3` does.
-
-Why any of them win is visible in the part sizes: the winners sit exactly on the
-inclusion-exclusion floor `|safe(A)| + |safe(B)| − 164`, at 118 + 72 for the 2+4
-winner and 94 + 96 for the 3+3 one. Equality means the two halves' safe sets
-**tile the board** — every square is safe in at most one half — so a
-configuration wins when it admits a cut into complementary halves, and which
-cuts exist depends on the shape.
-
-Note also that the split counts overstate the candidates badly and must not be
-read as configuration counts: one target configuration decomposes 42 ways under
-6+6∩5, 140 under 4+4∩1, 210 under 5+5∩3.
-
-**Part size does not move the floor at target 6 — and does move it a lot at
-target 7.** The natural hope is that bigger parts do better, since a k ≤ 4 class
-is a pure packing with no cooperation in it to contribute. At target 6 that is
-false: 5+5∩4, whose halves are one troll short of the target and whose winners
-sit near their own class optimum (46 and 52 safe against a minimum of 45),
-returns the same 26 as 3+3 does. `cover`'s k = 6 optimum shows why — the 10
-squares it hunts cooperatively are hunted by *neither* half under *any* split,
-so every split scores them safe, and the 5+5∩4 search proves it by having scored
-all 15 ways of cutting that optimum and still reporting 26 against its true 21.
-
-**That did not extrapolate, and the k = 7 numbers are the correction.** 5+5∩4 → 6
-and 6+6∩5 → 7 are the same shape, so the target-6 result was used to argue that
-the 550 GiB of k = 6 bitboards would buy nothing over 3+4. It bought a factor of
-three: 3+4 estimates k = 7 at **12**, 6+6∩5 at **4**. Whatever makes the
-target-6 floor shape-independent is not a general property of the intersection,
-and a same-shape proxy one class down is not evidence about the class above.
-Prefer the finest split that fits the machine.
-
-The errors can in principle go the other way too — B's trolls can block the
-maneuver A would have hunted with, and they add hurl targets, so the dwarf may
-convert into a drawn smaller class and survive a square the intersection calls
-hunted. Nothing in the calibration shows that effect winning anywhere.
-
-### Two performance results worth not re-deriving
-
-- **Tiling the pair loop does not pay _where the B list is small_.** Holding 32
-  A entries in L1 and streaming B once per tile measured **3% slower** on 3+3
-  disjoint (24 threads: 35.2 s tiled against 34.3 s plain) — the access is
-  sequential and the prefetcher covers it. That result does not generalize, and
-  the note used to claim it did: 3+3's B list is 34.6 MB, while 3+4's is 1.36 GB
-  and ran at 1.28e9 pairs/s against 1.9e9 for the small-list runs, which is
-  bandwidth-bound. Tiling would likely pay there and in the group-parallel path.
-  It is irrelevant to 6+6∩5, whose groups are 7.6 KB.
-- **The single-group path needs an adaptive chunk.** With `shared = 0` there is
-  one group, so the gang is split over the A list; at a fixed 4096 the
-  13,366-entry list of a 2+4 split came to four chunks and twenty of
-  twenty-four threads idled — 300.9 s for a third of 3+3's pairs, which took
-  35 s. Sized against the thread count it is 54.4 s.
-
-Times on 24 desktop threads: 3+3 35 s, 2+4 54 s, 4+4∩2 2 min 42 s, 3+4∩1
-4 min 19 s, 5+5∩4 **16 min 59 s** — of which the search is only 1 min 40 s and
-the rest is building 929 M bitboards. That build wants 20.8 GiB of boards next
-to 10.9 GiB of materialized values on a 31 GiB desktop, so it swapped (1.76 M
-major faults, 27.1 GiB peak RSS) and cost ~3x what it should; it stayed at 99%
-user and 0% iowait throughout, because the evicted pages are the written-once
-board entries nothing reads again until the search.
-
-At k = 7, 3+4 is 2.6e12 pairs and measured **36 min** here. 4+4∩1 is 1.0e13 and
-was abandoned at ~5 h — three times the rate its pair count predicts, because
-the group-parallel path gives every thread its *own* 32 MiB list, so 24 threads
-pull 768 MB of distinct streams at once. (3+3, which the rate was calibrated on,
-shares one 34.6 MB list across the gang.) 6+6∩5 is only ~3e12 pairs after the
-canonical cut and its groups are 7.6 KB, so that pathology cannot arise; about
-ten minutes on 128 threads, and its real cost is the bitboard build.
-
-Progress reporting has to be printed by whichever thread crosses the mark, in
-both paths, and got this wrong twice. In the group-parallel path,
-`tid == 0 && d % step == 0` is silent, because `d` is the gang's shared counter
-and thread 0 sees only its own scattered 1/nt of the values. In the
-single-group path the per-group line cannot fire at all, since there is one
-group — that left the 36-minute 3+4 run without a single line of output; it
-reports over the A list instead.
+Times at target 6, on 24 desktop threads: 3+3 35 s, 2+4 54 s, 4+4∩2 2 min 42 s,
+3+4∩1 4 min 19 s, 5+5∩4 17 min — of which the last is only 1 min 40 s of search
+and the rest is building 929 M bitboards. At every shape large enough to
+matter the build, not the pair loop, is the real cost.
 
 ### The k = 7 estimate
 
@@ -835,19 +749,15 @@ reports over the A list instead.
 | 3+4 disjoint | 12 | 28 | 18 | 36 min, 24 threads |
 | 6+6∩5 | **4** | 6 | **3** | 48 min build + 48 min search, 128 threads |
 
-**4 is the number to reason from**, and against the +5 bias measured at target 6
-it did not leave much room above zero. It was the right call: the true value is
-0 and all three of the candidates below cover the board, which `prove` settled
-directly (*Settling k = 7 by search*). The bias for this shape at this target
-could not be measured at the time — there was no exact k = 7 to compare against
-— and turned out to be +4.
+**4 was the number to reason from**, and against a bias known to run positive it
+did not leave much room above zero. All three candidates cover the board, which
+`prove` settled directly (*Settling k = 7 by search*).
 
-The two searches also disagree about the shape of the answer. 3+4 spreads across
-18 near-equivalent configurations, several sharing the safe set
-`e14 k14 d3 e3 k3 l3 e2 k2 f1 g1 i1 j1` and differing by one troll. 6+6∩5 finds
-3, each from exactly one of its 21 part pairs — a sharp optimum, and only **two
-structural families**, since candidates 1 and 2 are the same configuration up to
-the main diagonal with one troll moved one square.
+The two searches disagree about the shape of the answer as well as the score.
+3+4 spreads across 18 near-equivalent configurations differing by one troll,
+while 6+6∩5 finds 3, each from exactly one of its 21 part pairs — a sharp
+optimum, and only **two structural families**, since candidates 1 and 2 are the
+same configuration up to the main diagonal with one troll moved one square.
 
 ### The three k = 7 candidates
 
@@ -866,26 +776,22 @@ the search named. In a common frame:
 Tj4`, brought into 1's frame.)
 
 **All three cover the board**, and none of their "safe" squares is safe — see
-*Settling k = 7 by search*. The three observations below were written while the
-question was open, and they are kept because each of them turned out to point
-the right way: the deep pockets were the real content of these configurations,
-the absence of conversions is why the k = 6 table is never consulted in the
-proofs, and the waiting move is the mechanism that makes the trolls' win
-possible at all.
+*Settling k = 7 by search*. Two properties visible here explain things that come
+up again there:
 
-- **~92% of the denied board falls in one ply.** These are packings with a few
-  deep pockets, and every pocket sits directly against a surviving square.
 - **Not one conversion anywhere**, on denied or safe squares. All four open
   squares of candidate 1 are value −23 = M in both parts: pure perpetual draw.
-  With seven trolls the dwarf never wins material, so this is clean pursuit and
-  evasion with no material subtlety.
+  With seven trolls the dwarf never wins material, which is why the k = 6 table
+  is never consulted in the proofs — clean pursuit and evasion, no material
+  subtlety.
 - **1 and 2 differ by a single troll step, b9 ↔ c9, and have identical safe
   sets** — the only difference in the whole map is e11 going from DTC 1 to 9.
   That is a **waiting move**: the trolls can shuffle indefinitely and hand the
   move back without conceding a square. It matters because the canonical way
   trolls lose a caging fight in this family is zugzwang against *them* — the
   k = 4 corner-enclosure witnesses, where four trolls must vacate and concede a
-  hurl. A spare tempo defeats that whole mechanism.
+  hurl. A spare tempo defeats that whole mechanism, and is why a seven-troll
+  win is possible at all.
 
 ## Settling k = 7 by search
 
@@ -1146,10 +1052,6 @@ ply+1 answered by a capture at ply+2, so it sets a floor that no node records;
 under-report by two plies, and the k <= 6 cross-check would fail rather than
 quietly lie, but it would be wrong.
 
-What is left of the constant-factor item: `quiet_moves_1d` into a stack buffer
-in place of the remaining `generate_moves` calls, and the make/unmake that a
-depth-first walk allows instead of rebuilding a 225-byte `Board` per node.
-
 ### The depth map, built downward
 
 `THUD_PROVE_DTC=1` produces the k = 7 equivalent of a class's DTC map **without
@@ -1303,23 +1205,9 @@ the way — six trolls provably do not cover, so losing one loses the guarantee 
 which is a remark rather than a difficulty: the trolls choose their own moves,
 and a dwarf that comes to them is a dwarf that gets captured.
 
-Nothing is planned on `prove`. What was open when its section was first written
-— three depths standing as upper bounds — closed with the depth-first refuter,
-and every square now has an exact one. The measurements behind the choices that
-remain are recorded there rather than acted on: the mobility seed, which is
-worth 10x on a tight deep proof and costs more than that on a shallow one; the
-two tree formats; and the constant factors still on the table, which nothing
-needs.
-
-One efficiency idea is recorded so the analysis need not be redone, though
-nothing waits on it: the **swept frontier** of each propagation phase could be
-held compressed (the other frontier takes scattered mark bits and cannot),
-taking the working set from 5 bits per position to 4 — roughly 144 GiB off the
-k = 6 peak — for about a minute of zstd-1. It would have to be done in all
-three propagation phases, since they sit within 9 GiB of each other and
-compressing one just makes the next the peak. Two traps: free the swept
-generation's compressed buffer *before* compressing the newly marked one, or
-the transition holds more than it saves; and the payoff is set by the densest
-generation rather than the average, so measure per-generation mark density
-first, at k = 5 rather than k = 6. `val` and its shadow are three of the five
-bits and are scattered-access, so ~20% is this idea's ceiling.
+Nothing is planned on `prove` either. What was open when its section was first
+written — three depths standing as upper bounds — closed with the depth-first
+refuter, and every square now has an exact one. The measurements behind the
+choices that remain are recorded there rather than acted on: the mobility seed,
+which is worth 10x on a tight deep proof and costs more than that on a shallow
+one, and the two tree formats.
