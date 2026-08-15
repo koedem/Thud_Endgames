@@ -2972,9 +2972,18 @@ bool Search::wins_within(const Pos& p, bool troll_to_move, int d) {
     bool win;
     const Board b = board_of(p);
     if (troll_to_move) {
+        // Captures first, over the WHOLE list, before recursing into anything.
+        // Checking them inline as the loop walks the moves means a capture
+        // sitting late in generation order is found only after the quiet moves
+        // ahead of it have had their subtrees searched -- work under a node that
+        // was already won. The result is the same either way; the cost is not.
         win = false;
-        for (const auto& m : generate_moves(b, Side::Troll)) {
-            if (m.n_captures > 0) { win = true; break; } // takes the dwarf: over
+        const auto tmv = generate_moves(b, Side::Troll);
+        for (const auto& m : tmv)
+            if (m.n_captures > 0) { win = true; break; }
+        for (const auto& m : tmv) {
+            if (win) break;
+            if (m.n_captures > 0) continue;
             Pos c = p;
             const int from = square_index(m.from), to = square_index(m.to);
             for (int i = 0; i < c.nt; ++i)

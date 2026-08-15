@@ -959,10 +959,19 @@ transposition table rather than a budget that kills the run.
 The numbers are decisive. The same `e14` refutation the tree search could not
 survive **finishes in 32 s and 27.9 M nodes**. The k = 4 record, where PNS burnt
 its whole 60 M budget failing to refute 19, comes back **exactly 21 — the
-table's DTC — in 14 min 29 s over 2.0 G nodes at 2.4 GB resident**, and that
+table's DTC — in 4 min 9 s over 567 M nodes at 2.4 GB resident**, and that
 2.4 GB is the table, not the search. All three of the depths that had been left
 as bounds are now exact, and `o10` in particular fell from `15~` to 11, so the
 bound had been loose by four.
+
+One ordering detail is worth more than it looks: the troll node scans its
+**whole** move list for a capture before recursing into any quiet move. Checking
+inline as the loop walks the moves means a capture sitting late in generation
+order is found only after the quiet moves ahead of it have had their subtrees
+searched — work underneath a node that was already won. The answer is the same
+either way; the cost is not. Fixing it took the k = 4 record's refutation from
+2.0 G nodes to 567 M (3.5x) and the whole k = 7 depth map from 702 M to 386 M,
+and it removed every hurl the search had appeared to reach.
 
 `refute()` is the fallback the descent reaches for when PNS reports BUDGET, and
 `THUD_PROVE_TT` sizes its table (per thread; it is the only memory the refuter
@@ -1055,8 +1064,32 @@ listed it must **show** to lose immediately: a reply that neither appears nor
 falls to a capture fails the check, and so does a square with no tree and no
 immediate capture. Omission is a claim the checker discharges, not a gap.
 Hurls stay listed, since they are refuted by a table probe rather than by a
-capture and so are not re-derivable under that rule — which also makes them the
-visible marks of where the tablebase is load-bearing.
+capture and so are not re-derivable under that rule. In practice the case never
+comes up — see below — so this is a contract for arbitrary input rather than a
+line the artifact ever contains.
+
+**No search here has ever reached a hurl.** Every run over every configuration
+tried reports zero table probes, and there is an argument for why. A dwarf on
+move beside a troll needs the trolls to have no capture, and a troll captures by
+**landing** beside the dwarf rather than by standing there — so every empty
+square next to the dwarf has to be out of reach of every troll. The extreme form
+is a dwarf **boxed in**, all eight neighbours troll, Void or Thudstone, which is
+the k = 4 corner-enclosure witness: 13 legal troll moves, none capturing, and a
+dwarf whose every move is a hurl.
+
+That position exists but **cannot be entered**. A quiet troll move cannot
+complete the box, because landing beside the dwarf is a capture and therefore
+not quiet; and the dwarf cannot move into one, because it arrives along a line
+and the square it came from is a neighbour of its destination, left empty behind
+it. So a boxed dwarf can only ever be *set up* as a root, never reached — which
+is also why the even-depth case the descent skips cannot arise in play, a
+stronger statement than the one made there.
+
+This was briefly believed to be otherwise, on the strength of a k = 4 run
+reporting 13.3 M probes. Those were an artifact of the move-ordering defect
+noted above: the refuter was searching under troll nodes that were already won,
+and the hurls lived in positions correct play never visits. With captures
+checked first the same run probes zero times.
 
 It is worth 29x: **89,057 bytes to 3,042**, 5,619 move lines to 233. The
 verification does not shrink with it — both forms check the same **2,764**
@@ -1139,9 +1172,9 @@ called safe are e14, k14, o10 and f1 — at depths 11, 13, 11 and 5.** Three of
 the four are the three deepest squares on the board, which is the estimate's
 blind spot showing up exactly where the calibration said it would: the
 intersection reproduces packing and misses cooperation, and cooperation is what
-long forced lines are made of. And **the run makes zero table probes**. No hurl
-is ever reachable in any proof, so this result does not rest on the tablebases
-at all — only on the move generator.
+long forced lines are made of. And **the run makes zero table probes**, as does
+every other configuration tried: no hurl is ever reached, so this result does
+not rest on the tablebases at all — only on the move generator.
 
 ### Why the answer is believable
 
