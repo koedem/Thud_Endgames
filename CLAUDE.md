@@ -21,8 +21,10 @@ writer, the reader, or the index:
    k = 0..2 both in RAM and to disk, runs the full-sweep verify trio at k ≤ 2,
    and round-trips `prove`/`provecheck` on the classes it just solved — the
    search's depths against the exact k = 2 table, and a written tree back
-   through `generate_moves`. `THUD_FULL=1` adds a full-index k=2 solve and fold
-   cross-check.
+   through `generate_moves`. It also pins the move generator's perft counts,
+   which is the one check that would catch a generator emitting a whole
+   spurious *family* of moves — every other check asks after one specific move.
+   `THUD_FULL=1` adds a full-index k=2 solve and fold cross-check.
 2. **Byte-identity**: `solve 3 <scratch>` must reproduce a known-good table
    set exactly (`cmp`). The output is a function of the class alone — not of
    thread count, not of interleaving — so any difference is a real defect.
@@ -95,7 +97,7 @@ Environment variables:
 | `THUD_PROVE_MAXN=n` | deepest N `prove` searches (default 25) |
 | `THUD_PROVE_MINN=n` | where its sweep starts (default 1); set equal to `MAXN` to ask only "do the trolls win" and skip every failed level below |
 | `THUD_PROVE_DTC=1` | build the depth map: prove once at `MAXN`, then walk the bound down to an exact depth |
-| `THUD_PROVE_NODES=n` | per-search node cap (default 20,000,000); the tree is resident, at 40 B a node per thread |
+| `THUD_PROVE_NODES=n` | per-search node cap (default 20,000,000); the tree is resident, at 36 B a node per thread |
 | `THUD_PROVE_SQ=e14` | search one dwarf square instead of all of them |
 | `THUD_PROVE_TREE=path` | write the proof trees there, for `provecheck` |
 | `THUD_PROVE_DFSTREE=1` | build the refuter's tree for every square, not only where PNS has none (it is larger; see *Depth-minimal is not proof-minimal*) |
@@ -634,6 +636,19 @@ Three checks, and they are independent of each other:
   configurations' orbit sizes. Same quantity, disjoint code paths.
 - each printed tightest configuration has its safe set **recomputed by probing**,
   and its popcount has to be the one the scan reported.
+
+`combine` scans the same way and the pass itself is shared — `scan_troll_half`,
+which walks the blocks and carries the (dwarf slice, troll set) odometer across
+them, calling a visitor per position. Only the visitors differ: `cover` counts
+captured positions into its byte array, `combine` sets bits for surviving ones.
+The odometer's slice carry is the reason to have one copy rather than two —
+getting it wrong shifts every position after the first slice boundary, silently.
+
+One shape detail there is load-bearing and was measured: the visitor is built
+**per thread**, not shared. With one shared visitor the orbit scratch and the
+pair counter move out of the worker's frame into per-call and indexed memory,
+and cover's k = 4 scan goes from 4307–4469 ms to 4667–4959, about 10%. On the
+k = 6 run that is nine minutes.
 
 ## Estimating k = 7 by combining solved classes
 

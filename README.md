@@ -155,9 +155,9 @@ trillion-position class on one machine.
 
 The tables are stored compressed, and the solver writes that format directly
 out of the finished solve — the values are compressed where they lie, and the
-distance information is emitted as a list of the 0.11% of positions that need
-more than one ply. Re-solving a class reproduces its file byte for byte,
-whatever the thread count.
+distance information is emitted as a list of the 0.11% of *decided* positions
+that need more than one ply. Re-solving a class reproduces its file byte for
+byte, whatever the thread count.
 
 Correctness rests on `verify`, which recomputes each position through the
 plain move generator rather than the solver's fast paths and checks the value,
