@@ -761,23 +761,55 @@ same configuration up to the main diagonal with one troll moved one square.
 
 ### The three k = 7 candidates
 
-`candidate <dir> <troll...>` rebuilds an estimate from the n parts of size n−1 by
-probing directly, and labels every denied square with the shortest DTC any part
-achieves on it. All three reproduce exactly — 4 safe squares each, the squares
-the search named. In a common frame:
+The three configurations the 6+6∩5 search returned, in a common frame. Each was
+re-derived independently of the search — by probing the seven parts of size 6
+directly, board-based ranking, no bitboards and no folding — and all three
+reproduce the search's estimate exactly, 4 safe squares each on the squares it
+named. Per square the depth quoted is the shortest DTC any one part achieves:
 
-| # | configuration | safe | DTC 1 | longer | max | conversions |
-|--:|---|---|--:|--:|--:|--:|
-| 1 | `Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3` | e14 k14 o10 f1 | 142 | 11 | 21 | 0 |
-| 2 | `Th13 Tl11 Tb9 Tg8 Tl6 Td4 Ti3` | e14 k14 o10 f1 | 141 | 12 | 21 | 0 |
-| 3 | `Tk13 Td12 Th9 Tm8 Tc7 Tf4 Tk3` | g12 n11 i6 n5 | 139 | 14 | 23 | 7 double-digit |
+| # | configuration | safe | DTC 1 | longer | max | double-digit | conversions |
+|--:|---|---|--:|--:|--:|--:|--:|
+| 1 | `Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3` | e14 k14 o10 f1 | 142 | 11 | 21 | 1 | 0 |
+| 2 | `Th13 Tl11 Tb9 Tg8 Tl6 Td4 Ti3` | e14 k14 o10 f1 | 141 | 12 | 21 | 1 | 0 |
+| 3 | `Tk13 Td12 Th9 Tm8 Tc7 Tf4 Tk3` | g12 n11 i6 n5 | 139 | 14 | 23 | 7 | 0 |
 
 (2 is the mirror of the search's second candidate, `Tg14 Tl12 Th9 Tc8 Tm7 Te4
 Tj4`, brought into 1's frame.)
 
+Candidate 1's map, `.` being a square the estimate leaves the dwarf alive on:
+
+```
+shortest DTC over the 7 parts, on every square the estimate denies
+      a  b  c  d  e  f  g  h  i  j  k  l  m  n  o
+15                  1  1  1  1  1
+14               .  1  1  1  1  1  .
+13            9  9  1  1  T  1  1  1  1
+12         9  7  9  1  1  1  1  1  1  1  1
+11      1  1  1  1  1  1  1  1  1  1  T  1  1
+10   1  1  1  1  1  1  1  1  1  1  1  1  1  1  .
+ 9   1  1  T  1  1  1  1  1  1  1  1  1  1  1 21
+ 8   1  1  1  1  1  1  T  #  1  1  1  1  1  1  7
+ 7   1  1  1  1  1  1  1  1  1  1  1  1  1  1  7
+ 6   3  1  1  1  1  1  1  1  1  1  1  T  1  1  7
+ 5      1  1  1  1  1  1  1  1  1  1  1  1  1
+ 4         1  T  1  1  1  1  1  1  1  1  1
+ 3            1  1  1  1  1  T  1  1  3
+ 2               1  1  1  1  1  1  1
+ 1                  .  1  1  1  1
+```
+
 **All three cover the board**, and none of their "safe" squares is safe — see
-*Settling k = 7 by search*. Two properties visible here explain things that come
-up again there:
+*Settling k = 7 by search*, whose exact map for candidate 1 is the one to read
+this against. The comparison is the sharpest statement in this section: **the
+two maps agree on 152 of the 157 squares**, and the five they disagree on are
+the four the estimate wrongly calls safe (truly 11, 13, 11 and 5) plus o9, which
+six trolls need 21 plies for and seven need 7. The estimate is not fuzzy. It is
+exact wherever some six-troll subset already hunts the square, and wrong only
+where the seventh troll is doing real work — which is what "blind to
+cooperation" means measured square by square, and why five squares out of 157
+were enough to leave the answer in doubt.
+
+Two further properties explain things that come up again there:
 
 - **Not one conversion anywhere**, on denied or safe squares. All four open
   squares of candidate 1 are value −23 = M in both parts: pure perpetual draw.

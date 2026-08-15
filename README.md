@@ -128,7 +128,6 @@ Thud_Endgames verify  <dir> <k> [samples]       independent verification; 0 = fu
 Thud_Endgames deepest <dir> <k> [show_max]      the max-DTC positions of a class
 Thud_Endgames cover   <dir> <k> [shards]        safe-square histogram over troll placements
 Thud_Endgames combine <dir> <ka> <kb> <shared>  estimate class ka+kb-shared from two solved ones
-Thud_Endgames candidate <dir> <troll...>        recheck a combine candidate through its parts
 Thud_Endgames prove   <dir> <troll...>          search for a forced capture on every dwarf square
 Thud_Endgames provecheck <dir> <tree>           recheck a prove tree through the spec move generator
 Thud_Endgames show    <dir> <side> <piece...>   play out one concrete position
