@@ -99,7 +99,6 @@ Environment variables:
 | `THUD_PROVE_SQ=e14` | search one dwarf square instead of all of them |
 | `THUD_PROVE_TREE=path` | write the proof trees there, for `provecheck` |
 | `THUD_PROVE_DFSTREE=1` | build the refuter's tree for every square, not only where PNS has none (it is larger; see *Depth-minimal is not proof-minimal*) |
-| `THUD_PROVE_UNIQ=1` | report how many search nodes are distinct positions (the transposition-table diagnostic) |
 | `THUD_PROVE_TT=mb` | transposition table for the depth-first refuter, per thread (default 256) |
 | `THUD_PROVE_DFSNODES=n` | node limit for the refuter (default 4e9); it is a time budget, not a memory one |
 

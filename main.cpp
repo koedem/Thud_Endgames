@@ -36,6 +36,19 @@ static long ms_since(sclock::time_point t) {
 
 using namespace thud;
 
+// Run `fn(tid)` for tid = 0..nt-1, tid 0 on the CALLING thread and the rest on
+// jthreads joined before this returns. Running one share inline is what makes
+// THUD_THREADS=1 spawn nothing at all, so a single-threaded run is genuinely
+// single-threaded and stays debuggable; it also means the caller's stack is
+// alive for every worker, which is why the lambdas here capture by reference.
+template <class Fn>
+static void run_gang(unsigned nt, Fn&& fn) {
+    std::vector<std::jthread> pool;
+    pool.reserve(nt - 1);
+    for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(fn, tid);
+    fn(0u);
+}
+
 static int failures = 0;
 
 // Where the selftests may write table files ($TMPDIR overrides /tmp).
@@ -773,16 +786,24 @@ static int run_tests() {
                   ": scanned safe bitboards match the direct probe");
     }
 
-    // Demo endgame + perft smoke (just that it runs and is non-zero).
+    // ---- perft ----
+    // The move generator's node counts, which nothing else in the suite covers:
+    // every check above asks whether a specific move is present or absent, so a
+    // generator that emitted a whole spurious FAMILY of moves could pass them
+    // all. These numbers pin the totals. They were printed rather than asserted
+    // for a long time, which is the same as not testing them.
+    //
+    // A dwarf on h15 with trolls on h9 and h7: the dwarf has 23 moves (a queen
+    // on an octagon, blocked southward by the troll on h9), and the two-ply and
+    // three-ply counts follow from the trolls' replies.
     {
         Board b;
         b.set(0, 7, Cell::Dwarf);
         b.set(6, 7, Cell::Troll);
         b.set(8, 7, Cell::Troll);
-        std::cout << '\n' << b.to_string();
-        std::cout << "perft(dwarf, 1) = " << perft(b, Side::Dwarf, 1) << '\n';
-        std::cout << "perft(dwarf, 2) = " << perft(b, Side::Dwarf, 2) << '\n';
-        std::cout << "perft(dwarf, 3) = " << perft(b, Side::Dwarf, 3) << "\n\n";
+        check(perft(b, Side::Dwarf, 1) == 23, "perft(dwarf, 1) = 23");
+        check(perft(b, Side::Dwarf, 2) == 321, "perft(dwarf, 2) = 321");
+        check(perft(b, Side::Dwarf, 3) == 10100, "perft(dwarf, 3) = 10100");
     }
 
     std::cout << (failures == 0 ? "ALL CHECKS PASSED\n"
@@ -1087,12 +1108,7 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
                 }
             }
         };
-        {
-            std::vector<std::jthread> pool;
-            pool.reserve(nt - 1);
-            for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(scan, tid);
-            scan(0);
-        }
+        run_gang(nt, scan);
         std::array<std::uint64_t, 256> vh{}, dh{};
         for (const Scan& s : sc) {
             ck.range_ok = ck.range_ok && s.range_ok;
@@ -1241,12 +1257,7 @@ static int cmd_verify(const std::string& dir, int k, std::uint64_t samples) {
             }
         }
     };
-    {
-        std::vector<std::jthread> pool;
-        pool.reserve(nt - 1);
-        for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(worker, tid);
-        worker(0);
-    }
+    run_gang(nt, worker);
 
     const std::uint64_t bell_bad = bell_m.n.load(), bell_at = bell_m.first.load();
     const std::uint64_t drec_bad = drec_m.n.load(), drec_at = drec_m.first.load();
@@ -1376,16 +1387,10 @@ static int cmd_deepest(const std::string& dir, int k, std::size_t show_max) {
                      S, "scanned");
         }
     };
-    {
-        std::vector<std::jthread> pool;
-        pool.reserve(nt - 1);
-        auto worker = [&](unsigned tid) {
-            if (via_records) record_worker(tid);
-            else             sweep_worker(tid);
-        };
-        for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(worker, tid);
-        worker(0);
-    }
+    run_gang(nt, [&](unsigned tid) {
+        if (via_records) record_worker(tid);
+        else             sweep_worker(tid);
+    });
 
     Best top;
     for (const Best& bs : best) {
@@ -1631,7 +1636,7 @@ static CoverResult cover_scan(const TableMap& t, int k, unsigned nt, int shards,
         constexpr std::uint64_t    GRAB = 64; // blocks per grab
         const std::uint64_t        b0   = per_side >> CT_BLOCK_SHIFT;
 
-        auto scan_worker = [&](unsigned tid) {
+        auto scan_worker = [&](unsigned) { // self-coordinating: chunks off `next`
             int           c[MAX_K] = {}, T[MAX_K] = {};
             std::uint64_t rank[8];
             int           dw[8];
@@ -1725,12 +1730,7 @@ static CoverResult cover_scan(const TableMap& t, int k, unsigned nt, int shards,
             }
             pairs.fetch_add(local_pairs, std::memory_order_relaxed);
         };
-        {
-            std::vector<std::jthread> pool;
-            pool.reserve(nt - 1);
-            for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(scan_worker, tid);
-            scan_worker(0);
-        }
+        run_gang(nt, scan_worker);
         if (s == 0) res.caught_pairs_scan = pairs.load();
 
         // ---- reduce: read the counters back in configuration order ----
@@ -1783,12 +1783,7 @@ static CoverResult cover_scan(const TableMap& t, int k, unsigned nt, int shards,
                 }
             }
         };
-        {
-            std::vector<std::jthread> pool;
-            pool.reserve(nt - 1);
-            for (unsigned tid = 1; tid < nt; ++tid) pool.emplace_back(reduce_worker, tid);
-            reduce_worker(0);
-        }
+        run_gang(nt, reduce_worker);
         if (overflow.load())
             throw std::runtime_error("a configuration counted more captured squares "
                                      "than it has -- the orbit bookkeeping is wrong");
@@ -1841,26 +1836,37 @@ static std::vector<Square> safe_squares(const TableMap& t, const SymIndex& idx, 
     return out;
 }
 
-// Board picture of one configuration: trolls, safe squares, and the squares on
-// which the dwarf is hunted down.
-static std::string cover_map(const std::vector<Square>& safe, int k, const int* trolls) {
-    std::array<char, NUM_CELLS> g{};
-    for (int r = 0; r < BOARD_DIM; ++r)
-        for (int c = 0; c < BOARD_DIM; ++c)
-            g[sq(r, c)] = !on_board(r, c) ? ' ' : is_stone(r, c) ? '#' : 'x';
-    for (const Square s : safe) g[s] = '.';
-    for (int j = 0; j < k; ++j) g[nth_square(trolls[j])] = 'T';
-
+// Render a 15x15 picture of the board, `cell[q]` being the text for square q
+// (empty off the board). `w` is the column width: 3 where every cell is one
+// character, 4 where one can be as wide as "13~". The rank gutter is w wide
+// too, so the file letters sit over their columns at either width -- they did
+// not always, and two maps of the same position printed on different grids is
+// a nuisance for anything trying to read them side by side.
+//
+// Both the `cover` and `prove` maps come through here.
+static std::string board_map(const std::array<std::string, NUM_CELLS>& cell, int w) {
     std::ostringstream os;
     os << "    ";
-    for (int c = 0; c < BOARD_DIM; ++c) os << std::setw(3) << file_char(c);
+    for (int c = 0; c < BOARD_DIM; ++c) os << std::setw(w) << file_char(c);
     os << '\n';
     for (int r = 0; r < BOARD_DIM; ++r) {
-        os << std::setw(2) << rank_num(r) << ' ';
-        for (int c = 0; c < BOARD_DIM; ++c) os << std::setw(3) << g[sq(r, c)];
+        os << std::setw(2) << rank_num(r) << std::string(std::size_t(w - 2), ' ');
+        for (int c = 0; c < BOARD_DIM; ++c) os << std::setw(w) << cell[sq(r, c)];
         os << '\n';
     }
     return os.str();
+}
+
+// Board picture of one configuration: trolls, safe squares, and the squares on
+// which the dwarf is hunted down.
+static std::string cover_map(const std::vector<Square>& safe, int k, const int* trolls) {
+    std::array<std::string, NUM_CELLS> g;
+    for (int r = 0; r < BOARD_DIM; ++r)
+        for (int c = 0; c < BOARD_DIM; ++c)
+            g[sq(r, c)] = !on_board(r, c) ? " " : is_stone(r, c) ? "#" : "x";
+    for (const Square s : safe) g[s] = ".";
+    for (int j = 0; j < k; ++j) g[nth_square(trolls[j])] = "T";
+    return board_map(g, 3);
 }
 
 // The safe-square histogram over configurations, as the streaming scan builds
@@ -2116,7 +2122,7 @@ static std::vector<SafeBits> build_safe_bits_probe(TableMap& t, int k, unsigned 
     std::atomic<std::uint64_t> cursor{0};
     constexpr std::uint64_t    GRAB = 1 << 14;
 
-    auto worker = [&] {
+    auto worker = [&](unsigned) {
         int c[MAX_K] = {};
         for (;;) {
             const std::uint64_t g = cursor.fetch_add(GRAB, std::memory_order_relaxed);
@@ -2137,12 +2143,7 @@ static std::vector<SafeBits> build_safe_bits_probe(TableMap& t, int k, unsigned 
             }
         }
     };
-    {
-        std::vector<std::jthread> pool;
-        pool.reserve(nt - 1);
-        for (unsigned i = 1; i < nt; ++i) pool.emplace_back(worker);
-        worker();
-    }
+    run_gang(nt, worker);
     return out;
 }
 
@@ -2180,7 +2181,7 @@ static std::vector<SafeBits> build_safe_bits_scan(const TableMap& t, int k, unsi
     std::atomic<std::uint64_t> next{0};
     constexpr std::uint64_t    GRAB = 64; // blocks per grab
 
-    auto worker = [&] {
+    auto worker = [&](unsigned) {
         int c[MAX_K] = {}, T[MAX_K] = {};
         for (;;) {
             const std::uint64_t g = next.fetch_add(GRAB, std::memory_order_relaxed);
@@ -2224,12 +2225,7 @@ static std::vector<SafeBits> build_safe_bits_scan(const TableMap& t, int k, unsi
             }
         }
     };
-    {
-        std::vector<std::jthread> pool;
-        pool.reserve(nt - 1);
-        for (unsigned i = 1; i < nt; ++i) pool.emplace_back(worker);
-        worker();
-    }
+    run_gang(nt, worker);
     return out;
 }
 
@@ -2414,10 +2410,7 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s,
                               << ms_since(t0) << " ms\n" << std::flush;
             }
         };
-        std::vector<std::jthread> pool;
-        pool.reserve(nt - 1);
-        for (unsigned i = 1; i < nt; ++i) pool.emplace_back(worker, i);
-        worker(0);
+        run_gang(nt, worker);
     } else {
         std::vector<GroupEntry>    la(na), lb(same ? 0 : nb);
         std::vector<std::uint64_t> rka(na), rkb(same ? 0 : nb);
@@ -2426,8 +2419,6 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s,
             comb_unrank(g, s, N, shared);
             make_avail(shared, avail);
             { // both lists, filled in stripes across the gang
-                std::vector<std::jthread> pool;
-                pool.reserve(nt - 1);
                 auto fill = [&](unsigned i) {
                     const std::uint64_t lo = na * i / nt, hi = na * (i + 1) / nt;
                     if (lo < hi)
@@ -2440,8 +2431,7 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s,
                                              h2, lb.data() + l2, rkb.data() + l2);
                     }
                 };
-                for (unsigned i = 1; i < nt; ++i) pool.emplace_back(fill, i);
-                fill(0);
+                run_gang(nt, fill);
             }
             std::atomic<std::uint64_t> cursor{0};
             // Sized so the gang gets several chunks each even for a short A
@@ -2474,10 +2464,7 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s,
                     }
                 }
             };
-            std::vector<std::jthread> pool;
-            pool.reserve(nt - 1);
-            for (unsigned i = 1; i < nt; ++i) pool.emplace_back(worker, i);
-            worker(0);
+            run_gang(nt, worker);
             if (NG > 1 && (g + 1) % std::max<std::uint64_t>(1, NG / 20) == 0)
                 std::cout << "  ... " << (g + 1) << " / " << NG << " groups, "
                           << ms_since(t0) << " ms\n" << std::flush;
@@ -2540,7 +2527,11 @@ static int cmd_combine(const std::string& dir, int ka, int kb, int s,
     return 0;
 }
 
-static void parse_coord(const std::string& s, int& r, int& c); // defined below
+// Both defined below, with the other command-line parsing.
+static void parse_coord(const std::string& s, int& r, int& c);
+// Place "D<coord>"/"T<coord>" tokens on an empty board. `trolls_only` is for
+// the commands that take a troll CONFIGURATION and place the dwarf themselves.
+static Board parse_pieces(const std::vector<std::string>& tokens, bool trolls_only = false);
 
 // ============================================================================
 // prove: proof-number search for "these k trolls catch a lone dwarf"
@@ -2655,32 +2646,8 @@ struct TTEntry {
 enum class Res : std::uint8_t { PROVEN, DISPROVEN, BUDGET };
 
 struct Stats {
-    std::uint64_t nodes = 0, expansions = 0, probes = 0, distinct = 0;
+    std::uint64_t nodes = 0, expansions = 0, probes = 0;
 };
-
-// How many of the tree's nodes are distinct (position, side, remaining depth)
-// triples. The search holds a TREE, so a position reached by two move orders
-// is searched twice over; this is the measurement that says what a
-// transposition table would be worth before one is built. Diagnostic only.
-std::uint64_t count_distinct(const std::vector<Node>& v) {
-    std::vector<std::uint64_t> key;
-    key.reserve(v.size());
-    for (const Node& n : v) {
-        // The trolls are a SET, so sort before hashing or two orderings of the
-        // same position look different.
-        std::uint8_t t[MAX_TR];
-        std::copy_n(n.pos.tr, n.pos.nt, t);
-        std::sort(t, t + n.pos.nt);
-        std::uint64_t h = 1469598103934665603ULL;
-        auto          mix = [&](std::uint64_t x) { h = (h ^ x) * 1099511628211ULL; };
-        mix(n.pos.dwarf);
-        for (int i = 0; i < n.pos.nt; ++i) mix(t[i]);
-        mix(std::uint64_t(n.depth) << 1 | std::uint64_t(n.troll_to_move));
-        key.push_back(h);
-    }
-    std::sort(key.begin(), key.end());
-    return std::uint64_t(std::unique(key.begin(), key.end()) - key.begin());
-}
 
 // A search over one root position. The (k-1) table is the oracle for hurls and
 // is read-only, so several searches share one and run in parallel.
@@ -3134,7 +3101,6 @@ Res Search::run(const Pos& root, int max_depth) {
         update(mpn);
     }
     st_.nodes = nodes_.size();
-    if (std::getenv("THUD_PROVE_UNIQ")) st_.distinct = count_distinct(nodes_);
     return nodes_[0].pn == 0 ? Res::PROVEN : Res::DISPROVEN;
 }
 
@@ -3228,22 +3194,10 @@ void Search::dump(std::ostream& os, std::int32_t id, int ply) const {
 // square must be its DTC exactly. That is the calibration: the machinery has
 // to reproduce a known class before a k = 7 answer from it means anything.
 static int cmd_prove(const std::string& dir, const std::vector<std::string>& tokens) {
-    Board board;
-    for (std::string tok : tokens) {
-        while (!tok.empty() && (tok.back() == ',' || std::isspace((unsigned char)tok.back())))
-            tok.pop_back();
-        if (tok.empty()) continue;
-        if (std::toupper(static_cast<unsigned char>(tok[0])) != 'T')
-            throw std::runtime_error("give troll squares only, e.g. Th13: " + tok);
-        int r = 0, c = 0;
-        parse_coord(tok.substr(1), r, c);
-        if (!on_board(r, c)) throw std::runtime_error("off-board square in " + tok);
-        if (is_stone(r, c)) throw std::runtime_error("the Thudstone cannot be occupied: " + tok);
-        if (board.at(r, c) != Cell::Empty)
-            throw std::runtime_error("two trolls on the same square: " + tok);
-        board.set(r, c, Cell::Troll);
-    }
-    const int        N = num_squares();
+    // Trolls only -- the dwarf is not placed by the caller here, it is what
+    // gets put on every OTHER square in turn.
+    const Board      board = parse_pieces(tokens, true);
+    const int        N     = num_squares();
     std::vector<int> tr;
     for (int i = 0; i < N; ++i)
         if (board.at(nth_square(i)) == Cell::Troll) tr.push_back(i);
@@ -3323,7 +3277,7 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
         bool          dfs_tree = false; // ... and produced the smaller tree
         int           pns_lines = -1, dfs_lines = -1;
         pns::Res      res = pns::Res::DISPROVEN;
-        std::uint64_t nodes = 0, probes = 0, distinct = 0;
+        std::uint64_t nodes = 0, probes = 0;
         std::string   tree;
     };
     std::vector<int> roots;
@@ -3367,7 +3321,6 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
                     pns::Res res = s.run(p, maxn);
                     r.nodes += s.stats().nodes;
                     r.probes += s.stats().probes;
-                    r.distinct += s.stats().distinct;
                     r.res = res;
                     if (res == pns::Res::PROVEN) {
                         r.depth   = s.proof_depth(0);
@@ -3391,8 +3344,7 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
                             pns::Res d = s.run(p, nxt);
                             r.nodes += s.stats().nodes;
                             r.probes += s.stats().probes;
-                            r.distinct += s.stats().distinct;
-                            if (d == pns::Res::PROVEN) {
+                                    if (d == pns::Res::PROVEN) {
                                 r.depth    = s.proof_depth(0);
                                 tree_depth = r.depth;
                                 hurl       = s.proof_has_hurl(0);
@@ -3506,7 +3458,6 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
                     pns::Res res = s.run(p, n);
                     r.nodes += s.stats().nodes;
                     r.probes += s.stats().probes;
-                    r.distinct += s.stats().distinct;
                     r.res = res;
                     if (res == pns::Res::PROVEN) {
                         r.depth = n;
@@ -3585,21 +3536,11 @@ static int cmd_prove(const std::string& dir, const std::vector<std::string>& tok
     }
 
     std::cout << "\nplies to the forced capture, on every square (`~` = upper bound "
-                 "only, `.` = no\ncapture found, `?` = out of nodes):\n    ";
-    for (int c = 0; c < BOARD_DIM; ++c) std::cout << std::setw(4) << file_char(c);
-    std::cout << '\n';
-    for (int r = 0; r < BOARD_DIM; ++r) {
-        std::cout << std::setw(2) << rank_num(r) << "  ";
-        for (int c = 0; c < BOARD_DIM; ++c) std::cout << std::setw(4) << cell[sq(r, c)];
-        std::cout << '\n';
-    }
+                 "only, `.` = no\ncapture found, `?` = out of nodes):\n"
+              << board_map(cell, 4);
 
-    std::uint64_t nodes = 0, probes = 0, distinct = 0;
-    for (const auto& r : out) nodes += r.nodes, probes += r.probes, distinct += r.distinct;
-    if (distinct)
-        std::cout << "  " << distinct << " distinct (position, side, depth) of " << nodes
-                  << " nodes -- " << std::fixed << std::setprecision(2)
-                  << double(nodes) / double(distinct) << "x repetition\n";
+    std::uint64_t nodes = 0, probes = 0;
+    for (const auto& r : out) nodes += r.nodes, probes += r.probes;
     int dfsn = 0, dfst = 0;
     for (const auto& r : out) dfsn += r.dfs ? 1 : 0, dfst += r.dfs_tree ? 1 : 0;
     if (dfst) std::cout << "  " << dfst << " tree(s) taken from the refuter\n";
@@ -3955,7 +3896,7 @@ static void parse_coord(const std::string& s, int& r, int& c) {
 }
 
 // Build a board from chess-style tokens like "Dg9", "Ta5", "Th12".
-static Board parse_pieces(const std::vector<std::string>& tokens) {
+static Board parse_pieces(const std::vector<std::string>& tokens, bool trolls_only) {
     Board b;
     int dwarfs = 0, trolls = 0;
     for (std::string tok : tokens) {
@@ -3964,9 +3905,11 @@ static Board parse_pieces(const std::vector<std::string>& tokens) {
         if (tok.empty()) continue;
         const char tc = static_cast<char>(std::toupper(tok[0]));
         Cell type;
-        if (tc == 'D') { type = Cell::Dwarf; ++dwarfs; }
-        else if (tc == 'T') { type = Cell::Troll; ++trolls; }
-        else throw std::runtime_error("piece must start with D or T, got: " + tok);
+        if (tc == 'T') { type = Cell::Troll; ++trolls; }
+        else if (tc == 'D' && !trolls_only) { type = Cell::Dwarf; ++dwarfs; }
+        else throw std::runtime_error(
+            trolls_only ? "give troll squares only, e.g. Th13: " + tok
+                        : "piece must start with D or T, got: " + tok);
 
         int r, c;
         parse_coord(tok.substr(1), r, c);
@@ -3975,7 +3918,7 @@ static Board parse_pieces(const std::vector<std::string>& tokens) {
         if (b.at(r, c) != Cell::Empty) throw std::runtime_error("two pieces on the same square: " + tok);
         b.set(r, c, type);
     }
-    if (dwarfs != 1) throw std::runtime_error("need exactly one dwarf");
+    if (!trolls_only && dwarfs != 1) throw std::runtime_error("need exactly one dwarf");
     if (trolls < 1) throw std::runtime_error("need at least one troll");
     return b;
 }
