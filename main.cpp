@@ -52,6 +52,10 @@ static std::vector<std::uint64_t> cover_reference(const TableMap& t, int k);
 // `scan` picks the streaming builder over the probing one.
 static std::vector<std::uint64_t> safe_bits_by_config(const std::string& path, int k,
                                                       unsigned nt, bool scan);
+// The k=7 search, defined with its command further down; the suite runs it on
+// the largest class it has and rechecks the tree it writes.
+static int cmd_prove(const std::string& dir, const std::vector<std::string>& tokens);
+static int cmd_provecheck(const std::string& dir, const std::string& path);
 
 static void check(bool ok, const std::string& what) {
     std::cout << (ok ? "[ OK ] " : "[FAIL] ") << what << '\n';
@@ -649,6 +653,46 @@ static int run_tests() {
         solve_to_ctb(1, ValueView(prev0.data(), 0));
         check(!ref1.empty() && ref1 == file_bytes(ctable_path(dir, 1)),
               "re-solving writes a byte-identical .ctb (k=1)");
+    }
+
+    // ---- prove / provecheck ----
+    // The k=7 result is an artifact the suite cannot recompute, so what is
+    // checked is the machinery that produced it, on the largest class the
+    // suite has. Two independent things: the search's depth must equal the
+    // solved table's DTC on every square (`prove` cross-checks itself against
+    // <dir> and returns nonzero on any disagreement), and the compact tree it
+    // writes must survive a recheck that shares no code with the search.
+    {
+        const std::string tree = dir + "/selftest.tree";
+        setenv("THUD_PROVE_DTC", "1", 1);
+        setenv("THUD_PROVE_MAXN", "3", 1);
+        setenv("THUD_PROVE_NODES", "200000", 1);
+        std::ostringstream  cap;
+        std::streambuf*     old_buf = std::cout.rdbuf(cap.rdbuf());
+        int                 rc2 = 1, rc3 = 1, rcv = 1;
+        try {
+            // Two trolls: small enough that <dir> holds the exact table, so
+            // every depth is checked against it.
+            rc2 = cmd_prove(dir, {"Tf12", "Th12"});
+            // Three: no k=3 table to check against, but this configuration has
+            // a DTC-3 square, so the tree is not empty and provecheck has
+            // something to verify beyond the immediate captures.
+            setenv("THUD_PROVE_TREE", tree.c_str(), 1);
+            rc3 = cmd_prove(dir, {"Ti14", "Tc12", "Tf12"});
+            rcv = cmd_provecheck(dir, tree);
+        } catch (const std::exception& e) {
+            std::cout.rdbuf(old_buf);
+            std::cout << cap.str() << "prove selftest threw: " << e.what() << '\n';
+        }
+        std::cout.rdbuf(old_buf);
+        unsetenv("THUD_PROVE_DTC");
+        unsetenv("THUD_PROVE_MAXN");
+        unsetenv("THUD_PROVE_NODES");
+        unsetenv("THUD_PROVE_TREE");
+        if (rc2 || rc3 || rcv) std::cout << cap.str();
+        check(rc2 == 0, "prove: depths agree with the solved k=2 table on every square");
+        check(rc3 == 0, "prove: k=3 configuration searches and writes its tree");
+        check(rcv == 0, "provecheck: the emitted tree re-verifies through generate_moves");
     }
 
     // Optional: the full (unfolded) k=2 solve + fold cross-check at k=2.

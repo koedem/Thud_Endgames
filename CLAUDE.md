@@ -17,9 +17,12 @@ Release matters: an unoptimized k=5 solve is hours, not minutes, so a bare
 Three gates, cheapest first. Run them after any change to the solver, the
 writer, the reader, or the index:
 
-1. `./build/Thud_Endgames test` — the full self-test suite (~22 s). It solves
-   k = 0..2 both in RAM and to disk and runs the full-sweep verify trio at
-   k ≤ 2. `THUD_FULL=1` adds a full-index k=2 solve and fold cross-check.
+1. `./build/Thud_Endgames test` — the full self-test suite (~29 s). It solves
+   k = 0..2 both in RAM and to disk, runs the full-sweep verify trio at k ≤ 2,
+   and round-trips `prove`/`provecheck` on the classes it just solved — the
+   search's depths against the exact k = 2 table, and a written tree back
+   through `generate_moves`. `THUD_FULL=1` adds a full-index k=2 solve and fold
+   cross-check.
 2. **Byte-identity**: `solve 3 <scratch>` must reproduce a known-good table
    set exactly (`cmp`). The output is a function of the class alone — not of
    thread count, not of interleaving — so any difference is a real defect.
@@ -93,6 +96,7 @@ Environment variables:
 | `THUD_PROVE_NODES=n` | per-search node cap (default 20,000,000); the tree is resident, at 40 B a node per thread |
 | `THUD_PROVE_SQ=e14` | search one dwarf square instead of all of them |
 | `THUD_PROVE_TREE=path` | write the proof trees there, for `provecheck` |
+| `THUD_PROVE_DFSTREE=1` | build the refuter's tree for every square, not only where PNS has none (it is larger; see *Depth-minimal is not proof-minimal*) |
 | `THUD_PROVE_UNIQ=1` | report how many search nodes are distinct positions (the transposition-table diagnostic) |
 | `THUD_PROVE_TT=mb` | transposition table for the depth-first refuter, per thread (default 256) |
 | `THUD_PROVE_DFSNODES=n` | node limit for the refuter (default 4e9); it is a time budget, not a memory one |
@@ -1182,7 +1186,7 @@ so nothing about coverage depends on it.
 ### The result
 
 `prove tables Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3` — combine's candidate 1 — proves
-**all 157 squares** in 4.87 M nodes and 3.4 s on 12 threads at N = 15. The depth
+**all 157 squares** in 3.74 M nodes and 2.2 s on 12 threads at N = 15. The depth
 map costs 367 M nodes and 3 min 35 s, and pins **all 157 exactly**:
 
 ```
