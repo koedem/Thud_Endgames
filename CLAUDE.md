@@ -1045,10 +1045,39 @@ fold eight positions onto one entry, since the value is D4 invariant, and is a
 standing upgrade — but it canonicalizes by ranking all eight transforms, which
 is 8x the work on the hot path.)
 
-The standing constant-factor item applies to both searches: two
-`generate_moves` and two 225-byte `Board` rebuilds per node today, where
-`troll_can_capture_1d` and `quiet_moves_1d` into a stack buffer, plus the
-make/unmake a depth-first walk allows, would give ~3–4x.
+#### The tree holds only what it has to
+
+A dwarf reply the trolls take at once is a **proved** child, and at an AND node
+a proved child contributes 0 to the pn sum and INF to the dn min — nothing at
+all. So it is never stored. PNS is memory-bound, so this is the change that
+buys headroom rather than speed, and it makes the resident tree mirror the
+emitted one exactly: the same replies are dropped in both, and re-derived in
+both.
+
+It costs no extra work. The child's own `evaluate()` was going to generate the
+trolls' moves and scan them for a capture anyway; `troll_can_capture_1d`
+answers the same question off the piece list, without a move vector at all.
+That is also the prefilter one would otherwise write by hand — it tests for a
+troll within Chebyshev distance 2 for a step capture and two adjacent trolls
+for a shove, then consults the board only for emptiness, so it catches both the
+blocked-diagonal case and the shove-from-further-away case that a plain 5x5 box
+scan would get wrong in opposite directions. It is validated against
+`generate_moves` in the suite.
+
+Measured on the memory-bound case, `o10` at depth 11: **130.6 M nodes and
+4.86 GB to 96.9 M and 3.67 GB**, and 108.9 s to 53.1 s. The time gain outruns
+the node gain because the piece-list test replaces a full move generation for
+the majority of dwarf children.
+
+The one thing to watch is the depth. A dropped reply is still a dwarf move at
+ply+1 answered by a capture at ply+2, so it sets a floor that no node records;
+`proof_depth` adds it back from a flag on the parent. Getting this wrong would
+under-report by two plies, and the k <= 6 cross-check would fail rather than
+quietly lie, but it would be wrong.
+
+What is left of the constant-factor item: `quiet_moves_1d` into a stack buffer
+in place of the remaining `generate_moves` calls, and the make/unmake that a
+depth-first walk allows instead of rebuilding a 225-byte `Board` per node.
 
 ### Only the non-trivial part is written down
 
@@ -1139,7 +1168,7 @@ so nothing about coverage depends on it.
 
 `prove tables Th13 Tl11 Tc9 Tg8 Tl6 Td4 Ti3` — combine's candidate 1 — proves
 **all 157 squares** in 4.87 M nodes and 3.4 s on 12 threads at N = 15. The depth
-map costs 702 M nodes and 8 min 44 s, and pins **all 157 exactly**:
+map costs 367 M nodes and 3 min 35 s, and pins **all 157 exactly**:
 
 ```
 plies to the forced capture

@@ -2752,6 +2752,7 @@ struct Node {
     bool          troll_to_move = false;
     Leaf          leaf = Leaf::UNKNOWN;
     std::uint8_t  mv_from = 0, mv_to = 0; // the move INTO this node, as indices
+    bool          imm_refuted = false;    // a dwarf reply was dropped as lost at once
 };
 
 // ---- the depth-first refuter's transposition table ----
@@ -3197,6 +3198,22 @@ void Search::expand(std::int32_t id) {
             nodes_[cid].leaf = escapes ? Leaf::HURL_ESCAPE : Leaf::HURL_CAUGHT;
         } else {
             c.dwarf = std::uint8_t(to);
+            // A reply the trolls take at once is a PROVED child, and a proved
+            // child contributes 0 to an AND node's pn sum and INF to its dn
+            // min -- that is, nothing at all -- so it need not be stored. The
+            // test is not extra work either: the child's own evaluate() was
+            // going to generate the trolls' moves and scan them for a capture
+            // anyway, and troll_can_capture_1d answers the same question off
+            // the piece list without building a move list. This mirrors the
+            // output format, where the same replies are omitted and re-derived
+            // by the checker.
+            Square tsq[MAX_TR];
+            for (int i = 0; i < c.nt; ++i) tsq[i] = nth_square(c.tr[i]);
+            const Board cb = board_of(c);
+            if (troll_can_capture_1d(cb, nth_square(c.dwarf), tsq, c.nt)) {
+                nodes_[id].imm_refuted = true;
+                continue;
+            }
             add_child(id, c, true, d - 1, from, to);
         }
     }
@@ -3288,7 +3305,12 @@ int Search::proof_depth(std::int32_t id, int ply) const {
             if (nodes_[c].pn == 0) return proof_depth(c, ply + 1);
         return ply;
     }
-    int d = ply;
+    // A dropped reply is still a dwarf move at ply+1 answered by a capture at
+    // ply+2, so it sets a floor on the depth even though no node holds it.
+    // Without this the descent would claim a depth two shallower than what was
+    // proved. The k <= 6 cross-check demands the depth be exact, so the error
+    // would fail loudly rather than quietly -- but it would be an error.
+    int d = n.imm_refuted ? ply + 2 : ply;
     for (std::int32_t c = n.child; c >= 0; c = nodes_[c].sibling)
         d = std::max(d, proof_depth(c, ply + 1));
     return d;
