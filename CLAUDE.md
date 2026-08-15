@@ -1069,7 +1069,22 @@ Measured on the memory-bound case, `o10` at depth 11: **130.6 M nodes and
 the node gain because the piece-list test replaces a full move generation for
 the majority of dwarf children.
 
-The one thing to watch is the depth. A dropped reply is still a dwarf move at
+One consequence is worth knowing and was measured rather than guessed. A dropped
+reply never becomes a node, but it still counts in the **mobility seed**, since
+`evaluate` sets an unexpanded dwarf node's `pn` to its total move count before
+anything is dropped — so that seed now overstates the node's difficulty by the
+10–40x of replies that die at once. Flattening it to `pn = 1` is a large win
+where the proof is tight and deep (`o10` at depth 11: **96.9 M nodes and 52.6 s
+to 9.3 M and 18.0 s**) and a loss where it is loose and shallow (the N = 15
+coverage run: 3.74 M nodes in 2.21 s becomes 3.23 M in **3.70 s**, and the proof
+grows from 257 lines to 335). The flat seed always visits fewer nodes and pays
+about twice as much per node, because `select` rescans every child on the way
+down and `update` on the way up, so a differently shaped tree costs differently
+even at the same count. The depth map — which is what writes the artifact —
+comes out at 367 M nodes and a 233-line proof against 236 M and 243 lines, so
+the seed stays as it is.
+
+The other thing to watch is the depth. A dropped reply is still a dwarf move at
 ply+1 answered by a capture at ply+2, so it sets a floor that no node records;
 `proof_depth` adds it back from a flag on the parent. Getting this wrong would
 under-report by two plies, and the k <= 6 cross-check would fail rather than
